@@ -741,6 +741,25 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn rewrites_between_windows_and_linux() {
+        // Windows → Linux: drive and case don't matter, the rest keeps its names with `/`.
+        assert_eq!(
+            rewrite_path(r"c:\Users\Razor\Proj\src\main.rs", r"C:\Users\razor\proj", "/home/razor/proj").as_deref(),
+            Some("/home/razor/proj/src/main.rs")
+        );
+        assert_eq!(rewrite_path(r"C:\Users\razor\proj", r"C:\Users\razor\proj", "/home/razor/proj/").as_deref(), Some("/home/razor/proj"));
+        // Linux → Windows: the remainder takes backslashes.
+        assert_eq!(
+            rewrite_path("/home/razor/proj/src/main.rs", "/home/razor/proj", r"D:\work\proj").as_deref(),
+            Some(r"D:\work\proj\src\main.rs")
+        );
+        // Linux paths stay case-sensitive, and siblings with a shared prefix don't match.
+        assert_eq!(rewrite_path("/home/razor/Proj/a", "/home/razor/proj", "/x"), None);
+        assert_eq!(rewrite_path("/home/razor/proj2/a", "/home/razor/proj", "/x"), None);
+        assert_eq!(claude_project_dir_name("/home/razor/proj"), "-home-razor-proj");
+    }
+
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("baton-migrate-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -878,7 +897,8 @@ mod tests {
         assert!(s1.starts_with("plain text\r\n") && s1.ends_with("\r\n") && s1.contains(&format!("\"cwd\":{}", json!(ws))));
         assert!(s1.contains("hi /Users/me/proj"), "free text untouched");
         let st: Value = serde_json::from_slice(&std::fs::read(&e.roots.claude[0].settings).unwrap()).unwrap();
-        assert!(st["projects"].get(&ws).is_some());
+        // An existing `/`-style key keeps `/` separators (Claude writes `C:/…` keys on Windows).
+        assert!(st["projects"].get(ws.replace('\\', "/")).is_some(), "{st}");
         assert!(std::fs::read_to_string(e.roots.codex[0].join("sessions/2025/01/r.jsonl")).unwrap().contains(&ws));
         assert!(mirror_path(Path::new(&s.backup_dir), &old_dir.join("s1.jsonl")).exists());
         assert!(s.notes.is_empty());
@@ -915,7 +935,11 @@ mod tests {
         assert_eq!(s.claude_sessions, 2);
         assert!(projects.join(claude_project_dir_name(&ws)).join("s.jsonl").exists());
         let sub = projects.join(claude_project_dir_name(&format!("{ws}/sub")));
-        assert!(std::fs::read_to_string(sub.join("s.jsonl")).unwrap().contains("/sub"));
+        // The remainder takes the new path's separators (`\\` when the temp dir is a Windows path).
+        let sep = if ws.contains('\\') && !ws.contains('/') { "\\" } else { "/" };
+        let want = json!(format!("{ws}{sep}sub")).to_string();
+        let text = std::fs::read_to_string(sub.join("s.jsonl")).unwrap();
+        assert!(text.contains(&format!("\"cwd\":{want}")), "{text}");
         assert_eq!(s.claude_settings, 1);
         let _ = std::fs::remove_dir_all(&e.base);
     }
