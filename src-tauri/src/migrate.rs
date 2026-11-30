@@ -899,7 +899,9 @@ mod tests {
         let st: Value = serde_json::from_slice(&std::fs::read(&e.roots.claude[0].settings).unwrap()).unwrap();
         // An existing `/`-style key keeps `/` separators (Claude writes `C:/…` keys on Windows).
         assert!(st["projects"].get(ws.replace('\\', "/")).is_some(), "{st}");
-        assert!(std::fs::read_to_string(e.roots.codex[0].join("sessions/2025/01/r.jsonl")).unwrap().contains(&ws));
+        // Compare in JSON form: on Windows the path's backslashes are escaped in the file.
+        let codex = std::fs::read_to_string(e.roots.codex[0].join("sessions/2025/01/r.jsonl")).unwrap();
+        assert!(codex.contains(&json!(ws).to_string()), "{codex}");
         assert!(mirror_path(Path::new(&s.backup_dir), &old_dir.join("s1.jsonl")).exists());
         assert!(s.notes.is_empty());
         let _ = std::fs::remove_dir_all(&e.base);
