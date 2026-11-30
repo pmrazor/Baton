@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import MigratePanel from "./MigratePanel";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { Check, Copy, Download, ExternalLink, LogIn, Pencil, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -29,7 +30,7 @@ interface Props {
   onClose: () => void;
 }
 
-export type SettingsTab = "accounts" | "teams" | "agents" | "mcp" | "extensions" | "appearance" | "notifications" | "about";
+export type SettingsTab = "accounts" | "teams" | "agents" | "mcp" | "extensions" | "appearance" | "notifications" | "migrate" | "about";
 
 const SETTINGS_TABS: [SettingsTab, string][] = [
   ["accounts", "계정"],
@@ -39,6 +40,7 @@ const SETTINGS_TABS: [SettingsTab, string][] = [
   ["extensions", "확장"],
   ["appearance", "화면"],
   ["notifications", "알림"],
+  ["migrate", "대화 이전"],
   ["about", "정보"],
 ];
 
@@ -96,6 +98,8 @@ export default function SettingsModal({
         {tab === "appearance" && <AppearancePanel />}
 
         {tab === "notifications" && <NotificationsPanel />}
+
+        {tab === "migrate" && <MigratePanel />}
 
         {tab === "about" && <AboutPanel />}
 

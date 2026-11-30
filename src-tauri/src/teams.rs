@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -317,9 +318,235 @@ impl Teams {
     }
 }
 
+/// Format tag and version of a shared team file (`.baton-team.json`).
+pub const TEAM_FILE_FORMAT: &str = "baton-team";
+pub const TEAM_FILE_VERSION: u64 = 1;
+/// Largest team file the importer reads.
+const MAX_TEAM_FILE_BYTES: u64 = 1024 * 1024;
+const TEAM_FORMAT_ERROR: &str = "팀 파일 형식이 아니에요.";
+
+/// Serialize teams as a team file. Built-in teams can be exported too, but
+/// `builtin` is left out: an import always makes a team the user's own.
+pub fn team_file_bytes(teams: &[Team], exported_at: &str) -> Result<Vec<u8>, String> {
+    let mut list = Vec::with_capacity(teams.len());
+    for team in teams {
+        let mut value = serde_json::to_value(team).map_err(|_| "팀 파일을 만들지 못했어요.".to_string())?;
+        if let Some(object) = value.as_object_mut() {
+            object.remove("builtin");
+        }
+        list.push(value);
+    }
+    let file = json!({
+        "format": TEAM_FILE_FORMAT,
+        "version": TEAM_FILE_VERSION,
+        "exportedAt": exported_at,
+        "teams": list,
+    });
+    serde_json::to_vec_pretty(&file).map_err(|_| "팀 파일을 만들지 못했어요.".to_string())
+}
+
+/// Write to a sibling temp file, then rename over the target, so a failed
+/// write never leaves a truncated team file behind.
+pub fn write_team_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
+    let fail = |e: std::io::Error| format!("팀 파일을 저장하지 못했어요: {e}");
+    std::fs::write(&tmp, bytes).map_err(fail)?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        fail(e)
+    })
+}
+
+/// Read and validate a team file. Unknown fields are ignored; the ids in the
+/// file are not trusted, since the app assigns ids on import.
+pub fn read_team_file(path: &Path) -> Result<Vec<Team>, String> {
+    let len = std::fs::metadata(path)
+        .map(|m| m.len())
+        .map_err(|e| format!("팀 파일을 읽지 못했어요: {e}"))?;
+    if len > MAX_TEAM_FILE_BYTES {
+        return Err("팀 파일이 너무 커요. 1MB 이하 파일만 가져올 수 있어요.".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("팀 파일을 읽지 못했어요: {e}"))?;
+    parse_team_file(&bytes)
+}
+
+pub fn parse_team_file(bytes: &[u8]) -> Result<Vec<Team>, String> {
+    let file: Value = serde_json::from_slice(bytes).map_err(|_| TEAM_FORMAT_ERROR.to_string())?;
+    if file["format"].as_str() != Some(TEAM_FILE_FORMAT) {
+        return Err(TEAM_FORMAT_ERROR.into());
+    }
+    match file["version"].as_u64() {
+        Some(TEAM_FILE_VERSION) => {}
+        Some(v) if v > TEAM_FILE_VERSION => return Err("이 버전의 Baton보다 새로운 팀 파일이에요.".into()),
+        _ => return Err(TEAM_FORMAT_ERROR.into()),
+    }
+    let list = file["teams"].as_array().ok_or_else(|| TEAM_FORMAT_ERROR.to_string())?;
+    if list.is_empty() {
+        return Err("가져올 팀이 없어요.".into());
+    }
+    list.iter().map(check_team).collect()
+}
+
+fn check_team(value: &Value) -> Result<Team, String> {
+    let name = value["name"].as_str().map(str::trim).unwrap_or_default().to_string();
+    let missing = || {
+        if name.is_empty() {
+            TEAM_FORMAT_ERROR.to_string()
+        } else {
+            format!("{TEAM_FORMAT_ERROR} ('{name}' 팀의 정보가 부족해요)")
+        }
+    };
+    let members = value["members"].as_array().filter(|m| !m.is_empty()).ok_or_else(missing)?;
+    let agents_named = members.iter().all(|m| m["agentId"].as_str().is_some_and(|a| !a.trim().is_empty()));
+    if name.is_empty() || !agents_named {
+        return Err(missing());
+    }
+    // The file's id is only a placeholder; the importer assigns the real one.
+    let mut value = value.clone();
+    value["name"] = json!(name);
+    if value["id"].as_str().is_none() {
+        value["id"] = json!("");
+    }
+    let mut team: Team = serde_json::from_value(value).map_err(|_| missing())?;
+    team.builtin = false;
+    team.max_parallel = team.max_parallel.clamp(1, 5);
+    if team.isolation != "worktree" && team.isolation != "shared" {
+        team.isolation = default_isolation();
+    }
+    Ok(team)
+}
+
+/// Current UTC time, ISO 8601 (`2026-11-30T01:02:03Z`).
+pub fn iso_now() -> String {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    iso_from_secs(secs as i64)
+}
+
+fn iso_from_secs(secs: i64) -> String {
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("baton-team-file-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn user_team() -> Team {
+        Team {
+            id: "mine".into(),
+            name: "빠르게".into(),
+            members: vec![
+                member("a", "A", "claude", json!({ "model": "haiku" }), "r"),
+                member("b", "B", "codex", json!({}), "r"),
+            ],
+            max_parallel: 2,
+            isolation: "shared".into(),
+            builtin: false,
+        }
+    }
+
+    #[test]
+    fn team_file_round_trips_and_drops_builtin() {
+        let mut exported = user_team();
+        exported.members[1].fallback = Some("a".into());
+        let bytes = team_file_bytes(&[exported.clone(), claude_team()], "2026-11-30T00:00:00Z").unwrap();
+
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["format"], "baton-team");
+        assert_eq!(v["version"], 1);
+        assert_eq!(v["exportedAt"], "2026-11-30T00:00:00Z");
+        assert!(v["teams"].as_array().unwrap().iter().all(|t| t.get("builtin").is_none()));
+
+        let back = parse_team_file(&bytes).unwrap();
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[0].name, exported.name);
+        assert_eq!(back[0].max_parallel, 2);
+        assert_eq!(back[0].isolation, "shared");
+        assert_eq!(back[0].members[1].fallback.as_deref(), Some("a"));
+        assert_eq!(back[0].members[1].agent_id, "codex");
+        assert_eq!(back[1].name, "Claude");
+        assert!(back.iter().all(|t| !t.builtin));
+    }
+
+    #[test]
+    fn bad_team_files_are_rejected_in_korean() {
+        let err = |v: Value| parse_team_file(v.to_string().as_bytes()).unwrap_err();
+        let team = json!({ "name": "T", "members": [{ "id": "m", "name": "M", "agentId": "claude" }] });
+        assert_eq!(err(json!({ "format": "other", "version": 1, "teams": [team] })), TEAM_FORMAT_ERROR);
+        assert_eq!(err(json!({ "format": "baton-team", "teams": [team] })), TEAM_FORMAT_ERROR, "no version");
+        assert_eq!(err(json!({ "format": "baton-team", "version": 0, "teams": [team] })), TEAM_FORMAT_ERROR);
+        assert!(err(json!({ "format": "baton-team", "version": 2, "teams": [team] })).contains("새로운"));
+        assert_eq!(err(json!({ "format": "baton-team", "version": 1, "teams": [] })), "가져올 팀이 없어요.");
+        assert_eq!(parse_team_file(b"not json").unwrap_err(), TEAM_FORMAT_ERROR);
+        let no_agent = json!({ "name": "T", "members": [{ "id": "m", "name": "M" }] });
+        let msg = err(json!({ "format": "baton-team", "version": 1, "teams": [no_agent] }));
+        assert!(msg.contains("'T' 팀"), "{msg}");
+        let no_name = json!({ "members": [{ "id": "m", "name": "M", "agentId": "claude" }] });
+        assert_eq!(err(json!({ "format": "baton-team", "version": 1, "teams": [no_name] })), TEAM_FORMAT_ERROR);
+        let no_members = json!({ "name": "T", "members": [] });
+        let msg = err(json!({ "format": "baton-team", "version": 1, "teams": [no_members] }));
+        assert!(msg.contains("'T' 팀"), "{msg}");
+    }
+
+    #[test]
+    fn imported_values_are_clamped_and_unknown_fields_ignored() {
+        let bytes = json!({
+            "format": "baton-team", "version": 1, "futureField": true,
+            "teams": [{
+                "name": "  넓게  ", "members": [{ "id": "m", "name": "M", "agentId": "claude", "extra": 1 }],
+                "maxParallel": 99, "isolation": "weird", "builtin": true
+            }]
+        })
+        .to_string();
+        let teams = parse_team_file(bytes.as_bytes()).unwrap();
+        assert_eq!(teams[0].name, "넓게");
+        assert_eq!(teams[0].max_parallel, 5);
+        assert_eq!(teams[0].isolation, "worktree");
+        assert!(!teams[0].builtin, "a builtin flag in the file is ignored");
+    }
+
+    #[test]
+    fn files_are_written_atomically_and_size_limited() {
+        let dir = temp_dir("io");
+        let target = dir.join("baton-teams.baton-team.json");
+        let bytes = team_file_bytes(&[user_team()], &iso_now()).unwrap();
+        write_team_file(&target, &bytes).unwrap();
+        assert_eq!(read_team_file(&target).unwrap()[0].name, "빠르게");
+        assert!(!dir.join("baton-teams.baton-team.json.tmp").exists());
+
+        let big = dir.join("big.json");
+        std::fs::write(&big, vec![b' '; (MAX_TEAM_FILE_BYTES + 1) as usize]).unwrap();
+        assert!(read_team_file(&big).unwrap_err().contains("1MB"));
+        assert!(read_team_file(&dir.join("missing.json")).unwrap_err().contains("읽지 못했어요"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iso_timestamps_format_utc() {
+        assert_eq!(iso_from_secs(0), "1970-01-01T00:00:00Z");
+        assert_eq!(iso_from_secs(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(iso_from_secs(951_782_400), "2000-02-29T00:00:00Z", "leap day");
+        assert_eq!(iso_now().len(), 20);
+    }
 
     #[test]
     fn builtin_teams_are_valid() {

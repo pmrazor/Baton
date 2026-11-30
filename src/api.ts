@@ -1,6 +1,9 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  MigrateCandidate,
+  MigrateOrphan,
+  MigrateSummary,
   AgentInfo,
   ApplyOutcome,
   AgentStatus,
@@ -224,6 +227,10 @@ export const api = {
   applyUnmerged: (workspace: string, file: string) =>
     invoke<ApplyOutcome>("apply_unmerged", { workspace, file }),
   deleteUnmerged: (workspace: string, file: string) => invoke<void>("delete_unmerged", { workspace, file }),
+  migrateScan: (workspace: string) => invoke<{ candidates: MigrateCandidate[] }>("migrate_scan", { workspace }),
+  migrateOrphans: () => invoke<MigrateOrphan[]>("migrate_orphans"),
+  migrateApply: (oldPath: string, newPath: string, workspace: string | null) =>
+    invoke<MigrateSummary>("migrate_apply", { oldPath, newPath, workspace }),
   guideStatus: (folder: string) => invoke<GuideStatus>("guide_status", { folder }),
   setGuideMode: (folder: string, mode: GuideStatus["mode"]) => invoke<void>("set_guide_mode", { folder, mode }),
   listAgentSessions: (cwd: string) => invoke<AgentSessionInfo[]>("list_agent_sessions", { cwd }),
@@ -248,6 +255,8 @@ export const api = {
   agentOptions: () => invoke<Record<string, ConfigOption[]>>("agent_options"),
   saveTeam: (team: Team) => invoke<Team>("save_team", { team }),
   deleteTeam: (id: string) => invoke<void>("delete_team", { id }),
+  teamsExport: (teamIds: string[], path: string) => invoke<void>("teams_export", { teamIds, path }),
+  teamsImportRead: (path: string) => invoke<Team[]>("teams_import_read", { path }),
   resumeSession: (agentId: string, sessionId: string, cwd: string, launch: Launch) =>
     invoke<Omit<NewSessionResult, "sessionId">>("resume_session", { agentId, sessionId, cwd, launch }),
   /** Conversations live in `<workspace>/.baton/sessions`. */

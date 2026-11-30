@@ -100,6 +100,7 @@ export type Action =
     }
   | { type: "activate"; key: string | null }
   | { type: "restore"; sessions: Session[]; activeKey: string | null }
+  | { type: "reloadSessions"; sessions: Session[] }
   | { type: "attached"; key: string; configOptions: ConfigOption[]; modes: SessionModes | null }
   | { type: "rekey"; key: string; sessionId: string; configOptions: ConfigOption[]; modes: SessionModes | null }
   | { type: "dropDrafts" }
@@ -246,6 +247,19 @@ export function reducer(state: State, action: Action): State {
         activeKey: state.activeKey ?? active?.key ?? null,
         workspace: state.activeKey ? state.workspace : (active?.cwd ?? state.workspace ?? workspaces[0] ?? null),
       };
+    }
+    case "reloadSessions": {
+      // Saved chats whose folder changed on disk (대화 이전하기): take the new cwd unless the chat is running.
+      const fresh = new Map(action.sessions.map((s) => [s.key, s]));
+      const known = new Set(state.sessions.map((s) => s.key));
+      const sessions = [
+        ...action.sessions.filter((s) => !known.has(s.key)),
+        ...state.sessions.map((s) => {
+          const f = fresh.get(s.key);
+          return f && !s.busy && f.cwd !== s.cwd ? { ...s, cwd: f.cwd } : s;
+        }),
+      ];
+      return { ...state, sessions };
     }
     case "attached":
       return mapSession(state, action.key, (s) => ({

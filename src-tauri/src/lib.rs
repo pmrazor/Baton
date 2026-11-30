@@ -12,6 +12,7 @@ mod hub;
 mod legacy;
 mod login;
 mod mcp;
+mod migrate;
 mod orchestra;
 mod profiles;
 mod search;
@@ -433,6 +434,29 @@ fn delete_team(teams: State<'_, Teams>, id: String) -> Result<(), HubError> {
     teams.delete(&id).map_err(plain_error)
 }
 
+/// Write the chosen teams (built-in ones included) to a `.baton-team.json` file.
+#[tauri::command]
+async fn teams_export(teams: State<'_, Teams>, team_ids: Vec<String>, path: String) -> Result<(), HubError> {
+    let picked: Vec<Team> = teams.all().into_iter().filter(|t| team_ids.contains(&t.id)).collect();
+    if picked.is_empty() {
+        return Err(plain_error("내보낼 팀을 골라 주세요."));
+    }
+    let bytes = teams::team_file_bytes(&picked, &teams::iso_now()).map_err(plain_error)?;
+    tokio::task::spawn_blocking(move || teams::write_team_file(std::path::Path::new(&path), &bytes))
+        .await
+        .map_err(|e| plain_error(format!("작업 실행에 실패했어요: {e}")))?
+        .map_err(plain_error)
+}
+
+/// Read and validate a team file for the import preview (nothing is saved here).
+#[tauri::command]
+async fn teams_import_read(path: String) -> Result<Vec<Team>, HubError> {
+    tokio::task::spawn_blocking(move || teams::read_team_file(std::path::Path::new(&path)))
+        .await
+        .map_err(|e| plain_error(format!("작업 실행에 실패했어요: {e}")))?
+        .map_err(plain_error)
+}
+
 #[tauri::command]
 fn respond_permission(hub: State<'_, Hub>, key: String, option_id: Option<String>) -> Result<(), HubError> {
     hub.respond_permission(&key, option_id)
@@ -580,6 +604,9 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             guide::guide_status,
+            migrate::migrate_scan,
+            migrate::migrate_orphans,
+            migrate::migrate_apply,
             guide::set_guide_mode,
             list_agents,
             agents_config_path,
@@ -614,6 +641,8 @@ pub fn run() {
             list_teams,
             save_team,
             delete_team,
+            teams_export,
+            teams_import_read,
             send_prompt,
             cancel_prompt,
             reassign_task,

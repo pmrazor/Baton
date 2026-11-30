@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { ask } from "@tauri-apps/plugin-dialog";
-import { ArrowLeft, Copy, Pencil, Plus, Trash2 } from "lucide-react";
+import { ask, open, save } from "@tauri-apps/plugin-dialog";
+import { ArrowLeft, Copy, Download, Pencil, Plus, Trash2, Upload } from "lucide-react";
 import { api, toHubError } from "../api";
 import type { State } from "../store";
 import {
@@ -14,8 +14,22 @@ import {
   type Team,
   type TeamMember,
 } from "../types";
+import {
+  defaultExportIds,
+  importItems,
+  planImport,
+  TEAM_FILE_FILTERS,
+  TEAM_FILE_NAME,
+  type ImportChoice,
+  type ImportItem,
+} from "./teamTransfer";
 
 type Options = Record<string, ConfigOption[]>;
+
+/** The export picker, or the import preview with its per-team choices. */
+type Transfer =
+  | { mode: "export"; picks: string[] }
+  | { mode: "import"; file: string; items: ImportItem[]; choices: ImportChoice[] };
 
 /** Flatten an ACP select option (grouped or not) into labelled choices. */
 function choices(opt: ConfigOption | undefined): (SelectOption & { group?: string })[] {
@@ -70,6 +84,8 @@ export default function TeamsPanel({ state, onChanged }: { state: State; onChang
   const [options, setOptions] = useState<Options>({});
   const [editing, setEditing] = useState<Team | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [transfer, setTransfer] = useState<Transfer | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   useEffect(() => {
     api.agentOptions().then(setOptions);
@@ -108,6 +124,78 @@ export default function TeamsPanel({ state, onChanged }: { state: State; onChang
     );
   }
 
+  const startExport = () => {
+    setNotice(null);
+    setTransfer({ mode: "export", picks: defaultExportIds(state.teams) });
+  };
+
+  const startImport = () => {
+    setNotice(null);
+    run(async () => {
+      const file = await open({ multiple: false, directory: false, title: "팀 파일 선택", filters: TEAM_FILE_FILTERS });
+      if (typeof file !== "string") return;
+      const teams = await api.teamsImportRead(file);
+      setTransfer({
+        mode: "import",
+        file,
+        items: importItems(teams, state.teams, state.agents, state.profiles),
+        choices: teams.map(() => "copy"),
+      });
+    });
+  };
+
+  const exportTeams = (ids: string[]) =>
+    run(async () => {
+      const path = await save({ defaultPath: TEAM_FILE_NAME, filters: TEAM_FILE_FILTERS });
+      if (!path) return;
+      await api.teamsExport(ids, path);
+      setTransfer(null);
+      setNotice(`${ids.length}개 팀을 내보냈어요.`);
+    });
+
+  const importTeams = (t: Extract<Transfer, { mode: "import" }>) =>
+    run(async () => {
+      for (const team of planImport(t.items, t.choices)) await api.saveTeam(team);
+      setTransfer(null);
+      setNotice(`${t.items.length}개 팀을 가져왔어요.`);
+      onChanged();
+    });
+
+  if (transfer?.mode === "export") {
+    return (
+      <ExportView
+        teams={state.teams}
+        picks={transfer.picks}
+        error={error}
+        onPick={(picks) => setTransfer({ mode: "export", picks })}
+        onCancel={() => {
+          setTransfer(null);
+          setError(null);
+        }}
+        onExport={exportTeams}
+      />
+    );
+  }
+
+  if (transfer?.mode === "import") {
+    return (
+      <ImportView
+        file={transfer.file}
+        items={transfer.items}
+        choices={transfer.choices}
+        error={error}
+        onChoice={(i, choice) =>
+          setTransfer({ ...transfer, choices: transfer.choices.map((c, n) => (n === i ? choice : c)) })
+        }
+        onCancel={() => {
+          setTransfer(null);
+          setError(null);
+        }}
+        onImport={() => importTeams(transfer)}
+      />
+    );
+  }
+
   const copyOf = (t: Team): Team => ({
     ...t,
     id: `team-${Date.now()}`,
@@ -119,15 +207,24 @@ export default function TeamsPanel({ state, onChanged }: { state: State; onChang
     <div className="teams">
       <div className="panel-head">
         <p className="muted small">총괄이 일을 맡길 수 있는 멤버 명단이에요. 에이전트 모드의 입력창에서 팀을 고를 수 있어요.</p>
-        <button
-          className="btn small-btn"
-          onClick={() =>
-            setEditing({ id: `team-${Date.now()}`, name: "", members: [], maxParallel: 3, isolation: "worktree" })
-          }
-        >
-          <Plus size={14} /> 새 팀
-        </button>
+        <div className="panel-actions">
+          <button className="btn small-btn" onClick={startExport}>
+            <Upload size={14} /> 내보내기
+          </button>
+          <button className="btn small-btn" onClick={startImport}>
+            <Download size={14} /> 가져오기
+          </button>
+          <button
+            className="btn small-btn"
+            onClick={() =>
+              setEditing({ id: `team-${Date.now()}`, name: "", members: [], maxParallel: 3, isolation: "worktree" })
+            }
+          >
+            <Plus size={14} /> 새 팀
+          </button>
+        </div>
       </div>
+      {notice && <p className="muted small">{notice}</p>}
       <ul className="team-list">
         {usableTeams(state.teams, state.agents).map((t) => (
           <li key={t.id}>
@@ -173,6 +270,114 @@ export default function TeamsPanel({ state, onChanged }: { state: State; onChang
         ))}
       </ul>
       {error && <p className="error-text small">{error}</p>}
+    </div>
+  );
+}
+
+function ExportView(p: {
+  teams: Team[];
+  picks: string[];
+  error: string | null;
+  onPick: (picks: string[]) => void;
+  onCancel: () => void;
+  onExport: (ids: string[]) => void;
+}) {
+  return (
+    <div className="team-transfer">
+      <button className="link-btn" onClick={p.onCancel}>
+        <ArrowLeft size={14} /> 팀 목록
+      </button>
+      <div className="section-label">내보낼 팀</div>
+      <p className="muted small">고른 팀을 팀 파일 하나로 저장해요. 기본 제공 팀도 함께 저장할 수 있어요.</p>
+      <ul className="team-list">
+        {p.teams.map((t) => (
+          <li key={t.id}>
+            <label className="grow team-name">
+              <input
+                type="checkbox"
+                checked={p.picks.includes(t.id)}
+                onChange={(e) =>
+                  p.onPick(e.target.checked ? [...p.picks, t.id] : p.picks.filter((id) => id !== t.id))
+                }
+              />
+              {t.name}
+              {t.builtin && <span className="pill subtle">기본 제공</span>}
+              <span className="muted small">멤버 {t.members.length}명</span>
+            </label>
+          </li>
+        ))}
+      </ul>
+      {p.error && <p className="error-text small">{p.error}</p>}
+      <div className="editor-actions">
+        <button className="btn" onClick={p.onCancel}>
+          취소
+        </button>
+        <button className="btn btn-primary" disabled={p.picks.length === 0} onClick={() => p.onExport(p.picks)}>
+          내보내기
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function ImportView(p: {
+  file: string;
+  items: ImportItem[];
+  choices: ImportChoice[];
+  error: string | null;
+  onChoice: (index: number, choice: ImportChoice) => void;
+  onCancel: () => void;
+  onImport: () => void;
+}) {
+  const fileName = p.file.split(/[\\/]/).pop();
+  return (
+    <div className="team-transfer">
+      <button className="link-btn" onClick={p.onCancel}>
+        <ArrowLeft size={14} /> 팀 목록
+      </button>
+      <div className="section-label">가져올 팀</div>
+      <p className="muted small">
+        {fileName} 파일에서 팀 {p.items.length}개를 찾았어요. 가져오기 전에 확인해 주세요.
+      </p>
+      <ul className="team-list">
+        {p.items.map((item, i) => (
+          <li key={i}>
+            <div className="grow">
+              <div className="team-name">
+                {item.team.name}
+                <span className="muted small">멤버 {item.team.members.length}명</span>
+              </div>
+              <div className="muted small ellipsis">{item.team.members.map((m) => m.name).join(" · ")}</div>
+              {item.conflict && <p className="muted small">같은 이름의 팀 '{item.conflict.name}'이 있어요.</p>}
+              {item.issues.map((w) => (
+                <p key={w} className="muted small">
+                  {w}
+                </p>
+              ))}
+            </div>
+            {item.conflict && (
+              <select
+                id={`import-${i}-choice`}
+                aria-label="같은 이름의 팀 처리"
+                value={p.choices[i]}
+                onChange={(e) => p.onChoice(i, e.target.value as ImportChoice)}
+              >
+                <option value="copy">사본으로 추가</option>
+                <option value="overwrite">덮어쓰기</option>
+              </select>
+            )}
+          </li>
+        ))}
+      </ul>
+      {p.error && <p className="error-text small">{p.error}</p>}
+      <div className="editor-actions">
+        <button className="btn" onClick={p.onCancel}>
+          취소
+        </button>
+        <button className="btn btn-primary" disabled={p.items.length === 0} onClick={p.onImport}>
+          {p.items.length}개 가져오기
+        </button>
+      </div>
     </div>
   );
 }

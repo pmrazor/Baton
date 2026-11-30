@@ -381,3 +381,27 @@ export interface ApplyOutcome {
   conflicts: string[];
   message: string;
 }
+
+/** "대화 이전하기": an old project path whose chats/agent records can be moved to a new folder. */
+export interface MigrateCandidate {
+  oldPath: string;
+  batonChats: number;
+  claudeSessions: number;
+  codexSessions: number;
+}
+
+export interface MigrateOrphan {
+  oldPath: string;
+  claudeSessions: number;
+  /** Unix ms. */
+  lastModified: number;
+}
+
+export interface MigrateSummary {
+  batonChats: number;
+  claudeSessions: number;
+  claudeSettings: number;
+  codexSessions: number;
+  backupDir: string;
+  notes: string[];
+}

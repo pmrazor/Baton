@@ -2263,6 +2263,12 @@ button {
 .panel-head p {
   margin: 0;
 }
+.panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
 .team-list,
 .member-list {
   margin: 0;

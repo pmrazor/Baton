@@ -19,6 +19,7 @@ import { otherWorkInFolder } from "../concurrency";
 import Composer from "./Composer";
 import UnmergedBanner from "./UnmergedBanner";
 import GuideBanner from "./GuideBanner";
+import MigrateBanner from "./MigrateBanner";
 import { ChatRootContext, ToolRow } from "./Messages";
 import { groupTurns, TurnView } from "./Turn";
 import PermissionCard from "./PermissionCard";
@@ -169,6 +170,7 @@ export function ChatBanners(p: ChatViewProps) {
     <>
       {p.banner}
       {state.workspace && <UnmergedBanner workspace={state.workspace} />}
+      {state.workspace && <MigrateBanner workspace={state.workspace} />}
       <GuideBanner
         folder={session?.cwd ?? state.workspace}
         isAgentMode={session && !session.draft ? !!session.lead : p.agentMode}

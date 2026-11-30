@@ -29,6 +29,7 @@ import {
   parseUiMode,
   type UiMode,
 } from "./components/proLayoutState";
+import { RELOAD_SESSIONS_EVENT } from "./components/MigratePanel";
 import SettingsModal, { type SettingsTab } from "./components/SettingsModal";
 import ImportModal, { type Imported } from "./components/ImportModal";
 import UpdateBanner from "./components/UpdateBanner";
@@ -297,6 +298,19 @@ export default function App() {
     }, 800);
     return () => clearTimeout(timer);
   }, [state.sessions, state.missing, historyLoaded]);
+
+  // 대화 이전하기 moved a folder's chats: pick up their new location.
+  useEffect(() => {
+    const onReload = async (e: Event) => {
+      const dir = (e as CustomEvent<string>).detail;
+      const raw = await api.loadSessions([dir]).catch(() => [] as unknown[]);
+      const sessions = raw.map(fromSaved).filter((s): s is Session => s !== null);
+      sessions.forEach((s) => saved.current.set(s.key, s));
+      dispatch({ type: "reloadSessions", sessions });
+    };
+    window.addEventListener(RELOAD_SESSIONS_EVENT, onReload);
+    return () => window.removeEventListener(RELOAD_SESSIONS_EVENT, onReload);
+  }, []);
 
   const addWorkspace = useCallback(async () => {
     const dir = await open({ directory: true, multiple: false, title: "워크스페이스 폴더 선택" });
@@ -951,6 +965,13 @@ export default function App() {
         category: "설정",
         keywords: ["mcp", "servers", "tools"],
         run: () => setSettingsTab("mcp"),
+      }),
+      registerCommand({
+        id: "settings.migrate",
+        title: "대화 이전하기",
+        category: "설정",
+        keywords: ["migrate", "move", "path", "restore", "대화", "이전", "경로", "복원"],
+        run: () => setSettingsTab("migrate"),
       }),
       registerCommand({
         id: "settings.about",

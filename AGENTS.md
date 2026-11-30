@@ -21,7 +21,7 @@ Backend `src-tauri/src/` (crate `baton_lib`; `main.rs` only calls into `lib.rs`)
 - `worktree.rs` — per-task git worktrees from a snapshot incl. uncommitted files; linked dirs (`node_modules`,
   `target`, `.venv`, `venv`); three-way per-file merge back; `native_path` for git's `C:/…` output.
 - `agents.rs` — agent definitions (`agents.json` in config dir, defaults for claude/codex/antigravity/dsh), install/launch.
-- `teams.rs` — team rosters the lead may delegate to (agent + profile + settings + role line; "auto" built in).
+- `teams.rs` — team rosters the lead may delegate to (agent + profile + settings + role line; "auto" built in); `teams_export`/`teams_import_read` read and write `.baton-team.json` team files (format/version checks, 1 MB limit).
 - `profiles.rs` — named accounts per agent (own home dir via `profileEnv`); `login.rs` — terminal-based ACP auth.
 - `usage.rs` — plan limits read outside ACP (same `groups/buckets` shape for UI and `list_agents`).
 - `history.rs` — chat transcripts as JSON in `<workspace>/.baton/sessions/`; `legacy.rs` — migration from "Agent Hub".
@@ -30,6 +30,7 @@ Backend `src-tauri/src/` (crate `baton_lib`; `main.rs` only calls into `lib.rs`)
 - `attachments.rs` — attached files → ACP prompt content (image / embedded resource / resource_link).
 - `extensions.rs` — downloadable data-only extensions: registry fetch over https/local path, sha256-checked install into
   app data, `state.json`.
+- `migrate.rs` — "대화 이전하기": rewrites an old project path to the new one in `.baton/sessions`, Claude `projects/*` (+`.claude.json`) and Codex sessions (only `cwd` keys), backups first to `<app data>/migrate-backups/<ms>/`; verifies Claude's folder-name encoding at runtime; commands `migrate_scan/migrate_orphans/migrate_apply`.
 - `files.rs` — sandboxed workspace fs (list/read/atomic write/stat/rename/trash); defines `FsError`; rejects `..`/escaping symlinks.
 - `git.rs` — Source-control commands (status, stage, commit, branches, push/pull, log); `gitdiff.rs` — original/modified
   texts for diff tabs; `gitblame.rs` — blame hunks for the editor gutter; `search.rs` — text search (`ignore` + `regex`) and `list_files`.
@@ -48,9 +49,10 @@ Frontend `src/`:
   `concurrency.ts` (other conversations working in the same folder), `handoff.ts` (lead handoff memo), `usage.ts` (quota extraction per agent
   family), `codeNav.ts`, `chatNav.ts`, `platform.ts`, `update.ts`; `styles.css` (tokens) and `scrollbars.css`.
 - `components/` — `ChatView`, `Composer`, `Messages`, `Turn`, `TaskCard`, `Sidebar`, `SettingsModal`, `TeamsPanel`,
-  `UsagePanel`, `ExtensionsPanel`, `AppearancePanel` (Settings → 화면 theme pickers), `McpPanel`, `NotificationsPanel`, `GuideBanner`, `TerminalView`, `ProLayout`
+  `UsagePanel`, `ExtensionsPanel`, `AppearancePanel` (Settings → 화면 theme pickers), `McpPanel`, `MigratePanel` (Settings → 대화 이전, orphan list + `RELOAD_SESSIONS_EVENT`), `MigrateBanner` (chat banner offering the move), `NotificationsPanel`, `GuideBanner`, `TerminalView`, `ProLayout`
   (+`proLayoutState.ts`), `PermissionCard`, `ContextMenu`, `Popover`, banners…
   - `CommandCenter.tsx` — title-bar quick open (files + conversations), command palette (`>`), and go-to-line (`:`).
+  - `teamTransfer.ts` — pure helpers for team export/import: file names, import warnings (`importIssues`), fixes, overwrite/copy planning.
 - `components/code/` — CodeMirror 6 editor: `CodeEditor.tsx`, `FileTree.tsx`, `editorStore.ts` (open tabs per root),
   `cmEngine.ts`/`cmDiffEngine.ts` (lazy-loaded), `codeHelpers.ts` (pure), `ExtensionHintBar.tsx`, `gitGutter.ts`, `blameGutter.ts`.
 - `components/git/` — `GitPanel.tsx`, `gitHelpers.ts`, `gitGraph.ts` (commit graph lanes).
