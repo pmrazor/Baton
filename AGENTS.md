@@ -17,7 +17,7 @@ Backend `src-tauri/src/` (crate `baton_lib`; `main.rs` only calls into `lib.rs`)
   TOML parse for import.
 - `orchestra.rs` (largest) — agent mode: axum MCP server on 127.0.0.1 with per-lead bearer tokens; tools
   `list_agents, delegate, wait, get_result, send_followup, merge_task, discard_task, cancel`; task state machine,
-  `run_turn` (one task turn), per-workspace write lock, inbox, limits, permission auto-handling for Baton tools.
+  `run_turn` (one task turn; `delegate`'s `continue_from` reuses a finished task's ACP session, recreating its worktree at the same path via `worktree::create_at`), per-workspace write lock, inbox, limits, permission auto-handling for Baton tools.
 - `worktree.rs` — per-task git worktrees from a snapshot incl. uncommitted files; linked dirs (`node_modules`,
   `target`, `.venv`, `venv`); three-way per-file merge back; `native_path` for git's `C:/…` output.
 - `agents.rs` — agent definitions (`agents.json` in config dir, defaults for claude/codex/antigravity/dsh), install/launch.

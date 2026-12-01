@@ -512,9 +512,24 @@ export function reducer(state: State, action: Action): State {
     case "taskUpdate":
       return applyTask(state, action.task);
     case "taskSession": {
-      const { task, session, brief, attachments } = action.event;
+      const { task, session, brief, attachments, continued } = action.event;
       const key = sessionKey(session.agentId, session.sessionId);
-      if (state.sessions.some((s) => s.key === key)) return applyTask(state, task);
+      if (state.sessions.some((s) => s.key === key)) {
+        if (!continued) return applyTask(state, task);
+        // A new task continues this chat: re-parent it and show the new brief.
+        const now = Date.now();
+        const next = mapSession(state, key, (s) => ({
+          ...s,
+          title: task.title,
+          updatedAt: now,
+          parent: s.parent ? { ...s.parent, taskId: task.id } : s.parent,
+          items: [
+            ...s.items,
+            { kind: "brief", id: nextId(), text: brief, label: "이어서 맡긴 작업", startedAt: now, ...briefFiles(attachments) },
+          ],
+        }));
+        return applyTask(next, task);
+      }
       const now = Date.now();
       const sub: Session = {
         key,
@@ -634,12 +649,17 @@ function applyTask(state: State, task: TaskInfo): State {
   if (task.sessionId) {
     const running = task.status === "running";
     const finished = !isTaskActive(task.status);
-    next = mapSession(next, sessionKey(task.agentId, task.sessionId), (s) => ({
-      ...s,
-      busy: running,
-      updatedAt: Date.now(),
-      items: finished ? stampTurnDuration(s.items) : s.items,
-    }));
+    // A chat continued by a later task (continue_from) follows that task, not this one.
+    next = mapSession(next, sessionKey(task.agentId, task.sessionId), (s) =>
+      s.parent && s.parent.taskId !== task.id
+        ? s
+        : {
+            ...s,
+            busy: running,
+            updatedAt: Date.now(),
+            items: finished ? stampTurnDuration(s.items) : s.items,
+          },
+    );
   }
   return next;
 }

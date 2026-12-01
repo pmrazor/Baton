@@ -74,6 +74,7 @@ You can hand work to team members with the baton tools:
 - The user can message a member directly; those messages come back to you as user_notes.
 - Tool results may carry user_messages the user typed meanwhile; follow them.
 - If a task report says it is stalled, cancel it and delegate it to another member (or use the same brief).
+- For follow-on work related to a member's earlier task, prefer delegate with continue_from (the member keeps its context, fewer tokens); for unrelated work, start fresh.
 - Answer the user in the language they used.";
 
 /// Sent ahead of each user message to a lead (not shown in the UI). Server
@@ -88,6 +89,7 @@ The user turned on agent mode: split the work across your team instead of doing 
 When delegating, name the relevant files, functions, and exact checks to run so members don't have to explore.
 Tool results may carry user_messages the user typed meanwhile; follow them.
 Work alone only if the whole request is a quick question or a one-line change.
+For follow-on work related to a member's earlier task, prefer delegate with continue_from (the member keeps its context, fewer tokens); for unrelated work, start fresh.
 If a task report says it is stalled, cancel it and delegate it to another member (or use the same brief).
 When a task adds, removes or moves files or changes commands or conventions, tell that member to update AGENTS.md (if the repo has one) in the same task.
 ";
@@ -105,6 +107,11 @@ Use targeted search (rg / grep) instead of listing or reading whole directories.
 If the repo has AGENTS.md or CLAUDE.md, rely on it for the project layout instead of re-exploring. \
 If your change adds, removes or moves files or changes commands, update AGENTS.md accordingly when it exists. \
 Finish with a short report: what you did, files you changed, and anything left undone or uncertain.";
+
+/// Heads the first prompt of a task that continues an earlier task's session.
+const CONTINUE_PREAMBLE: &str = "\
+[Baton] New task from the lead, continuing in the same session. Your working copy was refreshed from the current \
+workspace (your earlier changes are in it if they were merged). The same rules as before apply.";
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -185,6 +192,18 @@ pub struct TaskInfo {
     /// silent for `STALL_AFTER`, cleared when it speaks again or moves.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stalled_since: Option<u64>,
+    /// Earlier task whose session this task continues.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continued_from: Option<String>,
+}
+
+/// The earlier task a new one continues (copied out of the task table).
+struct ContinuedTask {
+    id: String,
+    session_id: Option<String>,
+    member_id: String,
+    isolated: bool,
+    worktree_path: Option<std::path::PathBuf>,
 }
 
 struct Task {
@@ -207,6 +226,9 @@ struct Task {
     movable: bool,
     /// Member the user asked to move the task to; picked up by `run_turn`.
     reassign_to: Option<Member>,
+    /// Where the task's worktree was (kept after merge/discard): a continued
+    /// task's session needs its working copy at the same path.
+    worktree_path: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -689,6 +711,9 @@ impl Orchestra {
         let profiles = self.app.state::<Arc<Profiles>>();
         let tasks = self.tasks.lock().unwrap();
         let now = now_secs();
+        let lead_session = lead.session_id.clone().unwrap_or_default();
+        let worktree_ok =
+            team.isolation == "worktree" && worktree::repo_root(std::path::Path::new(&lead.cwd)).is_some();
         let members: Vec<Value> = team
             .members
             .iter()
@@ -710,6 +735,16 @@ impl Orchestra {
                     "usage": usage_summary(hub.quota(&m.agent_id, &m.profile_id)),
                     "active_tasks": active,
                 });
+                let mut cont: Vec<&Task> = tasks
+                    .values()
+                    .filter(|t| t.member.id == m.id && t.info.lead_session_id == lead_session && self.continuable(&tasks, t, worktree_ok))
+                    .collect();
+                cont.sort_by_key(|t| std::cmp::Reverse(t.info.ended_at.unwrap_or(0)));
+                let cont: Vec<Value> =
+                    cont.iter().take(3).map(|t| json!({ "task_id": t.info.id, "title": t.info.title })).collect();
+                if !cont.is_empty() {
+                    entry["continuable_tasks"] = json!(cont);
+                }
                 if let Some(until) = self.limited_until(&hub, m) {
                     entry["available"] = json!(false);
                     entry["limited_until"] = json!(limit_text(now, until));
@@ -722,9 +757,70 @@ impl Orchestra {
         json!({ "team": team.name, "max_parallel_tasks": team.max_parallel, "isolation": isolation, "members": members })
     }
 
+    /// Could a new writing task continue `t`'s session (see `check_continue`)?
+    fn continuable(&self, tasks: &HashMap<String, Task>, t: &Task, worktree_ok: bool) -> bool {
+        let session_busy = session_in_use(tasks, &t.info);
+        check_continue(
+            &ContinueCandidate {
+                status: &t.info.status,
+                session_id: t.info.session_id.as_deref(),
+                lead_session_id: &t.info.lead_session_id,
+                member_id: &t.info.member_id,
+                isolated: t.info.isolated,
+                has_sandbox: t.sandbox.is_some(),
+                session_busy,
+            },
+            &t.info.lead_session_id,
+            None,
+            worktree_ok,
+            true,
+        )
+        .is_ok()
+    }
+
     fn delegate(&self, token: &str, lead: &Lead, args: &Value) -> Result<Value, String> {
         let team: Team = self.app.state::<Teams>().get(&lead.team_id);
-        let member_id = args.get("member").and_then(Value::as_str).ok_or("member is required")?;
+        let continue_from = args.get("continue_from").and_then(Value::as_str);
+        let writes = args.get("writes_files").and_then(Value::as_bool).unwrap_or(true);
+        let git = worktree::repo_root(std::path::Path::new(&lead.cwd)).is_some();
+        let worktree_ok = team.isolation == "worktree" && git;
+        let lead_session_id = lead.session_id.clone().ok_or("lead session is not ready yet")?;
+        // The earlier task being continued, validated against the lead and the member asked for.
+        let continued: Option<ContinuedTask> = match continue_from {
+            None => None,
+            Some(old_id) => {
+                let tasks = self.tasks.lock().unwrap();
+                let old = tasks.get(old_id).ok_or_else(|| format!("continue_from: unknown task '{old_id}'"))?;
+                let session_busy = session_in_use(&tasks, &old.info);
+                check_continue(
+                    &ContinueCandidate {
+                        status: &old.info.status,
+                        session_id: old.info.session_id.as_deref(),
+                        lead_session_id: &old.info.lead_session_id,
+                        member_id: &old.info.member_id,
+                        isolated: old.info.isolated,
+                        has_sandbox: old.sandbox.is_some(),
+                        session_busy,
+                    },
+                    &lead_session_id,
+                    args.get("member").and_then(Value::as_str),
+                    worktree_ok,
+                    writes,
+                )?;
+                Some(ContinuedTask {
+                    id: old_id.to_string(),
+                    session_id: old.info.session_id.clone(),
+                    member_id: old.info.member_id.clone(),
+                    isolated: old.info.isolated,
+                    worktree_path: old.worktree_path.clone(),
+                })
+            }
+        };
+        let member_id = match (&continued, args.get("member").and_then(Value::as_str)) {
+            (Some(c), _) => c.member_id.as_str(),
+            (None, Some(m)) => m,
+            (None, None) => return Err("member is required".into()),
+        };
         let member = team
             .members
             .iter()
@@ -751,11 +847,11 @@ impl Orchestra {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .unwrap_or_else(|| task_text.chars().take(40).collect());
-        let writes = args.get("writes_files").and_then(Value::as_bool).unwrap_or(true);
         let attachments = task_attachments(args)?;
-        let lead_session_id = lead.session_id.clone().ok_or("lead session is not ready yet")?;
-        let isolated =
-            writes && team.isolation == "worktree" && worktree::repo_root(std::path::Path::new(&lead.cwd)).is_some();
+        let isolated = match &continued {
+            Some(c) => c.isolated,
+            None => writes && worktree_ok,
+        };
 
         let id = format!("{}-{}", self.run_id, self.next_task.fetch_add(1, Ordering::Relaxed));
         let info = TaskInfo {
@@ -766,7 +862,7 @@ impl Orchestra {
             member_id: member.id.clone(),
             member_name: member.name.clone(),
             agent_id: member.agent_id.clone(),
-            session_id: None,
+            session_id: continued.as_ref().and_then(|c| c.session_id.clone()),
             status: "queued".into(),
             writes,
             started_at: None,
@@ -781,6 +877,7 @@ impl Orchestra {
             limit_hit: false,
             usage: None,
             stalled_since: None,
+            continued_from: continued.as_ref().map(|c| c.id.clone()),
         };
         self.tasks.lock().unwrap().insert(
             id.clone(),
@@ -798,6 +895,7 @@ impl Orchestra {
                 last_activity_ms: now_ms(),
                 movable: false,
                 reassign_to: None,
+                worktree_path: continued.as_ref().and_then(|c| c.worktree_path.clone()),
             },
         );
         self.emit_task(&id);
@@ -818,6 +916,13 @@ impl Orchestra {
             }
             if task.info.isolated && task.sandbox.is_none() {
                 return Err("this task was already merged or discarded; delegate a new task instead".into());
+            }
+            // Its session now belongs to a task that continued it.
+            if let Some(next) = tasks.values().find(|t| t.info.continued_from.as_deref() == Some(id)) {
+                return Err(format!(
+                    "task '{}' continued this task's session; send_followup to that task instead",
+                    next.info.id
+                ));
             }
             writes.unwrap_or(task.info.writes)
         };
@@ -1278,10 +1383,17 @@ async fn run_turn(app: AppHandle, token: String, task_id: String, message: Strin
         return;
     }
 
-    let (mut member, mut cwd, isolated, attachments) = {
+    let (mut member, mut cwd, isolated, attachments, old_path, mut continued) = {
         let tasks = orch.tasks.lock().unwrap();
         let Some(t) = tasks.get(&task_id) else { return };
-        (t.member.clone(), t.cwd.clone(), t.info.isolated, t.attachments.clone())
+        (
+            t.member.clone(),
+            t.cwd.clone(),
+            t.info.isolated,
+            t.attachments.clone(),
+            t.worktree_path.clone(),
+            first && t.info.continued_from.is_some(),
+        )
     };
 
     if first {
@@ -1291,7 +1403,13 @@ async fn run_turn(app: AppHandle, token: String, task_id: String, message: Strin
             let workspace = std::path::PathBuf::from(&cwd);
             let dir = orch.worktrees_dir.clone();
             let id = task_id.clone();
-            let created = tokio::task::spawn_blocking(move || worktree::create(&workspace, &dir, &id)).await;
+            // A continued task's session lives in the old worktree folder: recreate it there.
+            let at = old_path.filter(|_| continued);
+            let created = tokio::task::spawn_blocking(move || match at {
+                Some(path) => worktree::create_at(&workspace, &path, &id),
+                None => worktree::create(&workspace, &dir, &id),
+            })
+            .await;
             let sb = match created {
                 Ok(Ok(sb)) => sb,
                 Ok(Err(e)) => return fail(&orch, &task_id, &format!("작업 폴더(worktree)를 만들지 못했어요: {e}")),
@@ -1300,10 +1418,16 @@ async fn run_turn(app: AppHandle, token: String, task_id: String, message: Strin
             let rel = std::path::Path::new(&cwd).strip_prefix(&sb.repo).map(|p| p.to_path_buf()).unwrap_or_default();
             cwd = sb.path.join(rel).display().to_string();
             if let Some(t) = orch.tasks.lock().unwrap().get_mut(&task_id) {
+                t.worktree_path = Some(sb.path.clone());
                 t.sandbox = Some(sb);
             }
         }
-        if let Err(e) = start_session(&app, &task_id, &member, &cwd, &message, &attachments).await {
+        if continued {
+            // Same session as the earlier task: only re-point it and tell the UI.
+            if let Err(e) = continue_session(&app, &task_id, &member, &cwd, &message, &attachments) {
+                return fail(&orch, &task_id, &e);
+            }
+        } else if let Err(e) = start_session(&app, &task_id, &member, &cwd, &message, &attachments).await {
             return fail(&orch, &task_id, &e);
         }
     } else if let Some(info) = orch.tasks.lock().unwrap().get(&task_id).map(|t| t.info.clone()) {
@@ -1328,7 +1452,11 @@ async fn run_turn(app: AppHandle, token: String, task_id: String, message: Strin
         return;
     }
 
-    let prompt = if first { format!("{SUBTASK_PREAMBLE}\n\n{message}") } else { message.clone() };
+    let mut prompt = match (first, continued) {
+        (true, true) => format!("{CONTINUE_PREAMBLE}\n\n{message}"),
+        (true, false) => format!("{SUBTASK_PREAMBLE}\n\n{message}"),
+        _ => message.clone(),
+    };
     let mut switches = 0;
     let outcome = loop {
         let session_id = {
@@ -1371,8 +1499,18 @@ async fn run_turn(app: AppHandle, token: String, task_id: String, message: Strin
                 t.reassign_to.take()
             })
             .filter(|_| first && !cancelled(&orch));
+        // A continued task's old session may be gone (the agent restarted, the hub no longer
+        // knows it). The hub's errors don't tell that apart from other failures, so any
+        // non-limit error on the first try counts as "session gone", once: start a fresh
+        // session on the same member with the full preamble.
+        let session_gone = continued
+            && manual.is_none()
+            && !cancelled(&orch)
+            && matches!(&outcome, Err(e) if !is_limit_error(e));
         let (next, why, by_limit) = if let Some(next) = manual {
             (next, "stalled", false)
+        } else if session_gone {
+            (member.clone(), "session gone", false)
         } else {
         let error = match &outcome {
             Err(e) if is_limit_error(e) && !cancelled(&orch) => e.clone(),
@@ -1421,6 +1559,11 @@ async fn run_turn(app: AppHandle, token: String, task_id: String, message: Strin
         orch.set_status(&task_id, "starting");
         if let Err(e) = start_session(&app, &task_id, &next, &cwd, &message, &attachments).await {
             break Err(format!("reassigned {note}, but the new member failed to start: {e}"));
+        }
+        if continued {
+            // Now a plain fresh task: it needs the full preamble and no second "session gone" retry.
+            continued = false;
+            prompt = format!("{SUBTASK_PREAMBLE}\n\n{message}");
         }
         member = next;
         if by_limit {
@@ -1504,22 +1647,135 @@ async fn start_session(
         t.info.session_id = Some(session_id.clone());
         t.info.clone()
     };
-    let _ = app.emit(
-        "task-session",
-        json!({
-            "task": info,
-            "session": {
-                "agentId": member.agent_id,
-                "sessionId": session_id,
-                "cwd": cwd,
-                "launch": launch,
-                "configOptions": session.get("configOptions"),
-                "modes": session.get("modes"),
-            },
-            "brief": brief,
-            "attachments": attachments,
-        }),
+    emit_task_session(
+        app,
+        &info,
+        member,
+        &session_id,
+        cwd,
+        &launch,
+        session.get("configOptions"),
+        session.get("modes"),
+        brief,
+        attachments,
+        false,
     );
+    Ok(())
+}
+
+/// Link a continued task to its predecessor's still-open session: route the
+/// session's updates to the new task and tell the UI (`continued: true`).
+fn continue_session(
+    app: &AppHandle,
+    task_id: &str,
+    member: &Member,
+    cwd: &str,
+    brief: &str,
+    attachments: &[String],
+) -> Result<(), String> {
+    let orch = app.state::<Orchestra>();
+    let mut launch: Launch = member.launch.clone();
+    launch.insert(PROFILE_KEY.into(), member.profile_id.clone());
+    let info = orch.tasks.lock().unwrap().get(task_id).map(|t| t.info.clone()).ok_or("task is gone")?;
+    let session_id = info.session_id.clone().ok_or("task has no session")?;
+    orch.by_session.lock().unwrap().insert((member.agent_id.clone(), session_id.clone()), task_id.to_string());
+    emit_task_session(app, &info, member, &session_id, cwd, &launch, None, None, brief, attachments, true);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_task_session(
+    app: &AppHandle,
+    info: &TaskInfo,
+    member: &Member,
+    session_id: &str,
+    cwd: &str,
+    launch: &Launch,
+    config_options: Option<&Value>,
+    modes: Option<&Value>,
+    brief: &str,
+    attachments: &[String],
+    continued: bool,
+) {
+    let mut payload = json!({
+        "task": info,
+        "session": {
+            "agentId": member.agent_id,
+            "sessionId": session_id,
+            "cwd": cwd,
+            "launch": launch,
+            "configOptions": config_options,
+            "modes": modes,
+        },
+        "brief": brief,
+        "attachments": attachments,
+    });
+    if continued {
+        payload["continued"] = json!(true);
+    }
+    let _ = app.emit("task-session", payload);
+}
+
+/// Is another unfinished task running in `info`'s session?
+fn session_in_use(tasks: &HashMap<String, Task>, info: &TaskInfo) -> bool {
+    let Some(s) = &info.session_id else { return false };
+    tasks.values().any(|o| {
+        o.info.id != info.id
+            && !Orchestra::is_terminal(&o.info.status)
+            && o.info.agent_id == info.agent_id
+            && o.info.session_id.as_ref() == Some(s)
+    })
+}
+
+/// What `continue_from` needs to know about the earlier task.
+struct ContinueCandidate<'a> {
+    status: &'a str,
+    session_id: Option<&'a str>,
+    lead_session_id: &'a str,
+    member_id: &'a str,
+    isolated: bool,
+    /// Its worktree still exists (not merged or discarded yet).
+    has_sandbox: bool,
+    /// Another unfinished task already uses its session.
+    session_busy: bool,
+}
+
+/// Can a new task continue `old`'s session? `want_member` is the member the
+/// caller named, `worktree_ok` whether isolated tasks are possible now, `writes`
+/// whether the new task writes files. An isolated predecessor makes the new task
+/// isolated too (its session's folder is that worktree's path).
+fn check_continue(old: &ContinueCandidate, lead_session_id: &str, want_member: Option<&str>, worktree_ok: bool, writes: bool) -> Result<(), String> {
+    if old.lead_session_id != lead_session_id {
+        return Err("continue_from: that task belongs to another lead conversation".into());
+    }
+    if !Orchestra::is_terminal(old.status) {
+        return Err("continue_from: that task is still running; wait for it, or use send_followup".into());
+    }
+    if old.session_id.is_none() {
+        return Err("continue_from: that task has no session to continue; delegate fresh".into());
+    }
+    if old.session_busy {
+        return Err("continue_from: another task is already using that session; delegate fresh".into());
+    }
+    if let Some(m) = want_member {
+        if m != old.member_id {
+            return Err(format!(
+                "continue_from: that task ran on member '{}', not '{m}'; omit member or delegate fresh",
+                old.member_id
+            ));
+        }
+    }
+    if old.isolated {
+        if old.has_sandbox {
+            return Err("continue_from: that task's worktree is still unmerged; use send_followup on that task instead".into());
+        }
+        if !worktree_ok {
+            return Err("continue_from: that task ran in a worktree, which isn't available now; delegate fresh".into());
+        }
+    } else if writes && worktree_ok {
+        // Its session's folder is the real workspace, so writes would bypass the worktree.
+        return Err("continue_from: that task ran directly in the workspace but this one would run in a worktree; delegate fresh".into());
+    }
     Ok(())
 }
 
@@ -1830,13 +2086,14 @@ fn tool_list() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "member": { "type": "string", "description": "Member id from list_agents." },
+                    "member": { "type": "string", "description": "Member id from list_agents. May be omitted when continue_from is given." },
+                    "continue_from": { "type": "string", "description": "Task id of this member's earlier finished task (even merged/discarded): the new task runs in that task's session, so the member keeps what it already read. Use for related follow-on work; saves tokens." },
                     "title": { "type": "string", "description": "Short title shown to the user (a few words)." },
                     "task": { "type": "string", "description": "Complete, self-contained instructions. The member cannot see your conversation." },
                     "writes_files": { "type": "boolean", "description": "Whether the task modifies files. Read-only tasks run in parallel; writing tasks run one at a time. Default true." },
                     "attachments": { "type": "array", "items": { "type": "string", "description": "Absolute file path." }, "description": "Files to give the member (e.g. images the user attached); images are shown to it directly." }
                 },
-                "required": ["member", "task"]
+                "required": ["task"]
             }
         },
         {
@@ -2261,6 +2518,7 @@ mod tests {
                 limit_hit: false,
                 usage: None,
                 stalled_since: None,
+                continued_from: None,
             },
             member,
             cwd: "/work".into(),
@@ -2274,6 +2532,7 @@ mod tests {
             last_activity_ms: 0,
             movable: false,
             reassign_to: None,
+            worktree_path: None,
         }
     }
 
@@ -2515,6 +2774,7 @@ mod tests {
                 cached_write_tokens: 0,
             }),
             stalled_since: None,
+            continued_from: None,
         };
         let serialized = serde_json::to_value(&info).unwrap();
         assert_eq!(
@@ -2705,5 +2965,36 @@ mod tests {
         assert_eq!(wrapped_str["result"], json!("done"));
         assert_eq!(wrapped_str["user_messages"], obj["user_messages"]);
         assert_eq!(wrapped_str["user_messages_note"], json!(USER_MESSAGES_NOTE));
+    }
+    fn cand() -> ContinueCandidate<'static> {
+        ContinueCandidate {
+            status: "done",
+            session_id: Some("s1"),
+            lead_session_id: "lead",
+            member_id: "m1",
+            isolated: true,
+            has_sandbox: false,
+            session_busy: false,
+        }
+    }
+
+    #[test]
+    fn continue_from_checks() {
+        assert!(check_continue(&cand(), "lead", None, true, true).is_ok());
+        assert!(check_continue(&cand(), "lead", Some("m1"), true, false).is_ok(), "read-only still runs in the old worktree path");
+        let err = |c: ContinueCandidate, member: Option<&str>, wt: bool, w: bool| {
+            check_continue(&c, "lead", member, wt, w).unwrap_err()
+        };
+        assert!(err(cand(), Some("m2"), true, true).contains("not 'm2'"));
+        assert!(err(ContinueCandidate { status: "running", ..cand() }, None, true, true).contains("still running"));
+        assert!(err(ContinueCandidate { session_id: None, ..cand() }, None, true, true).contains("no session"));
+        assert!(err(ContinueCandidate { session_busy: true, ..cand() }, None, true, true).contains("already using"));
+        assert!(err(ContinueCandidate { lead_session_id: "other", ..cand() }, None, true, true).contains("another lead"));
+        assert!(err(ContinueCandidate { has_sandbox: true, ..cand() }, None, true, true).contains("send_followup"));
+        assert!(err(cand(), None, false, true).contains("isn't available"));
+        let shared = ContinueCandidate { isolated: false, ..cand() };
+        assert!(err(ContinueCandidate { isolated: false, ..cand() }, None, true, true).contains("delegate fresh"));
+        assert!(check_continue(&shared, "lead", None, true, false).is_ok(), "a read-only task may reuse a shared session");
+        assert!(check_continue(&shared, "lead", None, false, true).is_ok());
     }
 }

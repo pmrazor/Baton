@@ -325,6 +325,8 @@ export interface TaskInfo {
   stalledSince?: number | null;
   /** The lead's user message (turn) this task was created in. */
   turnId?: string;
+  /** Earlier task whose session this one continues. */
+  continuedFrom?: string;
 }
 
 /** A worktree task's unmerged files (`task_changes`). */

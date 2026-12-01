@@ -122,9 +122,26 @@ fn snapshot(dir: &Path, exclude: &[String], label: &str) -> Result<String, Strin
 pub fn create(workspace: &Path, worktrees_dir: &Path, task_id: &str) -> Result<Sandbox, String> {
     let repo = repo_root(workspace).ok_or("git 저장소가 아니에요")?;
     let base = snapshot(&repo, &[], &format!("{task_id}-base"))?;
-    std::fs::create_dir_all(worktrees_dir).map_err(|e| e.to_string())?;
     let name = repo.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
     let path = worktrees_dir.join(format!("{name}-{task_id}-{}", &base[..8.min(base.len())]));
+    add_worktree(repo, path, base)
+}
+
+/// Like `create`, but at exactly `path` (which must not exist yet): a continued
+/// task's session keeps the folder it was created in.
+pub fn create_at(workspace: &Path, path: &Path, label: &str) -> Result<Sandbox, String> {
+    let repo = repo_root(workspace).ok_or("git 저장소가 아니에요")?;
+    if path.exists() {
+        return Err(format!("{} 폴더가 이미 있어요", path.display()));
+    }
+    let base = snapshot(&repo, &[], &format!("{label}-base"))?;
+    add_worktree(repo, path.to_path_buf(), base)
+}
+
+fn add_worktree(repo: PathBuf, path: PathBuf, base: String) -> Result<Sandbox, String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
     run(git(&repo).arg("worktree").arg("add").arg("--detach").arg(&path).arg(&base))?;
 
     let mut linked = Vec::new();
@@ -652,6 +669,22 @@ pub(crate) mod tests {
         // Not a git repo: empty list.
         assert!(list_unmerged(&std::env::temp_dir().join("baton-no-such-dir")).is_empty());
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn create_at_recreates_a_removed_worktree_at_the_same_path() {
+        let (root, repo) = test_repo("wt-create-at", &[("a.txt", "one\n")]);
+        let sb = create(&repo, &root.join("wts"), "t1").unwrap();
+        let path = sb.path.clone();
+        remove(&sb);
+        assert!(!path.exists());
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        let again = create_at(&repo, &path, "t2").unwrap();
+        assert_eq!(again.path, path);
+        assert_eq!(std::fs::read_to_string(path.join("a.txt")).unwrap(), "two\n");
+        assert!(create_at(&repo, &path, "t3").is_err(), "an existing folder is refused");
+        remove(&again);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

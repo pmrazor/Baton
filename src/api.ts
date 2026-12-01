@@ -396,6 +396,8 @@ export interface TaskSessionEvent {
   brief: string;
   /** File paths the lead attached to the task. */
   attachments?: string[];
+  /** The task continues an earlier task's session (same chat, new task). */
+  continued?: boolean;
 }
 
 export async function subscribe(h: HubEvents): Promise<UnlistenFn> {

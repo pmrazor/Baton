@@ -271,6 +271,34 @@ describe("agent mode tasks", () => {
     expect(session(state, "old", "dsh").items.filter((i) => i.kind === "notice")).toHaveLength(1);
   });
 
+  it("re-parent a continued task's chat and add its brief", () => {
+    const first = {
+      task: task("a1-1", { sessionId: "sub", status: "running" }),
+      session: { agentId: "dsh", sessionId: "sub", cwd: "/wt", launch: {}, configOptions: null, modes: null },
+      brief: "Write the tests",
+    };
+    let state = run(lead(), { type: "taskSession", event: first });
+    state = run(state, { type: "taskUpdate", task: task("a1-1", { sessionId: "sub", status: "done" }) });
+    state = run(state, {
+      type: "taskSession",
+      event: {
+        ...first,
+        task: task("a1-2", { sessionId: "sub", status: "running", title: "Next step", continuedFrom: "a1-1" }),
+        brief: "Now the docs",
+        continued: true,
+      },
+    });
+    const sub = session(state, "sub", "dsh");
+    expect(state.sessions.filter((s) => s.key === "dsh:sub")).toHaveLength(1);
+    expect(sub.parent).toEqual({ key: "claude:lead", taskId: "a1-2" });
+    expect(sub.title).toBe("Next step");
+    expect(sub.items.at(-1)).toMatchObject({ kind: "brief", text: "Now the docs", label: "이어서 맡긴 작업" });
+    expect(sub.busy).toBe(true);
+    // A late update of the earlier task must not settle the chat the new task is running in.
+    state = run(state, { type: "taskUpdate", task: task("a1-1", { sessionId: "sub", status: "done" }) });
+    expect(session(state, "sub", "dsh").busy).toBe(true);
+  });
+
   it("show the files the lead passed on under its brief", () => {
     const event = {
       task: task("a1-1", { sessionId: "sub", status: "running" }),

@@ -101,6 +101,7 @@ export default function TaskCard({
                 <span className="task-sub" title={t.error ?? undefined}>
                   {t.memberName} · {sub}
                 </span>
+                {t.continuedFrom && <span className="task-sub">이전 작업에 이어서 진행</span>}
                 {reassignedLine && (
                   <span className="task-sub task-reassigned" title={reassignedLine}>
                     {reassignedLine}
