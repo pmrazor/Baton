@@ -11,6 +11,7 @@ file-writing task runs in its own git worktree and is merged back by Baton.
 Backend `src-tauri/src/` (crate `baton_lib`; `main.rs` only calls into `lib.rs`):
 - `lib.rs` — app setup, Tauri state, ALL `#[tauri::command]` wrappers for hub/orchestra/teams/profiles, and the
   `generate_handler![…]` list (every new command must be registered there; module commands like `files::fs_read` too).
+  `app_install_kind` reports `appimage` / `package` (deb/rpm/pacman) / `bundle` (macOS/Windows) for the updater.
 - `hub.rs` — owns agent processes ("runtimes") and ACP sessions; turns agent traffic into events; usage/limits plumbing.
 - `acp.rs` — ACP JSON-RPC 2.0 transport over a child's stdin/stdout (requests, responses, agent-initiated calls).
 - `mcp.rs` — shared MCP servers (`mcp.json`) merged into every ACP session's `mcpServers`; connection check over stdio/http;
@@ -34,7 +35,7 @@ Backend `src-tauri/src/` (crate `baton_lib`; `main.rs` only calls into `lib.rs`)
 - `files.rs` — sandboxed workspace fs (list/read/atomic write/stat/rename/trash); defines `FsError`; rejects `..`/escaping symlinks.
 - `git.rs` — Source-control commands (status, stage, commit, branches, push/pull, log); `gitdiff.rs` — original/modified
   texts for diff tabs; `gitblame.rs` — blame hunks for the editor gutter; `search.rs` — text search (`ignore` + `regex`) and `list_files`.
-- `terminal.rs` — PTY terminals (`terminal-output` / `terminal-exit` events); `shell_env.rs` — login-shell PATH for GUI launches.
+- `terminal.rs` — PTY terminals (`terminal-output` / `terminal-exit` events); `shell_env.rs` — login-shell PATH for GUI launches (read via a POSIX `sh` so fish works) and AppImage child-env cleanup (`clean_command`/`clean_pty_command` strip `LD_LIBRARY_PATH`, GTK/GIO/`APPDIR` entries etc. from every spawned program).
 
 Frontend `src/`:
 - `App.tsx` — shell, wires `subscribe()` events into the reducer, simple/pro layouts. `main.tsx` — entry.
@@ -47,7 +48,7 @@ Frontend `src/`:
 - `commands/` — command center helpers: `registry.ts` (command registry + recent ordering), `fuzzy.ts` (fuzzy scoring/ranking), `conversationSearch.ts` (past conversation content search).
 - Small modules: `composerBus.ts` (attach/insert into composer), `notify.ts` (desktop notifications, coalescing queue),
   `concurrency.ts` (other conversations working in the same folder), `handoff.ts` (lead handoff memo), `usage.ts` (quota extraction per agent
-  family), `codeNav.ts`, `chatNav.ts`, `platform.ts`, `update.ts`; `styles.css` (tokens) and `scrollbars.css`.
+  family), `codeNav.ts`, `chatNav.ts`, `platform.ts`, `update.ts` (updater; `updateMode`: package installs only notify and link the release); `styles.css` (tokens) and `scrollbars.css`.
 - `components/` — `ChatView`, `Composer`, `Messages`, `Turn`, `TaskCard`, `Sidebar`, `SettingsModal`, `TeamsPanel`,
   `UsagePanel`, `ExtensionsPanel`, `AppearancePanel` (Settings → 화면 theme pickers), `McpPanel`, `MigratePanel` (Settings → 대화 이전, orphan list + `RELOAD_SESSIONS_EVENT`), `MigrateBanner` (chat banner offering the move), `NotificationsPanel`, `GuideBanner`, `TerminalView`, `ProLayout`
   (+`proLayoutState.ts`), `PermissionCard`, `ContextMenu`, `Popover`, banners…
@@ -59,6 +60,10 @@ Frontend `src/`:
 - `components/search/` — `SearchPanel.tsx`, `searchStore.ts`, `searchHelpers.ts`.
 - `extensions/` — registry content: `index.json` + `<id>/extension.json` per extension (see `extensions/README.md`);
   `lang-*` grammar and `theme-*` color-theme extensions. `scripts/build-extension-index.mjs` regenerates the index with sha256.
+
+Packaging: `packaging/arch/` — `PKGBUILD.in` (Arch/CachyOS `baton-bin`, repackages the release `.deb`; the `arch-pkgbuild` job in
+`.github/workflows/release.yml` fills version/sha256 and uploads `PKGBUILD` to the release) and a Korean `README.md`.
+Bundle targets (`src-tauri/tauri.conf.json`): app, dmg, nsis, deb, rpm, appimage.
 
 ## How a request flows
 1. UI action → `api.ts` wrapper → `invoke("cmd", args)` → command in `lib.rs` (or `files::`/`git::`/… module) → hub/module logic.

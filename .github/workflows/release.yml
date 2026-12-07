@@ -79,9 +79,45 @@ jobs:
 
             - macOS (Apple Silicon): `.dmg`
             - Windows (x64): `-setup.exe`
-            - Linux (x64): `.AppImage` or `.deb`
+            - Linux (x64): `.AppImage`, `.deb` (Debian/Ubuntu), `.rpm` (Fedora), or `PKGBUILD` (Arch/CachyOS: `makepkg -si`)
 
             Baton needs the agents you want to use installed separately (Node.js for Claude Code, `dsh` for DeepSeek).
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+  # Arch/CachyOS: fill packaging/arch/PKGBUILD.in with the release .deb's
+  # version and sha256 and upload it to the same draft release as `PKGBUILD`.
+  arch-pkgbuild:
+    needs: build
+    runs-on: ubuntu-22.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build PKGBUILD
+        run: |
+          set -euo pipefail
+          VERSION=$(jq -r .version src-tauri/tauri.conf.json)
+          # pacman's pkgver can't contain "-" (0.1.0-alpha.1 -> 0.1.0_alpha.1).
+          PKGVER=${VERSION//-/_}
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          # The release is still a draft; gh finds drafts by tag name.
+          gh release download "v$VERSION" --pattern '*_amd64.deb' --dir dist
+          DEB="dist/Baton_${VERSION}_amd64.deb"
+          test -f "$DEB"
+          SHA256=$(sha256sum "$DEB" | cut -d' ' -f1)
+          sed -e "s/@VERSION@/$VERSION/g" \
+              -e "s/@PKGVER@/$PKGVER/g" \
+              -e "s/@SHA256@/$SHA256/g" \
+              packaging/arch/PKGBUILD.in > PKGBUILD
+          if grep -qE '@[A-Z0-9]+@' PKGBUILD; then
+            echo "PKGBUILD still has placeholders" >&2
+            exit 1
+          fi
+          cat PKGBUILD
+
+      - name: Upload PKGBUILD
+        run: gh release upload "v$VERSION" PKGBUILD --clobber

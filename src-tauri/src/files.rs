@@ -206,6 +206,7 @@ fn git_ignored(canon_root: &Path, entries: &[FsEntry]) -> HashSet<String> {
     }
 
     let mut cmd = Command::new("git");
+    crate::shell_env::clean_command(&mut cmd);
     cmd.arg("-C")
         .arg(canon_root)
         .args(["check-ignore", "-z", "--stdin"])

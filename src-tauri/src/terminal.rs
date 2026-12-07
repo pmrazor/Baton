@@ -197,6 +197,7 @@ fn shell_command(cwd: &str) -> CommandBuilder {
             .unwrap_or_else(|| "cmd.exe".into());
         CommandBuilder::new(shell)
     };
+    crate::shell_env::clean_pty_command(&mut cmd);
     cmd.cwd(cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");

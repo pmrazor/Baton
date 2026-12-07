@@ -36,6 +36,25 @@ pub fn command_line(command: &str, args: &[String], env: &[(String, String)]) ->
     }
 }
 
+/// Linux terminal emulators to try, after `$TERMINAL`.
+const LINUX_TERMINALS: &[&str] = &[
+    "x-terminal-emulator", "kgx", "ptyxis", "gnome-terminal", "konsole", "xfce4-terminal", "kitty", "alacritty",
+    "wezterm", "foot", "ghostty", "xterm",
+];
+
+/// Arguments that make `term` run `sh -c <script>`.
+fn terminal_args(term: &str, script: &str) -> Vec<String> {
+    let name = std::path::Path::new(term).file_name().and_then(|n| n.to_str()).unwrap_or(term);
+    let prefix: &[&str] = match name {
+        "gnome-terminal" | "kgx" | "ptyxis" => &["--"],
+        "xfce4-terminal" => &["-x"],
+        "kitty" | "foot" => &[],
+        "wezterm" => &["start", "--"],
+        _ => &["-e"],
+    };
+    prefix.iter().copied().chain(["sh", "-c", script]).map(String::from).collect()
+}
+
 pub fn open_in_terminal(cmdline: &str) -> Result<(), String> {
     // Terminal.app starts a fresh login shell; elsewhere the terminal inherits
     // this process's environment, so hand it the up-to-date PATH.
@@ -59,16 +78,17 @@ pub fn open_in_terminal(cmdline: &str) -> Result<(), String> {
     } else if cfg!(windows) {
         with_path(Command::new("cmd")).args(["/C", "start", "", "cmd", "/K", cmdline]).spawn()
     } else {
-        let script = format!("{cmdline}; echo; read -p '완료되면 Enter를 누르세요...' _");
-        ["x-terminal-emulator", "gnome-terminal", "konsole", "xterm"]
+        let script = format!("{cmdline}; printf '\\n완료되면 Enter를 누르세요...'; read _");
+        let mut candidates: Vec<String> = std::env::var("TERMINAL").ok().filter(|t| !t.trim().is_empty()).into_iter().collect();
+        candidates.extend(LINUX_TERMINALS.iter().map(|t| t.to_string()));
+        candidates
             .iter()
+            .filter(|term| crate::agents::command_exists(term))
             .find_map(|term| {
-                let mut cmd = with_path(Command::new(term));
-                if *term == "gnome-terminal" {
-                    cmd.args(["--", "sh", "-c", &script]);
-                } else {
-                    cmd.args(["-e", "sh", "-c", &script]);
-                }
+                let mut base = Command::new(term);
+                crate::shell_env::clean_command(&mut base); // before with_path: keep its PATH
+                let mut cmd = with_path(base);
+                cmd.args(terminal_args(term, &script));
                 cmd.spawn().ok()
             })
             .ok_or_else(|| std::io::Error::other("터미널 프로그램을 찾지 못했습니다"))
@@ -78,7 +98,21 @@ pub fn open_in_terminal(cmdline: &str) -> Result<(), String> {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::command_line;
+    use super::{command_line, terminal_args};
+
+    #[test]
+    fn terminal_argument_forms() {
+        let a = |t: &str| terminal_args(t, "S");
+        assert_eq!(a("gnome-terminal"), ["--", "sh", "-c", "S"]);
+        assert_eq!(a("ptyxis"), ["--", "sh", "-c", "S"]);
+        assert_eq!(a("konsole"), ["-e", "sh", "-c", "S"]);
+        assert_eq!(a("/usr/bin/xterm"), ["-e", "sh", "-c", "S"]);
+        assert_eq!(a("xfce4-terminal"), ["-x", "sh", "-c", "S"]);
+        assert_eq!(a("kitty"), ["sh", "-c", "S"]);
+        assert_eq!(a("foot"), ["sh", "-c", "S"]);
+        assert_eq!(a("wezterm"), ["start", "--", "sh", "-c", "S"]);
+        assert_eq!(a("mytermcustom"), ["-e", "sh", "-c", "S"]);
+    }
 
     #[test]
     fn quotes_env_paths_with_spaces() {

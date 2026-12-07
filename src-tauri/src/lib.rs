@@ -40,6 +40,23 @@ async fn list_agents(hub: State<'_, Hub>) -> Result<Vec<AgentInfo>, HubError> {
     Ok(hub.list().await)
 }
 
+/// How this copy of Baton was installed, so the UI knows whether the updater
+/// can replace it: "appimage" (Linux AppImage, self-updating), "package"
+/// (deb/rpm/pacman install, updated by the system package manager) or
+/// "bundle" (macOS/Windows installers).
+#[tauri::command]
+fn app_install_kind() -> &'static str {
+    install_kind(cfg!(target_os = "linux"), std::env::var_os("APPIMAGE").is_some())
+}
+
+fn install_kind(linux: bool, appimage: bool) -> &'static str {
+    match (linux, appimage) {
+        (false, _) => "bundle",
+        (true, true) => "appimage",
+        (true, false) => "package",
+    }
+}
+
 /// Read PATH again (an agent may have just been installed) and list agents.
 #[tauri::command]
 async fn refresh_agents(hub: State<'_, Hub>) -> Result<Vec<AgentInfo>, HubError> {
@@ -609,6 +626,7 @@ pub fn run() {
             migrate::migrate_apply,
             guide::set_guide_mode,
             list_agents,
+            app_install_kind,
             agents_config_path,
             mcp_list,
             mcp_save,
@@ -713,4 +731,17 @@ pub fn run() {
                 app.state::<Terminals>().kill_all();
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::install_kind;
+
+    #[test]
+    fn install_kind_by_platform() {
+        assert_eq!(install_kind(false, false), "bundle");
+        assert_eq!(install_kind(false, true), "bundle");
+        assert_eq!(install_kind(true, true), "appimage");
+        assert_eq!(install_kind(true, false), "package");
+    }
 }

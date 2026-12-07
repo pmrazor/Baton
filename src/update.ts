@@ -1,5 +1,35 @@
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { api, type InstallKind } from "./api";
+
+/** Where package installs (deb/rpm/pacman) get the new version. */
+export const RELEASES_URL = "https://github.com/pmrazor/Baton/releases/latest";
+
+/**
+ * "install": the updater downloads and replaces the app (macOS/Windows, AppImage).
+ * "notify": a system package the updater must not touch; only point at the release.
+ */
+export type UpdateMode = "install" | "notify";
+
+export function updateMode(kind: InstallKind): UpdateMode {
+  return kind === "package" ? "notify" : "install";
+}
+
+let modePromise: Promise<UpdateMode> | null = null;
+
+/** The update mode for this install, asked once; falls back to "install" if the backend can't tell. */
+export function currentUpdateMode(): Promise<UpdateMode> {
+  modePromise ??= api
+    .appInstallKind()
+    .then(updateMode)
+    .catch((): UpdateMode => "install");
+  return modePromise;
+}
+
+export function openReleasesPage() {
+  return openUrl(RELEASES_URL);
+}
 
 /** "0.1.3" as-is; a pre-release keeps every number: "0.1.0-alpha.2" → "0.1.0 Alpha 2". */
 export function formatVersion(v: string) {

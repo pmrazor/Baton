@@ -1406,10 +1406,26 @@ async fn run_turn(app: AppHandle, token: String, task_id: String, message: Strin
             // A continued task's session lives in the old worktree folder: recreate it there.
             let at = old_path.filter(|_| continued);
             let created = tokio::task::spawn_blocking(move || match at {
-                Some(path) => worktree::create_at(&workspace, &path, &id),
-                None => worktree::create(&workspace, &dir, &id),
+                Some(path) => match worktree::create_at(&workspace, &path, &id) {
+                    Ok(sb) => Ok((sb, false)),
+                    // The old folder is stuck (in use): start fresh in a new worktree instead.
+                    Err(_) => worktree::create(&workspace, &dir, &id).map(|sb| (sb, true)),
+                },
+                None => worktree::create(&workspace, &dir, &id).map(|sb| (sb, false)),
             })
             .await;
+            let (created, fell_back) = match created {
+                Ok(Ok((sb, fb))) => (Ok(Ok(sb)), fb),
+                Ok(Err(e)) => (Ok(Err(e)), false),
+                Err(e) => (Err(e), false),
+            };
+            if fell_back {
+                continued = false;
+                if let Some(t) = orch.tasks.lock().unwrap().get_mut(&task_id) {
+                    t.info.session_id = None;
+                    t.info.reassigned.push(format!("{0} → {0} (fresh session: worktree folder was busy)", member.id));
+                }
+            }
             let sb = match created {
                 Ok(Ok(sb)) => sb,
                 Ok(Err(e)) => return fail(&orch, &task_id, &format!("작업 폴더(worktree)를 만들지 못했어요: {e}")),

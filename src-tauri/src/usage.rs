@@ -27,12 +27,14 @@ pub fn command(program: &str, args: &[String]) -> Command {
         use std::os::windows::process::CommandExt;
         let mut cmd = Command::new("cmd");
         cmd.arg("/C").arg(program).args(args).creation_flags(crate::acp::CREATE_NO_WINDOW);
+        crate::shell_env::clean_command(&mut cmd);
         cmd
     }
     #[cfg(not(windows))]
     {
         let mut cmd = Command::new(program);
         cmd.args(args);
+        crate::shell_env::clean_command(&mut cmd);
         cmd
     }
 }

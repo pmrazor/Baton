@@ -41,6 +41,7 @@ pub struct MergeOutcome {
 
 pub(crate) fn git(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
+    crate::shell_env::clean_command(&mut cmd);
     cmd.arg("-C").arg(dir).stdin(Stdio::null());
     hide_window(&mut cmd);
     // commit-tree needs an identity; don't depend on the user's git config.
@@ -86,10 +87,18 @@ pub(crate) fn native_path(text: &str) -> PathBuf {
     if cfg!(windows) { PathBuf::from(text.replace('/', "\\")) } else { PathBuf::from(text) }
 }
 
+/// A temporary git index file, unique within this process even for equal
+/// labels (snapshots of different repos may run at the same time).
+fn temp_index(label: &str) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("baton-index-{}-{label}-{seq}", std::process::id()))
+}
+
 /// Commit the folder's current state (tracked + untracked, minus ignored and
 /// `exclude`) without touching its index, HEAD or branches.
 fn snapshot(dir: &Path, exclude: &[String], label: &str) -> Result<String, String> {
-    let index = std::env::temp_dir().join(format!("baton-index-{}-{}", std::process::id(), label));
+    let index = temp_index(label);
     let _ = std::fs::remove_file(&index);
     let with_index = |args: &[&str]| -> Result<String, String> {
         let mut cmd = git(dir);
@@ -132,10 +141,51 @@ pub fn create(workspace: &Path, worktrees_dir: &Path, task_id: &str) -> Result<S
 pub fn create_at(workspace: &Path, path: &Path, label: &str) -> Result<Sandbox, String> {
     let repo = repo_root(workspace).ok_or("git 저장소가 아니에요")?;
     if path.exists() {
-        return Err(format!("{} 폴더가 이미 있어요", path.display()));
+        clear_leftover(&repo, path);
+        if path.exists() && !is_empty_dir(path) {
+            return Err(format!("{} 폴더가 다른 프로그램에서 사용 중이라 지우지 못했어요", path.display()));
+        }
     }
     let base = snapshot(&repo, &[], &format!("{label}-base"))?;
     add_worktree(repo, path.to_path_buf(), base)
+}
+
+fn is_empty_dir(path: &Path) -> bool {
+    std::fs::read_dir(path).is_ok_and(|mut d| d.next().is_none())
+}
+
+/// Same path, ignoring case and separator style (Windows paths are case-insensitive).
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        let s = p.to_string_lossy().replace('\\', "/");
+        let s = s.trim_end_matches('/').to_string();
+        if cfg!(windows) { s.to_lowercase() } else { s }
+    };
+    norm(a) == norm(b)
+}
+
+/// Remove a leftover worktree folder (a failed delete, e.g. in use on Windows).
+/// Best effort: afterwards the folder is gone or at least empty, or still there.
+fn clear_leftover(repo: &Path, path: &Path) {
+    let _ = run(git(repo).args(["worktree", "prune"]));
+    let registered = run_text(git(repo).args(["worktree", "list", "--porcelain"])).is_ok_and(|out| {
+        out.lines().filter_map(|l| l.strip_prefix("worktree ")).any(|p| same_path(&native_path(p), path))
+    });
+    // Unlink shared folders first so nothing can follow them on delete.
+    unlink_dirs(path);
+    if registered {
+        let _ = run(git(repo).arg("worktree").arg("remove").arg("--force").arg(path));
+    }
+    if path.exists() && std::fs::remove_dir_all(path).is_err() {
+        // The folder itself may be in use; emptying it is enough for `worktree add`.
+        if let Ok(entries) = std::fs::read_dir(path) {
+            for p in entries.flatten().map(|e| e.path()) {
+                let is_dir = p.symlink_metadata().is_ok_and(|m| m.is_dir());
+                let _ = if is_dir { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+            }
+        }
+    }
+    let _ = run(git(repo).args(["worktree", "prune"]));
 }
 
 fn add_worktree(repo: PathBuf, path: PathBuf, base: String) -> Result<Sandbox, String> {
@@ -304,7 +354,7 @@ pub fn merge(sb: &Sandbox, result: &str, list: &[Change], task_id: &str) -> Resu
 /// just merged into the workspace). Moving the base there with `set_base` makes
 /// later `changes` list only what is still unmerged.
 pub fn advance_base(sb: &Sandbox, result: &str, done: &[Change], label: &str) -> Result<String, String> {
-    let index = std::env::temp_dir().join(format!("baton-index-{}-{label}-base", std::process::id()));
+    let index = temp_index(&format!("{label}-base"));
     let _ = std::fs::remove_file(&index);
     let built = (|| {
         let with_index = |args: &[&str]| -> Result<String, String> {
@@ -549,12 +599,37 @@ pub fn delete_unmerged(workspace: &Path, file: &str) -> Result<(), String> {
 
 fn unlink(sb: &Sandbox) {
     for dir in &sb.linked {
-        let link = sb.path.join(dir);
-        #[cfg(unix)]
-        let _ = std::fs::remove_file(&link);
-        #[cfg(windows)]
-        let _ = std::fs::remove_dir(&link);
+        unlink_link(&sb.path.join(dir));
     }
+}
+
+/// Unlink every `LINKED_DIRS` entry of `path` that is a link (never a real folder).
+fn unlink_dirs(path: &Path) {
+    for dir in LINKED_DIRS {
+        let link = path.join(dir);
+        if link.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink() || is_junction(&link)) {
+            unlink_link(&link);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn is_junction(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    // FILE_ATTRIBUTE_REPARSE_POINT
+    path.symlink_metadata().is_ok_and(|m| m.file_attributes() & 0x400 != 0)
+}
+
+#[cfg(not(windows))]
+fn is_junction(_path: &Path) -> bool {
+    false
+}
+
+fn unlink_link(link: &Path) {
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(link);
+    #[cfg(windows)]
+    let _ = std::fs::remove_dir(link);
 }
 
 #[cfg(test)]
@@ -682,7 +757,36 @@ pub(crate) mod tests {
         let again = create_at(&repo, &path, "t2").unwrap();
         assert_eq!(again.path, path);
         assert_eq!(std::fs::read_to_string(path.join("a.txt")).unwrap(), "two\n");
-        assert!(create_at(&repo, &path, "t3").is_err(), "an existing folder is refused");
+        remove(&again);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_at_clears_a_leftover_folder() {
+        let (root, repo) = test_repo("wt-create-at-left", &[("a.txt", "one\n")]);
+        let sb = create(&repo, &root.join("wts"), "t1").unwrap();
+        let path = sb.path.clone();
+        remove(&sb);
+        std::fs::create_dir_all(path.join("sub")).unwrap();
+        std::fs::write(path.join("sub").join("stale.txt"), "old").unwrap();
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        let again = create_at(&repo, &path, "t2").unwrap();
+        assert_eq!(std::fs::read_to_string(path.join("a.txt")).unwrap(), "two\n");
+        assert!(!path.join("sub").exists());
+        remove(&again);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_at_replaces_a_still_registered_worktree() {
+        let (root, repo) = test_repo("wt-create-at-reg", &[("a.txt", "one\n")]);
+        let sb = create(&repo, &root.join("wts"), "t1").unwrap();
+        let path = sb.path.clone();
+        std::fs::write(path.join("junk.txt"), "x").unwrap();
+        std::fs::write(repo.join("a.txt"), "two\n").unwrap();
+        let again = create_at(&repo, &path, "t2").unwrap();
+        assert_eq!(std::fs::read_to_string(path.join("a.txt")).unwrap(), "two\n");
+        assert!(!path.join("junk.txt").exists());
         remove(&again);
         let _ = std::fs::remove_dir_all(&root);
     }

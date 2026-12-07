@@ -205,7 +205,12 @@ export interface GuideStatus {
   stale: string[];
 }
 
+/** Result of `app_install_kind`. */
+export type InstallKind = "appimage" | "package" | "bundle";
+
 export const api = {
+  /** How Baton was installed; "package" (deb/rpm/pacman) can't self-update. */
+  appInstallKind: () => invoke<InstallKind>("app_install_kind"),
   listAgents: () => invoke<AgentInfo[]>("list_agents"),
   agentsConfigPath: () => invoke<string>("agents_config_path"),
   /** Re-read PATH (after installing an agent) and list agents again. */

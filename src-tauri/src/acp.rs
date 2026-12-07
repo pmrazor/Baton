@@ -235,10 +235,12 @@ pub(crate) fn platform_command(command: &str, args: &[String]) -> Command {
         cmd.arg("/C").arg(command).args(args);
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
+        crate::shell_env::clean_command(cmd.as_std_mut());
         cmd
     } else {
         let mut cmd = Command::new(command);
         cmd.args(args);
+        crate::shell_env::clean_command(cmd.as_std_mut());
         cmd
     }
 }

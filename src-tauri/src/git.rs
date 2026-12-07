@@ -106,6 +106,7 @@ struct Output {
 
 fn git(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
+    crate::shell_env::clean_command(&mut cmd);
     cmd.arg("-C")
         .arg(dir)
         // Status polling must not take index.lock away from a concurrent `git add`.

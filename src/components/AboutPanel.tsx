@@ -2,7 +2,14 @@ import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type { Update } from "@tauri-apps/plugin-updater";
-import { findUpdate, formatVersion, installUpdate } from "../update";
+import {
+  currentUpdateMode,
+  findUpdate,
+  formatVersion,
+  installUpdate,
+  openReleasesPage,
+  type UpdateMode,
+} from "../update";
 
 interface Licenses {
   fonts: { name: string; license: string; text: string }[];
@@ -21,9 +28,11 @@ export default function AboutPanel() {
   const [version, setVersion] = useState("");
   const [state, setState] = useState<CheckState>({ kind: "idle" });
   const [licenses, setLicenses] = useState<Licenses | null>(null);
+  const [mode, setMode] = useState<UpdateMode | null>(null);
 
   useEffect(() => {
     getVersion().then(setVersion);
+    currentUpdateMode().then(setMode);
     // ~120 KB of data; only load it when this tab opens.
     import("../assets/licenses.json").then((m) => setLicenses(m.default as Licenses));
   }, []);
@@ -50,9 +59,14 @@ export default function AboutPanel() {
           </div>
         </div>
         <div className="about-update">
-          {state.kind === "found" ? (
+          {state.kind === "found" && mode === "notify" ? (
+            <button className="btn btn-primary small-btn" onClick={() => openReleasesPage()}>
+              릴리스 페이지 열기
+            </button>
+          ) : state.kind === "found" ? (
             <button
               className="btn btn-primary small-btn"
+              disabled={mode === null}
               onClick={() => {
                 const update = state.update;
                 setState({ kind: "installing", percent: null });
@@ -75,6 +89,9 @@ export default function AboutPanel() {
           <span className="muted small">
             {state.kind === "checking" && "확인 중…"}
             {state.kind === "latest" && "최신 버전이에요"}
+            {state.kind === "found" &&
+              mode === "notify" &&
+              `새 버전 v${formatVersion(state.update.version)}가 있어요. 설치한 패키지로 업데이트해 주세요.`}
             {state.kind === "installing" && (state.percent === null ? "내려받는 중…" : `내려받는 중 ${state.percent}%`)}
             {state.kind === "error" && <span className="error-text">확인하지 못했어요: {state.message}</span>}
           </span>
