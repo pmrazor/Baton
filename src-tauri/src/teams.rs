@@ -314,7 +314,7 @@ impl Teams {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let text = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
-        std::fs::write(&self.file, text).map_err(|e| e.to_string())
+        crate::atomic::write_atomic_bytes(&self.file, text.as_bytes()).map_err(|e| e.to_string())
     }
 }
 
@@ -348,15 +348,7 @@ pub fn team_file_bytes(teams: &[Team], exported_at: &str) -> Result<Vec<u8>, Str
 /// Write to a sibling temp file, then rename over the target, so a failed
 /// write never leaves a truncated team file behind.
 pub fn write_team_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(".tmp");
-    let tmp = PathBuf::from(tmp_name);
-    let fail = |e: std::io::Error| format!("팀 파일을 저장하지 못했어요: {e}");
-    std::fs::write(&tmp, bytes).map_err(fail)?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        fail(e)
-    })
+    crate::atomic::write_atomic_bytes(path, bytes).map_err(|e| format!("팀 파일을 저장하지 못했어요: {e}"))
 }
 
 /// Read and validate a team file. Unknown fields are ignored; the ids in the

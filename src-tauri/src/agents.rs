@@ -288,7 +288,7 @@ pub fn load_or_init(config_dir: &Path) -> Result<Vec<AgentDef>, String> {
                 serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
             if upgrade_builtins(&mut agents) | add_missing_builtins(&mut agents) {
                 // Best effort: the in-memory upgrade applies either way.
-                let _ = serde_json::to_string_pretty(&agents).map(|t| std::fs::write(&path, t));
+                let _ = serde_json::to_string_pretty(&agents).map(|t| crate::atomic::write_atomic_bytes(&path, t.as_bytes()));
             }
             Ok(agents)
         }
@@ -296,7 +296,7 @@ pub fn load_or_init(config_dir: &Path) -> Result<Vec<AgentDef>, String> {
             let agents = default_agents();
             std::fs::create_dir_all(config_dir).map_err(|e| e.to_string())?;
             let text = serde_json::to_string_pretty(&agents).map_err(|e| e.to_string())?;
-            std::fs::write(&path, text).map_err(|e| e.to_string())?;
+            crate::atomic::write_atomic_bytes(&path, text.as_bytes()).map_err(|e| e.to_string())?;
             Ok(agents)
         }
         Err(e) => Err(format!("{}: {e}", path.display())),

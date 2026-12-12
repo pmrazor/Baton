@@ -26,6 +26,24 @@ export function stalledLine(task: Pick<TaskInfo, "status" | "stalledSince">, now
   return `멈춘 것 같아요 · ${stalledMinutes(task.stalledSince, now)}분째 응답이 없어요`;
 }
 
+/** Warning for a running task that burns tokens without progress or is over budget; null when none. */
+export function progressWarningLine(task: Pick<TaskInfo, "status" | "progressWarning">): string | null {
+  if (task.status !== "running" || !task.progressWarning) return null;
+  return `확인이 필요해요 · ${koreanProgressWarning(task.progressWarning)}`;
+}
+
+/** The backend's warning is English (written for the lead); show the user a Korean line. */
+function koreanProgressWarning(w: string): string {
+  const budget = /^over its token budget \((\S+) of (\S+)\)/.exec(w);
+  if (budget) return `토큰 한도를 넘었어요 (${budget[1]} / ${budget[2]})`;
+  const idle = /^no file changes after (\d+) min(?: and (\S+) tokens read)?/.exec(w);
+  if (idle) {
+    const tokens = idle[2] ? `, 토큰 ${idle[2]} 사용` : "";
+    return `${idle[1]}분째 바뀐 파일이 없어요${tokens}`;
+  }
+  return w;
+}
+
 export const LIMIT_FAILED_LABEL = "한도 때문에 중단됨";
 export const DISCARDED_EMPTY_LABEL = "변경 없이 정리됨";
 export const DISCARDED_CHANGES_LABEL = "변경을 버렸어요";

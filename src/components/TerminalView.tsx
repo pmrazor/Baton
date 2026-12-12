@@ -3,6 +3,9 @@ import { Plus, X } from "lucide-react";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { WebLinksAddon } from "@xterm/addon-web-links";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { isWebUrl, shouldOpenTerminalLink, terminalLinkHint } from "./terminalLinks";
 import { getActiveTheme, getEffectiveScheme, onThemeChanged, safeTerminalColors } from "../extensions/themes";
 import "@xterm/xterm/css/xterm.css";
 import { api, subscribeTerminals } from "../api";
@@ -218,6 +221,23 @@ function addEntry(f: Folder, cwd: string, n: number): Entry {
   term.loadAddon(fit);
   const el = document.createElement("div");
   el.className = "terminal-screen";
+  // Links open only with Cmd (macOS) / Ctrl (elsewhere) held, so plain clicks keep selecting text.
+  term.loadAddon(
+    new WebLinksAddon(
+      (ev, uri) => {
+        if (!shouldOpenTerminalLink(ev, isMac) || !isWebUrl(uri)) return;
+        openUrl(uri).catch(() => undefined);
+      },
+      {
+        hover: () => {
+          el.title = terminalLinkHint(isMac);
+        },
+        leave: () => {
+          el.title = "";
+        },
+      },
+    ),
+  );
   const e: Entry = {
     id,
     cwd,

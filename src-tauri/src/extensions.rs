@@ -367,12 +367,8 @@ fn load_state(root: &Path) -> State {
 fn save_state(root: &Path, state: &State) -> Result<(), FsError> {
     std::fs::create_dir_all(root).map_err(|e| FsError::io(format!("확장 폴더를 만들지 못했어요: {e}")))?;
     let json = serde_json::to_vec_pretty(state).map_err(|e| FsError::io(e.to_string()))?;
-    let tmp = root.join(format!(".state-{}.tmp", now_ms()));
-    std::fs::write(&tmp, json).map_err(|e| FsError::io(format!("상태를 저장하지 못했어요: {e}")))?;
-    std::fs::rename(&tmp, root.join(STATE_FILE)).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        FsError::io(format!("상태를 저장하지 못했어요: {e}"))
-    })
+    crate::atomic::write_atomic_bytes(&root.join(STATE_FILE), &json)
+        .map_err(|e| FsError::io(format!("상태를 저장하지 못했어요: {e}")))
 }
 
 fn with_state<T>(root: &Path, f: impl FnOnce(&mut State) -> T) -> Result<T, FsError> {

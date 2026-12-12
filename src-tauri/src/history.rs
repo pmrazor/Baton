@@ -52,10 +52,8 @@ fn file_name(key: &str) -> String {
 
 fn write_atomic(path: &Path, data: &Value) -> Result<(), String> {
     // Write then rename so a crash mid-write never leaves a truncated file.
-    let tmp = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec(data).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    crate::atomic::write_atomic_bytes(path, &bytes).map_err(|e| e.to_string())
 }
 
 fn read_dir_json(dir: &Path) -> Vec<(PathBuf, Value)> {

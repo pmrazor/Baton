@@ -128,10 +128,9 @@ impl McpStore {
             std::fs::create_dir_all(dir).map_err(|e| format!("설정 폴더를 만들지 못했어요: {e}"))?;
         }
         // Write then rename so a crash mid-write never leaves a truncated file.
-        let tmp = self.file.with_extension("json.tmp");
         let bytes = serde_json::to_vec_pretty(&servers).map_err(|e| e.to_string())?;
-        std::fs::write(&tmp, bytes).map_err(|e| format!("MCP 설정을 저장하지 못했어요: {e}"))?;
-        std::fs::rename(&tmp, &self.file).map_err(|e| format!("MCP 설정을 저장하지 못했어요: {e}"))?;
+        crate::atomic::write_atomic_bytes(&self.file, &bytes)
+            .map_err(|e| format!("MCP 설정을 저장하지 못했어요: {e}"))?;
         *self.list.write().unwrap() = servers;
         Ok(())
     }

@@ -1,5 +1,6 @@
 pub mod acp;
 pub mod agents;
+mod atomic;
 mod attachments;
 mod extensions;
 mod files;

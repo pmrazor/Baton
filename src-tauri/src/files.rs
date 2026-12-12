@@ -349,7 +349,13 @@ pub fn write_file(root: &str, path: &str, text: &str, expected_mtime: Option<u64
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".baton-tmp-{}-{seq}", std::process::id()));
 
-    if let Err(e) = std::fs::write(&tmp, text.as_bytes()) {
+    let write_synced = || -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    };
+    if let Err(e) = write_synced() {
         let _ = std::fs::remove_file(&tmp);
         return Err(FsError::io(format!("임시 파일을 쓰지 못했어요: {e}")));
     }
@@ -359,6 +365,10 @@ pub fn write_file(root: &str, path: &str, text: &str, expected_mtime: Option<u64
     if let Err(e) = std::fs::rename(&tmp, &write_target) {
         let _ = std::fs::remove_file(&tmp);
         return Err(FsError::io(format!("파일을 저장하지 못했어요: {e}")));
+    }
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(parent) {
+        let _ = d.sync_all();
     }
 
     let meta = std::fs::metadata(&write_target)

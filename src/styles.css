@@ -3775,3 +3775,57 @@ body {
   border: 1px solid var(--border);
   background: var(--surface-3);
 }
+
+/* Crash screen (components/ErrorScreen.tsx) */
+.error-screen {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 24px;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+}
+.error-screen h1 {
+  margin: 0;
+  font-size: 18px;
+}
+.error-screen-report {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  padding: 12px;
+  overflow: auto;
+  background: var(--code-bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+.error-screen-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.error-screen-actions button {
+  padding: 6px 12px;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: inherit;
+  cursor: pointer;
+}
+.error-screen-actions button:hover {
+  background: var(--surface-3);
+}
+.error-screen-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}

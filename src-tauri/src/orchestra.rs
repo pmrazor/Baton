@@ -36,7 +36,8 @@ const SERVER_NAME: &str = "baton";
 /// Longest single `wait`. Claude Code's MCP client gives up on a tool call
 /// after about a minute (a 90 s wait still timed out), so return well before
 /// that and let the lead call again.
-const MAX_WAIT: Duration = Duration::from_secs(40);
+/// A session holding more context than this (tokens) isn't continued: it is re-sent on every step.
+const CONTINUE_MAX_CONTEXT: u64 = 40_000;
 /// Results handed back to the lead are clipped to keep its context small.
 const MAX_RESULT_CHARS: usize = 8000;
 /// Most files a lead can hand a member in one delegate or follow-up.
@@ -49,6 +50,13 @@ const MAX_REASSIGN: usize = 2;
 const STALL_AFTER: Duration = Duration::from_secs(4 * 60);
 /// How often running tasks are checked for stalling.
 const STALL_CHECK_EVERY: Duration = Duration::from_secs(15);
+/// Minimum gap between looks at one task's worktree for the no-progress warning.
+const PROGRESS_CHECK_EVERY: Duration = Duration::from_secs(60);
+/// A writing task with this much reading and no file changes is suspicious…
+const NO_PROGRESS_AFTER_MS: u64 = 5 * 60_000;
+const NO_PROGRESS_TOKENS: u64 = 500_000;
+/// …or, when the agent reports no usage mid-turn, this much time alone.
+const NO_PROGRESS_AFTER_MS_NO_USAGE: u64 = 8 * 60_000;
 
 const INSTRUCTIONS: &str = "\
 You are the lead agent in Baton, a desktop workspace where several coding agents work together.
@@ -74,7 +82,9 @@ You can hand work to team members with the baton tools:
 - The user can message a member directly; those messages come back to you as user_notes.
 - Tool results may carry user_messages the user typed meanwhile; follow them.
 - If a task report says it is stalled, cancel it and delegate it to another member (or use the same brief).
-- For follow-on work related to a member's earlier task, prefer delegate with continue_from (the member keeps its context, fewer tokens); for unrelated work, start fresh.
+- Use delegate's continue_from only for a small follow-up to a member's task that just finished (list_agents shows continuable_tasks with their context size); its whole context is re-sent on every step, so for anything bigger or unrelated, delegate fresh with a self-contained brief.
+- Review with the changed_files line counts first; read only the files that matter instead of whole diffs.
+- If a task report has a warning, check it and cancel/re-delegate when it isn't making progress.
 - Answer the user in the language they used.";
 
 /// Sent ahead of each user message to a lead (not shown in the UI). Server
@@ -89,8 +99,10 @@ The user turned on agent mode: split the work across your team instead of doing 
 When delegating, name the relevant files, functions, and exact checks to run so members don't have to explore.
 Tool results may carry user_messages the user typed meanwhile; follow them.
 Work alone only if the whole request is a quick question or a one-line change.
-For follow-on work related to a member's earlier task, prefer delegate with continue_from (the member keeps its context, fewer tokens); for unrelated work, start fresh.
+Use delegate's continue_from only for a small follow-up to a member's task that just finished (list_agents shows continuable_tasks with their context size); its whole context is re-sent on every step, so for anything bigger or unrelated, delegate fresh with a self-contained brief.
 If a task report says it is stalled, cancel it and delegate it to another member (or use the same brief).
+If a task report has a warning, check it and cancel/re-delegate when it isn't making progress.
+Review with the changed_files line counts first; read only the files that matter instead of whole diffs.
 When a task adds, removes or moves files or changes commands or conventions, tell that member to update AGENTS.md (if the repo has one) in the same task.
 ";
 
@@ -195,6 +207,9 @@ pub struct TaskInfo {
     /// Earlier task whose session this task continues.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub continued_from: Option<String>,
+    /// Set when a running task looks unproductive (no file changes for long, or over its token budget).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress_warning: Option<String>,
 }
 
 /// The earlier task a new one continues (copied out of the task table).
@@ -204,6 +219,8 @@ struct ContinuedTask {
     member_id: String,
     isolated: bool,
     worktree_path: Option<std::path::PathBuf>,
+    context_used: Option<u64>,
+    context_size: Option<u64>,
 }
 
 struct Task {
@@ -229,6 +246,13 @@ struct Task {
     /// Where the task's worktree was (kept after merge/discard): a continued
     /// task's session needs its working copy at the same path.
     worktree_path: Option<std::path::PathBuf>,
+    /// Tokens in the session's context window and its size, from `usage_update`.
+    context_used: Option<u64>,
+    context_size: Option<u64>,
+    /// Lead-set budget of read tokens (`delegate`'s `max_tokens`); only ever warns.
+    max_tokens: Option<u64>,
+    /// Last time (ms) the no-progress check looked at this task's worktree.
+    last_progress_check_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -319,6 +343,7 @@ impl Orchestra {
             loop {
                 tokio::time::sleep(STALL_CHECK_EVERY).await;
                 ticker_app.state::<Orchestra>().check_stalls();
+                ticker_app.state::<Orchestra>().check_progress().await;
             }
         });
         let root = app
@@ -498,6 +523,14 @@ impl Orchestra {
                 }
             }
             Some("tool_call") => task.after_tool = true,
+            Some("usage_update") => {
+                if let Some(n) = update.get("used").and_then(Value::as_u64) {
+                    task.context_used = Some(n);
+                }
+                if let Some(n) = update.get("size").and_then(Value::as_u64) {
+                    task.context_size = Some(n);
+                }
+            }
             _ => {}
         }
     }
@@ -528,6 +561,65 @@ impl Orchestra {
         }
         for info in flagged {
             let _ = self.app.emit("task-update", info);
+        }
+    }
+
+    /// Warn about running tasks that burn tokens without changing files, or went
+    /// over their token budget. The git look at a worktree runs off the lock and
+    /// the async runtime, at most once a minute per task.
+    async fn check_progress(&self) {
+        let now = now_ms();
+        let mut updated = Vec::new();
+        let mut candidates = Vec::new();
+        {
+            let mut tasks = self.tasks.lock().unwrap();
+            for task in tasks.values_mut() {
+                if task.info.status != "running" {
+                    continue;
+                }
+                let elapsed = task.info.started_at.map(|s| now.saturating_sub(s));
+                let read = task.info.usage.map(|u| u.read_tokens());
+                if let Some(w) = progress_warning(elapsed.unwrap_or(0), read, usize::MAX, task.max_tokens) {
+                    if task.info.progress_warning.as_deref() != Some(w.as_str()) {
+                        task.info.progress_warning = Some(w);
+                        updated.push(task.info.clone());
+                    }
+                    continue;
+                }
+                let Some(elapsed) = elapsed else { continue };
+                if !task.info.writes || !task.info.isolated || !progress_check_due(elapsed, read) {
+                    continue;
+                }
+                let Some(sb) = task.sandbox.clone() else { continue };
+                if now.saturating_sub(task.last_progress_check_ms) < PROGRESS_CHECK_EVERY.as_millis() as u64 {
+                    continue;
+                }
+                task.last_progress_check_ms = now;
+                candidates.push((task.info.id.clone(), sb, elapsed, read));
+            }
+        }
+        for info in updated {
+            let _ = self.app.emit("task-update", info);
+        }
+        for (id, sb, elapsed, read) in candidates {
+            let label = format!("{id}-p{}", now_ms());
+            let Ok(Ok((_, list))) = tokio::task::spawn_blocking(move || worktree::changes(&sb, &label)).await else {
+                continue;
+            };
+            let warning = progress_warning(elapsed, read, list.len(), None);
+            let info = {
+                let mut tasks = self.tasks.lock().unwrap();
+                match tasks.get_mut(&id) {
+                    Some(t) if t.info.status == "running" && t.info.progress_warning != warning => {
+                        t.info.progress_warning = warning;
+                        Some(t.info.clone())
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(info) = info {
+                let _ = self.app.emit("task-update", info);
+            }
         }
     }
 
@@ -653,6 +745,7 @@ impl Orchestra {
         if let Some(task) = self.tasks.lock().unwrap().get_mut(task_id) {
             task.info.status = status.into();
             task.info.stalled_since = None;
+            task.info.progress_warning = None;
             task.last_activity_ms = now_ms();
             if status == "running" && task.info.started_at.is_none() {
                 task.info.started_at = Some(now_ms());
@@ -741,7 +834,7 @@ impl Orchestra {
                     .collect();
                 cont.sort_by_key(|t| std::cmp::Reverse(t.info.ended_at.unwrap_or(0)));
                 let cont: Vec<Value> =
-                    cont.iter().take(3).map(|t| json!({ "task_id": t.info.id, "title": t.info.title })).collect();
+                    cont.iter().take(3).map(|t| json!({ "task_id": t.info.id, "title": t.info.title, "context_tokens": t.context_used })).collect();
                 if !cont.is_empty() {
                     entry["continuable_tasks"] = json!(cont);
                 }
@@ -769,13 +862,14 @@ impl Orchestra {
                 isolated: t.info.isolated,
                 has_sandbox: t.sandbox.is_some(),
                 session_busy,
+                context_used: t.context_used,
             },
             &t.info.lead_session_id,
             None,
             worktree_ok,
             true,
         )
-        .is_ok()
+        .is_ok_and(|_| t.context_used.is_some())
     }
 
     fn delegate(&self, token: &str, lead: &Lead, args: &Value) -> Result<Value, String> {
@@ -801,6 +895,7 @@ impl Orchestra {
                         isolated: old.info.isolated,
                         has_sandbox: old.sandbox.is_some(),
                         session_busy,
+                        context_used: old.context_used,
                     },
                     &lead_session_id,
                     args.get("member").and_then(Value::as_str),
@@ -813,6 +908,8 @@ impl Orchestra {
                     member_id: old.info.member_id.clone(),
                     isolated: old.info.isolated,
                     worktree_path: old.worktree_path.clone(),
+                    context_used: old.context_used,
+                    context_size: old.context_size,
                 })
             }
         };
@@ -878,6 +975,7 @@ impl Orchestra {
             usage: None,
             stalled_since: None,
             continued_from: continued.as_ref().map(|c| c.id.clone()),
+            progress_warning: None,
         };
         self.tasks.lock().unwrap().insert(
             id.clone(),
@@ -896,6 +994,10 @@ impl Orchestra {
                 movable: false,
                 reassign_to: None,
                 worktree_path: continued.as_ref().and_then(|c| c.worktree_path.clone()),
+                context_used: continued.as_ref().and_then(|c| c.context_used),
+                context_size: continued.as_ref().and_then(|c| c.context_size),
+                max_tokens: args.get("max_tokens").and_then(Value::as_u64).filter(|n| *n > 0),
+                last_progress_check_ms: 0,
             },
         );
         self.emit_task(&id);
@@ -959,27 +1061,38 @@ impl Orchestra {
         task_report(task, now_ms())
     }
 
-    async fn wait(&self, args: &Value) -> Value {
+    async fn wait(&self, lead: &Lead, args: &Value) -> Value {
         let ids: Vec<String> = args
             .get("task_ids")
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
             .unwrap_or_default();
+        let max = max_wait_for(&lead.agent_id);
         let timeout = args
             .get("timeout_seconds")
             .and_then(Value::as_u64)
             .map(Duration::from_secs)
-            .unwrap_or(MAX_WAIT)
-            .min(MAX_WAIT);
+            .unwrap_or(max)
+            .min(max);
+        let any = args.get("return_when").and_then(Value::as_str) == Some("any");
         let deadline = Instant::now() + timeout;
         loop {
-            let pending = {
+            let (pending, done_ids) = {
                 let tasks = self.tasks.lock().unwrap();
-                ids.iter().any(|id| tasks.get(id).is_some_and(|t| !Self::is_terminal(&t.info.status)))
+                let live = |id: &String| tasks.get(id).is_some_and(|t| !Self::is_terminal(&t.info.status));
+                let done: Vec<String> = ids.iter().filter(|id| !live(id)).cloned().collect();
+                (ids.iter().any(live), done)
             };
-            if !pending || Instant::now() >= deadline {
-                let reports: Vec<Value> = ids.iter().map(|id| self.report(id)).collect();
-                return json!({ "all_done": !pending, "tasks": reports });
+            let finished = if any { !done_ids.is_empty() } else { !pending };
+            if finished || Instant::now() >= deadline {
+                let reports: Vec<Value> = ids
+                    .iter()
+                    .map(|id| {
+                        let r = self.report(id);
+                        if done_ids.contains(id) { r } else { compact_running(&r) }
+                    })
+                    .collect();
+                return json!({ "all_done": !pending, "done_ids": done_ids, "tasks": reports });
             }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
@@ -1075,7 +1188,7 @@ impl Orchestra {
         let mut res = match name {
             "list_agents" => Ok(self.list_agents(lead)),
             "delegate" => self.delegate(token, lead, args),
-            "wait" => Ok(self.wait(args).await),
+            "wait" => Ok(self.wait(lead, args).await),
             "get_result" => {
                 let id = args.get("task_id").and_then(Value::as_str).ok_or("task_id is required")?;
                 Ok(self.report(id))
@@ -1222,10 +1335,43 @@ fn task_report(task: &Task, now: u64) -> Value {
             now.saturating_sub(since) / 60_000
         ));
     }
+    if let Some(stat) = diff_stat(&task.info.changes) {
+        out["diff_stat"] = json!(stat);
+    }
+    if let Some(w) = task.info.progress_warning.as_ref().filter(|_| task.info.status == "running") {
+        out["warning"] = json!(w);
+    }
     if let Some(usage) = task.info.usage {
         out["tokens"] = json!(format_tokens_report(usage));
     }
+    if let Some(n) = task.context_used {
+        out["context_tokens"] = json!(n);
+    }
     out
+}
+
+/// Longest a single `wait` call may block for a lead running on `agent_id`.
+/// Claude Code's MCP client tolerates long calls; Codex times tools out at 60s.
+fn max_wait_for(agent_id: &str) -> Duration {
+    match agent_id {
+        "claude" => Duration::from_secs(300),
+        "codex" => Duration::from_secs(50),
+        _ => Duration::from_secs(40),
+    }
+}
+
+/// Trim a not-yet-finished task's report to what a poll needs.
+fn compact_running(report: &Value) -> Value {
+    let mut out = serde_json::Map::new();
+    for key in ["task_id", "title", "member", "status", "elapsed_seconds", "stalled", "warning", "reassigned"] {
+        if let Some(v) = report.get(key).filter(|v| !v.is_null()) {
+            out.insert(key.into(), v.clone());
+        }
+    }
+    if let Some(v) = report.get("user_notes").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
+        out.insert("user_notes".into(), v.clone());
+    }
+    Value::Object(out)
 }
 
 /// Attach mid-turn queued user messages to a Baton MCP tool result.
@@ -1252,9 +1398,60 @@ fn inject_user_messages(result: Value, items: &[InboxItem]) -> Value {
     }
 }
 
-/// "M src/a.rs", as listed in `TaskInfo::changes`.
+/// "M src/a.rs (+12 -3)", "M img.png (binary)", or "M src/a.rs" when counts are unknown;
+/// as listed in `TaskInfo::changes`.
 fn change_line(c: &worktree::Change) -> String {
-    format!("{} {}", c.status, c.path)
+    match (c.added, c.deleted) {
+        (Some(a), Some(d)) => format!("{} {} (+{a} -{d})", c.status, c.path),
+        _ if c.binary => format!("{} {} (binary)", c.status, c.path),
+        _ => format!("{} {}", c.status, c.path),
+    }
+}
+
+/// "3 files, +40 -7" from `change_line` strings (files without counts add nothing).
+fn diff_stat(changes: &[String]) -> Option<String> {
+    if changes.is_empty() {
+        return None;
+    }
+    let (mut added, mut deleted) = (0u64, 0u64);
+    for line in changes {
+        let Some(rest) = line.strip_suffix(')') else { continue };
+        let Some((_, counts)) = rest.rsplit_once(" (+") else { continue };
+        if let Some((a, d)) = counts.split_once(" -") {
+            if let (Ok(a), Ok(d)) = (a.parse::<u64>(), d.parse::<u64>()) {
+                added += a;
+                deleted += d;
+            }
+        }
+    }
+    let n = changes.len();
+    Some(format!("{n} file{}, +{added} -{deleted}", if n == 1 { "" } else { "s" }))
+}
+
+/// Whether a running writing task is far enough along for the no-progress check to be worth a git call.
+fn progress_check_due(elapsed_ms: u64, read_tokens: Option<u64>) -> bool {
+    match read_tokens {
+        Some(r) => elapsed_ms >= NO_PROGRESS_AFTER_MS && r >= NO_PROGRESS_TOKENS,
+        None => elapsed_ms >= NO_PROGRESS_AFTER_MS_NO_USAGE,
+    }
+}
+
+/// Warning for a running task: over its token `budget`, or reading a lot / running long
+/// with `changed_count` zero. `read_tokens` is None while the agent hasn't reported usage.
+fn progress_warning(elapsed_ms: u64, read_tokens: Option<u64>, changed_count: usize, budget: Option<u64>) -> Option<String> {
+    if let (Some(max), Some(read)) = (budget, read_tokens) {
+        if read > max {
+            return Some(format!("over its token budget ({} of {})", format_tokens(read), format_tokens(max)));
+        }
+    }
+    if changed_count == 0 && progress_check_due(elapsed_ms, read_tokens) {
+        let mins = elapsed_ms / 60_000;
+        let tokens = read_tokens.map(|r| format!(" and {} tokens read", format_tokens(r))).unwrap_or_default();
+        return Some(format!(
+            "no file changes after {mins} min{tokens}; consider cancelling and re-delegating with a tighter brief"
+        ));
+    }
+    None
 }
 
 /// merge_task's optional `files`: absent or null merges everything.
@@ -1300,6 +1497,12 @@ fn plan_merge(sb: &Sandbox, label: &str, files: Option<&[String]>) -> Result<Mer
     if files.is_empty() {
         return Err("files is empty: list the paths to merge, or leave files out to merge everything".into());
     }
+    // The lead may paste a changed_files line ("M a.ts (+1 -2)") instead of the bare path.
+    let files: Vec<String> = files
+        .iter()
+        .map(|f| list.iter().find(|c| c.path != *f && change_line(c) == *f).map_or_else(|| f.clone(), |c| c.path.clone()))
+        .collect();
+    let files = &files[..];
     let unknown: Vec<&str> =
         files.iter().filter(|f| !list.iter().any(|c| &c.path == *f)).map(String::as_str).collect();
     if !unknown.is_empty() {
@@ -1754,6 +1957,8 @@ struct ContinueCandidate<'a> {
     has_sandbox: bool,
     /// Another unfinished task already uses its session.
     session_busy: bool,
+    /// Tokens in its session's context, when the agent reports it.
+    context_used: Option<u64>,
 }
 
 /// Can a new task continue `old`'s session? `want_member` is the member the
@@ -1761,6 +1966,12 @@ struct ContinueCandidate<'a> {
 /// whether the new task writes files. An isolated predecessor makes the new task
 /// isolated too (its session's folder is that worktree's path).
 fn check_continue(old: &ContinueCandidate, lead_session_id: &str, want_member: Option<&str>, worktree_ok: bool, writes: bool) -> Result<(), String> {
+    if let Some(n) = old.context_used.filter(|&n| n > CONTINUE_MAX_CONTEXT) {
+        return Err(format!(
+            "continue_from: that session already holds ~{}k tokens of context, which would be re-sent on every step; delegate fresh with a self-contained brief",
+            n / 1000
+        ));
+    }
     if old.lead_session_id != lead_session_id {
         return Err("continue_from: that task belongs to another lead conversation".into());
     }
@@ -2103,30 +2314,32 @@ fn tool_list() -> Value {
                 "type": "object",
                 "properties": {
                     "member": { "type": "string", "description": "Member id from list_agents. May be omitted when continue_from is given." },
-                    "continue_from": { "type": "string", "description": "Task id of this member's earlier finished task (even merged/discarded): the new task runs in that task's session, so the member keeps what it already read. Use for related follow-on work; saves tokens." },
+                    "continue_from": { "type": "string", "description": "Task id of this member's earlier finished task (even merged/discarded): the new task runs in that task's session, so the member keeps what it already read. Only for a small follow-up to a task that just finished: the session's whole context is re-sent on every step, so it costs tokens, and sessions over 40k tokens of context are refused (list_agents shows context_tokens). Otherwise delegate fresh with a self-contained brief." },
                     "title": { "type": "string", "description": "Short title shown to the user (a few words)." },
                     "task": { "type": "string", "description": "Complete, self-contained instructions. The member cannot see your conversation." },
                     "writes_files": { "type": "boolean", "description": "Whether the task modifies files. Read-only tasks run in parallel; writing tasks run one at a time. Default true." },
-                    "attachments": { "type": "array", "items": { "type": "string", "description": "Absolute file path." }, "description": "Files to give the member (e.g. images the user attached); images are shown to it directly." }
+                    "attachments": { "type": "array", "items": { "type": "string", "description": "Absolute file path." }, "description": "Files to give the member (e.g. images the user attached); images are shown to it directly." },
+                    "max_tokens": { "type": "integer", "description": "Optional budget of tokens the member may read (see the report's tokens). Going over only adds a warning to the task report; you decide whether to cancel." }
                 },
                 "required": ["task"]
             }
         },
         {
             "name": "wait",
-            "description": "Wait up to 40 seconds for the given tasks to finish, then return their status and results. If all_done is false, call wait again (or do other work meanwhile).",
+            "description": "Review with the changed_files line counts first; read only the files that matter instead of whole diffs. Wait for the given tasks to finish (up to the maximum for this lead, or timeout_seconds), then return their status and results. return_when \"any\" returns as soon as one finishes. Each call costs you a step, so prefer a single long wait over many short ones. If all_done is false, call wait again (done_ids lists the finished tasks).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "task_ids": { "type": "array", "items": { "type": "string" } },
-                    "timeout_seconds": { "type": "integer", "description": "Max 40 (the default)." }
+                    "timeout_seconds": { "type": "integer", "description": "Seconds to wait; capped at, and defaulting to, the maximum for this lead." },
+                    "return_when": { "type": "string", "enum": ["all", "any"], "description": "\"all\" (default) waits for every task; \"any\" returns as soon as at least one is finished." }
                 },
                 "required": ["task_ids"]
             }
         },
         {
             "name": "get_result",
-            "description": "Current status of one task, with its final report once finished.",
+            "description": "Current status of one task, with its final report once finished. Review with the changed_files line counts first; read only the files that matter instead of whole diffs.",
             "inputSchema": { "type": "object", "properties": { "task_id": { "type": "string" } }, "required": ["task_id"] }
         },
         {
@@ -2535,6 +2748,7 @@ mod tests {
                 usage: None,
                 stalled_since: None,
                 continued_from: None,
+                progress_warning: None,
             },
             member,
             cwd: "/work".into(),
@@ -2549,6 +2763,10 @@ mod tests {
             movable: false,
             reassign_to: None,
             worktree_path: None,
+            context_used: None,
+            context_size: None,
+            max_tokens: None,
+            last_progress_check_ms: 0,
         }
     }
 
@@ -2595,7 +2813,7 @@ mod tests {
         assert_eq!(read(&repo, "b.txt").as_deref(), Some("b1\nb2\nb3\n"), "unpicked files stay as they were");
         assert!(read(&repo, "c.txt").is_some() && read(&repo, "d.txt").is_none());
         assert!(task.sandbox.is_some() && path.exists(), "the worktree stays for the rest");
-        assert_eq!(task.info.changes, ["M b.txt", "D c.txt", "A d.txt"]);
+        assert_eq!(task.info.changes, ["M b.txt (+1 -1)", "D c.txt (+0 -1)", "A d.txt (+1 -0)"]);
         assert_eq!(task.info.merged, ["a.txt"]);
         assert_eq!(task.info.merge_state.as_deref(), Some("pending"));
 
@@ -2603,7 +2821,7 @@ mod tests {
         assert_eq!(read(&repo, "b.txt").as_deref(), Some("B1\nb2\nb3\n"));
         assert!(read(&repo, "c.txt").is_none(), "the deletion is merged");
         assert!(task.sandbox.is_some() && path.exists());
-        assert_eq!(task.info.changes, ["A d.txt"]);
+        assert_eq!(task.info.changes, ["A d.txt (+1 -0)"]);
         assert_eq!(task.info.merged, ["a.txt", "b.txt", "c.txt"]);
 
         merge_into(&mut task, Some(&["d.txt"])).unwrap();
@@ -2670,7 +2888,7 @@ mod tests {
         record_discard(&mut task);
         assert!(!sb.path.exists() && task.sandbox.is_none());
         assert_eq!(task.info.merge_state.as_deref(), Some("discarded"));
-        assert_eq!(task.info.changes, ["M a.txt", "M b.txt", "D c.txt"], "what was thrown away");
+        assert_eq!(task.info.changes, ["M a.txt (+1 -1)", "M b.txt (+1 -1)", "D c.txt (+0 -1)"], "what was thrown away");
         assert_eq!(read(&repo, "d.txt").as_deref(), Some("new\n"), "the merged file stays");
         assert_eq!(read(&repo, "a.txt").as_deref(), Some("a1\na2\na3\n"));
         assert!(read(&repo, "c.txt").is_some());
@@ -2687,7 +2905,7 @@ mod tests {
         assert_eq!(task.info.conflicts, ["b.txt"]);
         assert_eq!(task.info.merged, ["b.txt"]);
         assert_eq!(task.info.merge_state.as_deref(), Some("conflict"));
-        assert_eq!(task.info.changes, ["M a.txt", "D c.txt", "A d.txt"]);
+        assert_eq!(task.info.changes, ["M a.txt (+1 -1)", "D c.txt (+0 -1)", "A d.txt (+1 -0)"]);
 
         merge_into(&mut task, None).unwrap();
         assert!(task.sandbox.is_none());
@@ -2699,11 +2917,22 @@ mod tests {
 
     #[test]
     fn task_changes_lists_whats_left_against_the_moved_base() {
+        // status + path of each file (the line counts have their own tests)
+        fn slim(report: &Value) -> Value {
+            Value::Array(
+                report["files"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|f| json!({ "status": f["status"], "path": f["path"] }))
+                    .collect(),
+            )
+        }
         let (root, repo, mut task) = partial_setup("pm-view");
         let sb = task.sandbox.clone().unwrap();
         let report = changes_report(&sb, "pm-view-list").unwrap();
         assert_eq!(
-            report["files"],
+            slim(&report),
             json!([
                 { "status": "M", "path": "a.txt" },
                 { "status": "M", "path": "b.txt" },
@@ -2721,7 +2950,7 @@ mod tests {
         merge_into(&mut task, Some(&["a.txt", "c.txt"])).unwrap();
         let sb = task.sandbox.clone().unwrap();
         let report = changes_report(&sb, "pm-view-list").unwrap();
-        assert_eq!(report["files"], json!([{ "status": "M", "path": "b.txt" }, { "status": "A", "path": "d.txt" }]));
+        assert_eq!(slim(&report), json!([{ "status": "M", "path": "b.txt" }, { "status": "A", "path": "d.txt" }]));
         let result = report["result"].as_str().unwrap();
         assert_eq!(git(&["rev-parse", &format!("{result}^1")]), sb.base);
         assert_eq!(git(&["diff", "--name-only", &format!("{result}^1"), result]), "b.txt\nd.txt");
@@ -2729,7 +2958,7 @@ mod tests {
         // A follow-up turn edits a merged file again: it shows up as a change once more.
         std::fs::write(sb.path.join("a.txt"), "A1\na2\nA3\n").unwrap();
         let report = changes_report(&sb, "pm-view-list").unwrap();
-        assert_eq!(report["files"][0], json!({ "status": "M", "path": "a.txt" }));
+        assert_eq!(slim(&report)[0], json!({ "status": "M", "path": "a.txt" }));
         merge_into(&mut task, Some(&["a.txt"])).unwrap();
         assert_eq!(read(&repo, "a.txt").as_deref(), Some("A1\na2\nA3\n"), "merged against the moved base, no conflict");
         assert!(task.info.conflicts.is_empty());
@@ -2791,6 +3020,7 @@ mod tests {
             }),
             stalled_since: None,
             continued_from: None,
+            progress_warning: None,
         };
         let serialized = serde_json::to_value(&info).unwrap();
         assert_eq!(
@@ -2802,6 +3032,55 @@ mod tests {
             serialized["usage"],
             json!({ "inputTokens": 120_000, "outputTokens": 8_000, "cachedReadTokens": 95_000, "cachedWriteTokens": 0 })
         );
+    }
+
+    #[test]
+    fn change_line_and_diff_stat() {
+        let c = |status: &str, path: &str, a, d, binary| worktree::Change {
+            status: status.into(),
+            path: path.into(),
+            added: a,
+            deleted: d,
+            binary,
+        };
+        assert_eq!(change_line(&c("M", "src/a.ts", Some(12), Some(3), false)), "M src/a.ts (+12 -3)");
+        assert_eq!(change_line(&c("A", "img.png", None, None, true)), "A img.png (binary)");
+        assert_eq!(change_line(&c("D", "old.txt", None, None, false)), "D old.txt");
+        let lines: Vec<String> = ["M src/a.ts (+12 -3)", "A img.png (binary)", "A b.txt (+5 -0)", "D c.txt"]
+            .map(String::from)
+            .into();
+        assert_eq!(diff_stat(&lines).as_deref(), Some("4 files, +17 -3"));
+        assert_eq!(diff_stat(&lines[..1]).as_deref(), Some("1 file, +12 -3"));
+        assert_eq!(diff_stat(&[]), None);
+    }
+
+    #[test]
+    fn progress_warning_decisions() {
+        let min = 60_000;
+        // No changes, long and heavy.
+        let w = progress_warning(6 * min, Some(1_200_000), 0, None).unwrap();
+        assert!(w.starts_with("no file changes after 6 min and 1.2M tokens read"), "{w}");
+        // Changes, too early, or too few tokens: nothing.
+        assert_eq!(progress_warning(6 * min, Some(1_200_000), 2, None), None);
+        assert_eq!(progress_warning(4 * min, Some(1_200_000), 0, None), None);
+        assert_eq!(progress_warning(6 * min, Some(100_000), 0, None), None);
+        // No usage reported: time alone, 8 minutes.
+        assert_eq!(progress_warning(7 * min, None, 0, None), None);
+        assert!(progress_warning(8 * min, None, 0, None).unwrap().starts_with("no file changes after 8 min;"));
+        // Budget.
+        let w = progress_warning(min, Some(300_000), 3, Some(200_000)).unwrap();
+        assert_eq!(w, "over its token budget (300k of 200k)");
+        assert_eq!(progress_warning(min, Some(100_000), 0, Some(200_000)), None);
+    }
+
+    #[test]
+    fn delegate_schema_has_max_tokens_and_instructions_mention_warning() {
+        let tools = tool_list();
+        let delegate = tools.as_array().unwrap().iter().find(|t| t["name"] == "delegate").unwrap();
+        assert_eq!(delegate["inputSchema"]["properties"]["max_tokens"]["type"], "integer");
+        assert!(INSTRUCTIONS.contains("has a warning"));
+        assert!(LEAD_PREAMBLE.contains("has a warning"));
+        assert!(INSTRUCTIONS.contains("changed_files line counts"));
     }
 
     #[test]
@@ -2991,7 +3270,44 @@ mod tests {
             isolated: true,
             has_sandbox: false,
             session_busy: false,
+            context_used: Some(10_000),
         }
+    }
+
+    #[test]
+    fn continue_gated_by_context() {
+        let err = check_continue(&ContinueCandidate { context_used: Some(55_000), ..cand() }, "lead", None, true, true).unwrap_err();
+        assert!(err.contains("~55k tokens"), "{err}");
+        assert!(check_continue(&ContinueCandidate { context_used: Some(40_000), ..cand() }, "lead", None, true, true).is_ok());
+        assert!(check_continue(&ContinueCandidate { context_used: Some(5_000), ..cand() }, "lead", None, true, true).is_ok());
+        assert!(check_continue(&ContinueCandidate { context_used: None, ..cand() }, "lead", None, true, true).is_ok());
+    }
+
+    #[test]
+    fn max_wait_per_agent() {
+        assert_eq!(max_wait_for("claude"), Duration::from_secs(300));
+        assert_eq!(max_wait_for("codex"), Duration::from_secs(50));
+        assert_eq!(max_wait_for("dsh"), Duration::from_secs(40));
+        assert_eq!(max_wait_for("antigravity"), Duration::from_secs(40));
+        assert_eq!(max_wait_for("other"), Duration::from_secs(40));
+    }
+
+    #[test]
+    fn compact_running_keeps_poll_fields() {
+        let full = json!({
+            "task_id": "t1", "title": "T", "member": "m", "status": "running", "elapsed_seconds": 5,
+            "result": null, "error": null, "user_notes": [], "isolated": true, "worktree_path": "/x",
+            "changed_files": [], "merged_files": [], "merge_state": null, "conflicts": [],
+            "stalled": "no activity", "reassigned": "a -> b",
+        });
+        let c = compact_running(&full);
+        assert_eq!(c, json!({
+            "task_id": "t1", "title": "T", "member": "m", "status": "running", "elapsed_seconds": 5,
+            "stalled": "no activity", "reassigned": "a -> b",
+        }));
+        let noted = compact_running(&json!({ "task_id": "t", "status": "running", "user_notes": ["hi"], "result": null }));
+        assert_eq!(noted["user_notes"], json!(["hi"]));
+        assert!(noted.get("result").is_none());
     }
 
     #[test]

@@ -148,7 +148,17 @@ function findTask(state: State, task: TaskInfo): TaskInfo | undefined {
 function read<T>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : fallback;
+    if (!raw) return fallback;
+    const v: unknown = JSON.parse(raw);
+    // A corrupted value of the wrong shape must not reach state; use the default instead.
+    const ok = Array.isArray(fallback)
+      ? Array.isArray(v)
+      : fallback === null
+        ? v === null || typeof v === "string"
+        : typeof fallback === "object"
+          ? !!v && typeof v === "object" && !Array.isArray(v)
+          : typeof v === typeof fallback;
+    return ok ? (v as T) : fallback;
   } catch {
     return fallback;
   }
@@ -163,7 +173,7 @@ function write(key: string, value: unknown) {
 }
 
 function init(): State {
-  const workspaces = read<string[]>(STORE.workspaces, []);
+  const workspaces = read<string[]>(STORE.workspaces, []).filter((w) => typeof w === "string");
   const workspace = read<string | null>(STORE.workspace, null);
   return { ...initialState, workspaces, workspace: workspace && workspaces.includes(workspace) ? workspace : workspaces[0] ?? null };
 }

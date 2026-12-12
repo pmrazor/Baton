@@ -30,6 +30,26 @@ pub struct Change {
     /// A (added), M (modified) or D (deleted).
     pub status: String,
     pub path: String,
+    /// Lines added / deleted (`git diff --numstat`); None for binary files or when unknown.
+    pub added: Option<u32>,
+    pub deleted: Option<u32>,
+    /// git reports the file as binary (no line counts).
+    pub binary: bool,
+}
+
+/// Parse `git diff --numstat --no-renames -z` output into path → (added, deleted).
+/// Binary files show `-` and map to `(None, None)`.
+pub(crate) fn parse_numstat(out: &[u8]) -> std::collections::HashMap<String, (Option<u32>, Option<u32>)> {
+    let mut map = std::collections::HashMap::new();
+    for rec in out.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let text = String::from_utf8_lossy(rec);
+        // "<added>\t<deleted>\t<path>"; the leading newline of later records is trimmed.
+        let mut it = text.trim_start_matches('\n').splitn(3, '\t');
+        if let (Some(a), Some(d), Some(path)) = (it.next(), it.next(), it.next()) {
+            map.insert(path.to_string(), (a.parse().ok(), d.parse().ok()));
+        }
+    }
+    map
 }
 
 #[derive(Debug, Default, serde::Serialize)]
@@ -224,12 +244,23 @@ fn link_dir(source: &Path, target: &Path) -> std::io::Result<()> {
 pub fn changes(sb: &Sandbox, label: &str) -> Result<(String, Vec<Change>), String> {
     let result = snapshot(&sb.path, &sb.linked, label)?;
     let out = run(git(&sb.repo).args(["diff", "--name-status", "--no-renames", "-z", &sb.base, &result]))?;
+    // Line counts are best effort: without them the list still works.
+    let stats = run(git(&sb.repo).args(["diff", "--numstat", "--no-renames", "-z", &sb.base, &result]))
+        .map(|o| parse_numstat(&o))
+        .unwrap_or_default();
     let mut parts = out.split(|b| *b == 0).filter(|p| !p.is_empty());
     let mut list = Vec::new();
     while let (Some(status), Some(path)) = (parts.next(), parts.next()) {
+        let path = String::from_utf8_lossy(path).to_string();
+        let stat = stats.get(&path).copied();
+        let (added, deleted) = stat.unwrap_or((None, None));
+        let binary = stat == Some((None, None));
         list.push(Change {
             status: String::from_utf8_lossy(status).chars().next().unwrap_or('M').to_string(),
-            path: String::from_utf8_lossy(path).to_string(),
+            path,
+            added,
+            deleted,
+            binary,
         });
     }
     Ok((result, list))
@@ -635,6 +666,15 @@ fn unlink_link(link: &Path) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn numstat_parsing() {
+        let m = parse_numstat(b"12\t3\tsrc/a.ts\0-\t-\timg.png\00\t5\tdir/b c.txt\0");
+        assert_eq!(m["src/a.ts"], (Some(12), Some(3)));
+        assert_eq!(m["img.png"], (None, None));
+        assert_eq!(m["dir/b c.txt"], (Some(0), Some(5)));
+        assert!(parse_numstat(b"").is_empty());
+    }
 
     pub(crate) fn sh(dir: &Path, args: &[&str]) {
         assert!(Command::new("git").arg("-C").arg(dir).args(args).status().unwrap().success());

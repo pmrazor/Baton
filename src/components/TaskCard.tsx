@@ -10,6 +10,7 @@ import {
   formatTaskUsage,
   memberNameMap,
   stalledLine,
+  progressWarningLine,
   taskStatusBadge,
   taskSubLine,
   TeamsContext,
@@ -143,6 +144,11 @@ export default function TaskCard({
                   더 기다리기
                 </button>
                 {moveError[t.id] && <span className="task-stalled-error">{moveError[t.id]}</span>}
+              </div>
+            )}
+            {progressWarningLine(t) && (
+              <div className="task-perm task-stalled" role="alert">
+                <span className="grow">{progressWarningLine(t)}</span>
               </div>
             )}
             {asks.map((p) => (

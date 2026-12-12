@@ -60,9 +60,7 @@ fn write_mode(root: &Path, mode: &str) -> Result<(), String> {
         .unwrap_or_else(|| json!({}));
     value["guide"] = json!(mode);
     let bytes = serde_json::to_vec_pretty(&value).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+    crate::atomic::write_atomic_bytes(&path, &bytes).map_err(|e| e.to_string())
 }
 
 pub fn status(folder: &str) -> GuideStatus {

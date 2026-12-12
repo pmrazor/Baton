@@ -18,7 +18,7 @@ Backend `src-tauri/src/` (crate `baton_lib`; `main.rs` only calls into `lib.rs`)
   TOML parse for import.
 - `orchestra.rs` (largest) — agent mode: axum MCP server on 127.0.0.1 with per-lead bearer tokens; tools
   `list_agents, delegate, wait, get_result, send_followup, merge_task, discard_task, cancel`; task state machine,
-  `run_turn` (one task turn; `delegate`'s `continue_from` reuses a finished task's ACP session, recreating its worktree at the same path via `worktree::create_at`), per-workspace write lock, inbox, limits, permission auto-handling for Baton tools.
+  `run_turn` (one task turn; `delegate`'s `continue_from` reuses a finished task's ACP session, recreating its worktree at the same path via `worktree::create_at`; refused when the session holds >40k tokens of context (from `usage_update`), and `list_agents` lists only known-small ones), `wait` (per-lead max: claude 600s, codex 50s, else 40s; `return_when` `all`/`any`; running tasks get compact reports; reports carry `changed_files` lines with `(+A -D)` counts, `diff_stat`, and a `warning` — `progress_warning` for no file changes after long/heavy reading or `delegate`'s `max_tokens` exceeded, checked by the 15s ticker via `check_progress`), per-workspace write lock, inbox, limits, permission auto-handling for Baton tools.
 - `worktree.rs` — per-task git worktrees from a snapshot incl. uncommitted files; linked dirs (`node_modules`,
   `target`, `.venv`, `venv`); three-way per-file merge back; `native_path` for git's `C:/…` output.
 - `agents.rs` — agent definitions (`agents.json` in config dir, defaults for claude/codex/antigravity/dsh), install/launch.
@@ -32,12 +32,14 @@ Backend `src-tauri/src/` (crate `baton_lib`; `main.rs` only calls into `lib.rs`)
 - `extensions.rs` — downloadable data-only extensions: registry fetch over https/local path, sha256-checked install into
   app data, `state.json`.
 - `migrate.rs` — "대화 이전하기": rewrites an old project path to the new one in `.baton/sessions`, Claude `projects/*` (+`.claude.json`) and Codex sessions (only `cwd` keys), backups first to `<app data>/migrate-backups/<ms>/`; verifies Claude's folder-name encoding at runtime; commands `migrate_scan/migrate_orphans/migrate_apply`.
+- `atomic.rs` — `write_atomic_bytes`: power-loss-safe replace (unique tmp, fsync, rename, fsync parent dir); use it for every config/state write instead of `fs::write`.
 - `files.rs` — sandboxed workspace fs (list/read/atomic write/stat/rename/trash); defines `FsError`; rejects `..`/escaping symlinks.
 - `git.rs` — Source-control commands (status, stage, commit, branches, push/pull, log); `gitdiff.rs` — original/modified
   texts for diff tabs; `gitblame.rs` — blame hunks for the editor gutter; `search.rs` — text search (`ignore` + `regex`) and `list_files`.
 - `terminal.rs` — PTY terminals (`terminal-output` / `terminal-exit` events); `shell_env.rs` — login-shell PATH for GUI launches (read via a POSIX `sh` so fish works) and AppImage child-env cleanup (`clean_command`/`clean_pty_command` strip `LD_LIBRARY_PATH`, GTK/GIO/`APPDIR` entries etc. from every spawned program).
 
 Frontend `src/`:
+- `main.tsx` wraps `<App />` in `AppErrorBoundary` (`components/ErrorScreen.tsx`, helpers in `errorReport.ts`) and shows the same screen for uncaught errors if the window stays blank; its reset button clears `baton.*` localStorage keys.
 - `App.tsx` — shell, wires `subscribe()` events into the reducer, simple/pro layouts. `main.tsx` — entry.
 - `store.ts` — the reducer (`reducer`, `initialState`, `Action`): sessions, messages, tasks, permissions, queues.
 - `api.ts` — ALL `invoke` wrappers (one function per command) and event subscriptions (`subscribe`, `subscribeTerminals`).
@@ -50,7 +52,7 @@ Frontend `src/`:
   `concurrency.ts` (other conversations working in the same folder), `handoff.ts` (lead handoff memo), `usage.ts` (quota extraction per agent
   family), `codeNav.ts`, `chatNav.ts`, `platform.ts`, `update.ts` (updater; `updateMode`: package installs only notify and link the release); `styles.css` (tokens) and `scrollbars.css`.
 - `components/` — `ChatView`, `Composer`, `Messages`, `Turn`, `TaskCard`, `Sidebar`, `SettingsModal`, `TeamsPanel`,
-  `UsagePanel`, `ExtensionsPanel`, `AppearancePanel` (Settings → 화면 theme pickers), `McpPanel`, `MigratePanel` (Settings → 대화 이전, orphan list + `RELOAD_SESSIONS_EVENT`), `MigrateBanner` (chat banner offering the move), `NotificationsPanel`, `GuideBanner`, `TerminalView`, `ProLayout`
+  `UsagePanel`, `ExtensionsPanel`, `AppearancePanel` (Settings → 화면 theme pickers), `McpPanel`, `MigratePanel` (Settings → 대화 이전, orphan list + `RELOAD_SESSIONS_EVENT`), `MigrateBanner` (chat banner offering the move), `NotificationsPanel`, `GuideBanner`, `TerminalView` (+`terminalLinks.ts`, link modifier/URL helpers), `ProLayout`
   (+`proLayoutState.ts`), `PermissionCard`, `ContextMenu`, `Popover`, banners…
   - `CommandCenter.tsx` — title-bar quick open (files + conversations), command palette (`>`), and go-to-line (`:`).
   - `teamTransfer.ts` — pure helpers for team export/import: file names, import warnings (`importIssues`), fixes, overwrite/copy planning.

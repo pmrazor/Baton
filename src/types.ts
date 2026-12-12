@@ -323,6 +323,8 @@ export interface TaskInfo {
   usage?: TaskUsage | null;
   /** Since when (ms) a running task has been silent; set once it looks stalled. */
   stalledSince?: number | null;
+  /** Set while a running task looks unproductive (no file changes for long, or over its token budget). */
+  progressWarning?: string;
   /** The lead's user message (turn) this task was created in. */
   turnId?: string;
   /** Earlier task whose session this one continues. */

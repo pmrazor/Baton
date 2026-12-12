@@ -10,6 +10,7 @@ import {
   mergeLine,
   mergeProgress,
   stalledLine,
+  progressWarningLine,
   stalledMinutes,
   taskLabel,
   taskStatusBadge,
@@ -349,5 +350,24 @@ describe("stalledLine", () => {
 
   it("never shows less than a minute", () => {
     expect(stalledMinutes(1_000, 1_500)).toBe(1);
+  });
+});
+
+describe("progressWarningLine", () => {
+  it("shows the warning only for running tasks", () => {
+    expect(progressWarningLine({ status: "running", progressWarning: "over its token budget (2M of 1M)" })).toBe(
+      "확인이 필요해요 · 토큰 한도를 넘었어요 (2M / 1M)",
+    );
+    expect(
+      progressWarningLine({
+        status: "running",
+        progressWarning: "no file changes after 6 min and 1.2M tokens read; consider cancelling",
+      }),
+    ).toBe("확인이 필요해요 · 6분째 바뀐 파일이 없어요, 토큰 1.2M 사용");
+    expect(progressWarningLine({ status: "running", progressWarning: "no file changes after 8 min; consider" })).toBe(
+      "확인이 필요해요 · 8분째 바뀐 파일이 없어요",
+    );
+    expect(progressWarningLine({ status: "running" })).toBeNull();
+    expect(progressWarningLine({ status: "done", progressWarning: "x" })).toBeNull();
   });
 });

@@ -83,7 +83,7 @@ impl Profiles {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let text = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
-        std::fs::write(&self.file, text).map_err(|e| e.to_string())
+        crate::atomic::write_atomic_bytes(&self.file, text.as_bytes()).map_err(|e| e.to_string())
     }
 }
 
