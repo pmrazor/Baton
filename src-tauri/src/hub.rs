@@ -290,6 +290,11 @@ impl Hub {
         }
 
         let mut env = def.env.clone();
+        for (var, value) in agent_default_env(&def.id) {
+            if !env.contains_key(*var) && std::env::var_os(var).is_none() {
+                env.insert((*var).into(), (*value).into());
+            }
+        }
         if let Some(path) = crate::shell_env::refreshed_path() {
             env.insert("PATH".into(), path.to_string_lossy().into_owned());
         }
@@ -929,5 +934,28 @@ async fn pump_incoming(
                 break;
             }
         }
+    }
+}
+
+/// Environment Baton gives an agent unless the user set the variable. Claude
+/// Code fails an MCP tool call after 60 s and moves one that runs past 2 min to
+/// the background; Baton's `wait` blocks longer than that on purpose.
+fn agent_default_env(agent_id: &str) -> &'static [(&'static str, &'static str)] {
+    match agent_id {
+        "claude" => &[("MCP_TOOL_TIMEOUT", "330000"), ("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "0")],
+        _ => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::agent_default_env;
+
+    #[test]
+    fn claude_gets_long_mcp_timeouts() {
+        let claude = agent_default_env("claude");
+        assert!(claude.contains(&("MCP_TOOL_TIMEOUT", "330000")));
+        assert!(claude.contains(&("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "0")));
+        assert!(agent_default_env("codex").is_empty());
     }
 }

@@ -33,9 +33,6 @@ use crate::teams::{pick_fallback, Member, Team, Teams};
 use crate::worktree::{self, Sandbox};
 
 const SERVER_NAME: &str = "baton";
-/// Longest single `wait`. Claude Code's MCP client gives up on a tool call
-/// after about a minute (a 90 s wait still timed out), so return well before
-/// that and let the lead call again.
 /// A session holding more context than this (tokens) isn't continued: it is re-sent on every step.
 const CONTINUE_MAX_CONTEXT: u64 = 40_000;
 /// Results handed back to the lead are clipped to keep its context small.
@@ -1351,10 +1348,13 @@ fn task_report(task: &Task, now: u64) -> Value {
 }
 
 /// Longest a single `wait` call may block for a lead running on `agent_id`.
-/// Claude Code's MCP client tolerates long calls; Codex times tools out at 60s.
+/// Claude Code fails MCP calls after 60 s unless `MCP_TOOL_TIMEOUT` is raised,
+/// which Baton does for the agents it starts (`hub::agent_default_env`, 330 s);
+/// stay under that and under its 5-minute idle limit for HTTP servers. Codex
+/// times tools out at 60s. Others keep a short wait.
 fn max_wait_for(agent_id: &str) -> Duration {
     match agent_id {
-        "claude" => Duration::from_secs(300),
+        "claude" => Duration::from_secs(240),
         "codex" => Duration::from_secs(50),
         _ => Duration::from_secs(40),
     }
@@ -3285,7 +3285,7 @@ mod tests {
 
     #[test]
     fn max_wait_per_agent() {
-        assert_eq!(max_wait_for("claude"), Duration::from_secs(300));
+        assert_eq!(max_wait_for("claude"), Duration::from_secs(240));
         assert_eq!(max_wait_for("codex"), Duration::from_secs(50));
         assert_eq!(max_wait_for("dsh"), Duration::from_secs(40));
         assert_eq!(max_wait_for("antigravity"), Duration::from_secs(40));
