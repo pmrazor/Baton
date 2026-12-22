@@ -295,6 +295,15 @@ impl Hub {
                 env.insert((*var).into(), (*value).into());
             }
         }
+        if def.id == "claude"
+            && def.use_system_cli
+            && !env.contains_key("CLAUDE_CODE_EXECUTABLE")
+            && std::env::var_os("CLAUDE_CODE_EXECUTABLE").is_none()
+        {
+            if let Some(cli) = crate::shell_env::path().and_then(|p| crate::agents::find_system_claude(&p)) {
+                env.insert("CLAUDE_CODE_EXECUTABLE".into(), cli.display().to_string());
+            }
+        }
         if let Some(path) = crate::shell_env::refreshed_path() {
             env.insert("PATH".into(), path.to_string_lossy().into_owned());
         }

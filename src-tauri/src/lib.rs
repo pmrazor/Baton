@@ -114,6 +114,100 @@ fn agents_config_path(app: tauri::AppHandle) -> Result<String, String> {
     Ok(agents::config_path(&dir).display().to_string())
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentCliInfo {
+    path: Option<String>,
+    version: Option<String>,
+    using_system: bool,
+    /// The saved setting (may be on while no CLI was found).
+    use_system_cli: bool,
+}
+
+/// Which Claude Code CLI an agent runs: the user's installed one, or the copy
+/// bundled with the adapter. Only `claude` can use the installed one.
+#[tauri::command]
+async fn agent_cli_info(hub: State<'_, Hub>, agent_id: String) -> Result<AgentCliInfo, HubError> {
+    let use_system = hub.def(&agent_id)?.use_system_cli && agent_id == "claude";
+    let found = if agent_id == "claude" {
+        shell_env::path().and_then(|p| agents::find_system_claude(&p))
+    } else {
+        None
+    };
+    let Some(path) = found else {
+        return Ok(AgentCliInfo { path: None, version: None, using_system: false, use_system_cli: use_system });
+    };
+    let exe = path.clone();
+    let version = tokio::task::spawn_blocking(move || cli_version(&exe)).await.unwrap_or(None);
+    Ok(AgentCliInfo { path: Some(path.display().to_string()), version, using_system: use_system, use_system_cli: use_system })
+}
+
+/// `<exe> --version`, first line, with a 5 s timeout.
+fn cli_version(exe: &Path) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(exe);
+    cmd.arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    shell_env::clean_command(&mut cmd);
+    let mut child = cmd.spawn().ok()?;
+    let mut out = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) if st.success() => break,
+            Ok(Some(_)) | Err(_) => return None,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(30)),
+        }
+    }
+    let text = reader.join().ok()?;
+    let line = text.lines().next()?.trim();
+    // "2.1.352 (Claude Code)" → "2.1.352"
+    let version = line.split_whitespace().next()?;
+    (!version.is_empty()).then(|| version.to_string())
+}
+
+/// Save the "use the installed Claude Code" choice; applies after a restart.
+#[tauri::command]
+async fn set_agent_use_system_cli(app: tauri::AppHandle, agent_id: String, enabled: bool) -> Result<(), String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || agents::set_use_system_cli(&dir, &agent_id, enabled))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// `[package, version]` of the agent's pinned adapter, or null.
+#[tauri::command]
+async fn adapter_info(app: tauri::AppHandle, agent_id: String) -> Result<Option<(String, String)>, String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || agents::adapter_info(&dir, &agent_id)).await.map_err(|e| e.to_string())
+}
+
+/// Newest adapter package version on npm (None when offline).
+#[tauri::command]
+async fn adapter_check(app: tauri::AppHandle, agent_id: String) -> Result<agents::AdapterCheck, String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    agents::adapter_check(&dir, &agent_id).await
+}
+
+/// Pin the adapter package to `version` in agents.json; applies after a restart.
+#[tauri::command]
+async fn adapter_update(app: tauri::AppHandle, agent_id: String, version: String) -> Result<(), String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || agents::adapter_update(&dir, &agent_id, &version))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 #[tauri::command]
 async fn new_session(
     hub: State<'_, Hub>,
@@ -629,6 +723,11 @@ pub fn run() {
             list_agents,
             app_install_kind,
             agents_config_path,
+            agent_cli_info,
+            set_agent_use_system_cli,
+            adapter_info,
+            adapter_check,
+            adapter_update,
             mcp_list,
             mcp_save,
             mcp_check,

@@ -1,6 +1,22 @@
 // Shapes shared between the Rust hub and the UI. ACP payloads are kept loose
 // (`unknown` / optional fields) because agents vary in what they send.
 
+export interface AgentCliInfo {
+  path: string | null;
+  version: string | null;
+  usingSystem: boolean;
+  /** The saved setting, even when no installed CLI was found. */
+  useSystemCli: boolean;
+}
+
+export interface AdapterCheck {
+  package: string;
+  current: string;
+  /** null when the registry couldn't be reached. */
+  latest: string | null;
+  newer: boolean;
+}
+
 export interface AgentInfo {
   id: string;
   name: string;

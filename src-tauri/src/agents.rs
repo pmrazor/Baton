@@ -60,6 +60,14 @@ pub struct AgentDef {
     /// How to get the agent onto this computer, shown when it isn't.
     #[serde(default)]
     pub install: Option<Install>,
+    /// Claude only: run the user's installed Claude Code (via the adapter's
+    /// `CLAUDE_CODE_EXECUTABLE`) instead of the copy bundled with the adapter.
+    #[serde(default = "default_true")]
+    pub use_system_cli: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,7 +149,7 @@ pub fn default_agents() -> Vec<AgentDef> {
             name: "Claude Code".into(),
             description: "Anthropic Claude Code via the official ACP adapter".into(),
             command: "npx".into(),
-            args: vec!["-y".into(), "@agentclientprotocol/claude-agent-acp@0.102.0".into()],
+            args: vec!["-y".into(), "@agentclientprotocol/claude-agent-acp@0.115.1".into()],
             env: HashMap::new(),
             login_hint: "상단 배너의 로그인 버튼으로 Claude 계정에 로그인하세요.".into(),
             default_config: HashMap::new(),
@@ -150,7 +158,7 @@ pub fn default_agents() -> Vec<AgentDef> {
             profile_env: Some("CLAUDE_CONFIG_DIR".into()),
             login_args: vec![
                 "-y".into(),
-                "@agentclientprotocol/claude-agent-acp@0.102.0".into(),
+                "@agentclientprotocol/claude-agent-acp@0.115.1".into(),
                 "--cli".into(),
                 "auth".into(),
                 "login".into(),
@@ -161,6 +169,7 @@ pub fn default_agents() -> Vec<AgentDef> {
             lead_config: HashMap::from([("model".into(), json!("opus"))]),
             usage_args: Vec::new(),
             usage_app_server: Vec::new(),
+            use_system_cli: true,
             install: via_npx("Node.js만 있으면 돼요. Claude Code 어댑터는 처음 실행할 때 자동으로 받아요."),
         },
         AgentDef {
@@ -207,6 +216,7 @@ pub fn default_agents() -> Vec<AgentDef> {
             lead_config: HashMap::from([("model".into(), json!(r#"["deepseek-account","deepseek-v4-pro"]"#))]),
             usage_args: Vec::new(),
             usage_app_server: Vec::new(),
+            use_system_cli: true,
             install: Some(Install {
                 unix: Some("npm install -g @deepseek-ai/dsh".into()),
                 windows: Some("npm install -g @deepseek-ai/dsh".into()),
@@ -237,6 +247,7 @@ pub fn default_agents() -> Vec<AgentDef> {
             lead_config: HashMap::new(),
             usage_args: ["-p", "/usage", "--output-format", "json", "--print-timeout", "30s"].map(String::from).to_vec(),
             usage_app_server: Vec::new(),
+            use_system_cli: true,
             install: Some(Install {
                 unix: Some("curl -fsSL https://antigravity.google/cli/install.sh | bash".into()),
                 // The official CMD installer, run from %TEMP%. No quotes: the
@@ -255,7 +266,7 @@ pub fn default_agents() -> Vec<AgentDef> {
             name: "Codex".into(),
             description: "OpenAI Codex via the official ACP adapter".into(),
             command: "npx".into(),
-            args: vec!["-y".into(), "@agentclientprotocol/codex-acp@2.6.0".into()],
+            args: vec!["-y".into(), "@agentclientprotocol/codex-acp@2.13.0".into()],
             env: HashMap::new(),
             login_hint: "로그인 버튼을 누르면 터미널에서 ChatGPT 계정 로그인이 열려요.".into(),
             default_config: HashMap::new(),
@@ -271,6 +282,7 @@ pub fn default_agents() -> Vec<AgentDef> {
             usage_args: Vec::new(),
             // The adapter keeps Codex's limits to itself; ask the same Codex version directly.
             usage_app_server: vec!["-y".into(), "@openai/codex@0.166.0".into(), "app-server".into()],
+            use_system_cli: true,
             install: via_npx("Node.js만 있으면 돼요. Codex 어댑터는 처음 실행할 때 자동으로 받아요."),
         },
     ]
@@ -310,6 +322,18 @@ fn upgrade_builtins(agents: &mut [AgentDef]) -> bool {
     let mut changed = false;
     for agent in agents.iter_mut() {
         let Some(builtin) = defaults.iter().find(|d| d.id == agent.id) else { continue };
+        for (mine, theirs) in [
+            (&mut agent.args, &builtin.args),
+            (&mut agent.login_args, &builtin.login_args),
+            (&mut agent.usage_args, &builtin.usage_args),
+        ] {
+            for arg in mine.iter_mut() {
+                if let Some(new) = upgrade_pin(arg, theirs) {
+                    *arg = new;
+                    changed = true;
+                }
+            }
+        }
         if agent.launch_options.is_empty() && !builtin.launch_options.is_empty() {
             agent.launch_options = builtin.launch_options.clone();
             changed = true;
@@ -338,6 +362,144 @@ fn upgrade_builtins(agents: &mut [AgentDef]) -> bool {
         }
     }
     changed
+}
+
+/// Parse a plain `x.y.z` version (no prerelease/build suffix).
+fn parse_semver(v: &str) -> Option<(u64, u64, u64)> {
+    let mut it = v.split('.');
+    let out = (it.next()?.parse().ok()?, it.next()?.parse().ok()?, it.next()?.parse().ok()?);
+    it.next().is_none().then_some(out)
+}
+
+/// Split `<pkg>@<x.y.z>` (scoped names allowed) into package and version.
+fn split_pin(arg: &str) -> Option<(&str, (u64, u64, u64))> {
+    let at = arg.rfind('@').filter(|&i| i > 0)?;
+    Some((&arg[..at], parse_semver(&arg[at + 1..])?))
+}
+
+/// If `arg` pins a package the built-in also pins, at an older version,
+/// return the built-in's pin. Newer pins, other packages and anything that
+/// isn't a plain `pkg@x.y.z` are left alone.
+fn upgrade_pin(arg: &str, builtin_args: &[String]) -> Option<String> {
+    let (pkg, ver) = split_pin(arg)?;
+    builtin_args.iter().find_map(|b| {
+        let (bpkg, bver) = split_pin(b)?;
+        (bpkg == pkg && bver > ver).then(|| b.clone())
+    })
+}
+
+/// Absolute path of the user's installed Claude Code CLI found in `dirs`.
+/// Windows: only `claude.exe` (an npm `claude.cmd` shim can't be spawned directly).
+pub fn find_system_claude(dirs: &std::ffi::OsStr) -> Option<PathBuf> {
+    let name = if cfg!(windows) { "claude.exe" } else { "claude" };
+    std::env::split_paths(dirs).map(|d| d.join(name)).find(|p| {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        }
+        #[cfg(not(unix))]
+        {
+            p.is_file()
+        }
+    })
+}
+
+/// Set `useSystemCli` for one agent in agents.json (atomic write).
+pub fn set_use_system_cli(config_dir: &Path, agent_id: &str, enabled: bool) -> Result<(), String> {
+    let path = config_path(config_dir);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut agents: Vec<AgentDef> = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let agent = agents.iter_mut().find(|a| a.id == agent_id).ok_or_else(|| "알 수 없는 에이전트예요.".to_string())?;
+    agent.use_system_cli = enabled;
+    let out = serde_json::to_string_pretty(&agents).map_err(|e| e.to_string())?;
+    crate::atomic::write_atomic_bytes(&path, out.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// The npm package and version an agent's `args` pin (`pkg@x.y.z`), if any.
+pub fn adapter_pin(def: &AgentDef) -> Option<(String, String)> {
+    def.args.iter().find_map(|a| {
+        let (pkg, _) = split_pin(a)?;
+        let ver = &a[pkg.len() + 1..];
+        Some((pkg.to_string(), ver.to_string()))
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdapterCheck {
+    pub package: String,
+    pub current: String,
+    pub latest: Option<String>,
+    pub newer: bool,
+}
+
+/// Pure part of `adapter_check`: compare versions.
+fn adapter_compare(current: &str, latest: Option<String>) -> Option<bool> {
+    let cur = parse_semver(current)?;
+    Some(latest.as_deref().and_then(parse_semver).is_some_and(|l| l > cur))
+}
+
+/// Extract a plain `x.y.z` `version` from an npm registry `/latest` body.
+fn parse_registry_version(body: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    let ver = v.get("version")?.as_str()?;
+    parse_semver(ver).map(|_| ver.to_string())
+}
+
+fn find_pin_def(config_dir: &Path, agent_id: &str) -> Result<(String, String), String> {
+    let path = config_path(config_dir);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let agents: Vec<AgentDef> = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let agent = agents.iter().find(|a| a.id == agent_id).ok_or_else(|| "알 수 없는 에이전트예요.".to_string())?;
+    adapter_pin(agent).ok_or_else(|| "이 에이전트는 연결 패키지를 쓰지 않아요.".to_string())
+}
+
+/// Package and version pinned for `agent_id` in agents.json; None when it has no pin.
+pub fn adapter_info(config_dir: &Path, agent_id: &str) -> Option<(String, String)> {
+    find_pin_def(config_dir, agent_id).ok()
+}
+
+/// Ask the npm registry for the newest adapter version. Network trouble gives `latest: None`.
+pub async fn adapter_check(config_dir: &Path, agent_id: &str) -> Result<AdapterCheck, String> {
+    let (package, current) = find_pin_def(config_dir, agent_id)?;
+    let url = format!("https://registry.npmjs.org/{}/latest", package.replace('/', "%2F"));
+    let latest = async {
+        let client = crate::extensions::http_client().ok()?;
+        let resp = client.get(&url).timeout(std::time::Duration::from_secs(10)).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        parse_registry_version(&resp.text().await.ok()?)
+    }
+    .await;
+    let newer = adapter_compare(&current, latest.clone()).unwrap_or(false);
+    Ok(AdapterCheck { package, current, latest, newer })
+}
+
+/// Rewrite every `<package>@<old>` token in `args` to `<package>@<version>`.
+fn repin(list: &mut [String], package: &str, version: &str) {
+    for arg in list.iter_mut() {
+        if split_pin(arg).is_some_and(|(p, _)| p == package) {
+            *arg = format!("{package}@{version}");
+        }
+    }
+}
+
+/// Pin the agent's adapter package to `version` in agents.json (atomic write).
+/// Takes effect for new processes after Baton restarts.
+pub fn adapter_update(config_dir: &Path, agent_id: &str, version: &str) -> Result<(), String> {
+    parse_semver(version).ok_or_else(|| "버전 형식이 올바르지 않아요.".to_string())?;
+    let path = config_path(config_dir);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut agents: Vec<AgentDef> = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let agent = agents.iter_mut().find(|a| a.id == agent_id).ok_or_else(|| "알 수 없는 에이전트예요.".to_string())?;
+    let (package, _) = adapter_pin(agent).ok_or_else(|| "이 에이전트는 연결 패키지를 쓰지 않아요.".to_string())?;
+    repin(&mut agent.args, &package, version);
+    repin(&mut agent.login_args, &package, version);
+    repin(&mut agent.usage_args, &package, version);
+    let out = serde_json::to_string_pretty(&agents).map_err(|e| e.to_string())?;
+    crate::atomic::write_atomic_bytes(&path, out.as_bytes()).map_err(|e| e.to_string())
 }
 
 /// Append built-in agents added in a later version (e.g. Antigravity) to an
@@ -386,6 +548,42 @@ mod tests {
     }
 
     #[test]
+    fn adapter_pin_finds_npm_pins_only() {
+        let claude = default_agents().into_iter().find(|a| a.id == "claude").unwrap();
+        let (pkg, ver) = adapter_pin(&claude).unwrap();
+        assert_eq!(pkg, "@agentclientprotocol/claude-agent-acp");
+        assert!(parse_semver(&ver).is_some());
+        assert!(adapter_pin(&dsh()).is_none());
+        let mut latest = claude.clone();
+        latest.args = vec!["-y".into(), "@agentclientprotocol/claude-agent-acp@latest".into()];
+        assert!(adapter_pin(&latest).is_none());
+    }
+
+    #[test]
+    fn adapter_helpers() {
+        assert_eq!(adapter_compare("0.115.1", Some("0.119.0".into())), Some(true));
+        assert_eq!(adapter_compare("0.115.1", Some("0.115.1".into())), Some(false));
+        assert_eq!(adapter_compare("0.115.1", None), Some(false));
+        assert_eq!(parse_registry_version(r#"{"version":"1.2.3"}"#).as_deref(), Some("1.2.3"));
+        assert_eq!(parse_registry_version(r#"{"version":"1.2.3-beta.1"}"#), None);
+        let mut v = vec!["-y".to_string(), "@a/b@1.0.0".to_string(), "@a/c@1.0.0".to_string()];
+        repin(&mut v, "@a/b", "2.0.0");
+        assert_eq!(v, ["-y", "@a/b@2.0.0", "@a/c@1.0.0"]);
+    }
+
+    #[test]
+    fn newer_user_pin_survives_upgrade_builtins() {
+        let mut agents = default_agents();
+        let claude = agents.iter_mut().find(|a| a.id == "claude").unwrap();
+        let (pkg, _) = adapter_pin(claude).unwrap();
+        repin(&mut claude.args, &pkg, "99.0.0");
+        repin(&mut claude.usage_args, &pkg, "99.0.0");
+        upgrade_builtins(&mut agents);
+        let claude = agents.iter().find(|a| a.id == "claude").unwrap();
+        assert_eq!(adapter_pin(claude).unwrap().1, "99.0.0");
+    }
+
+    #[test]
     fn unknown_launch_values_fall_back_to_defaults() {
         let def = dsh();
         let resolved = def.resolve_launch(&HashMap::new());
@@ -396,6 +594,56 @@ mod tests {
 
         let chosen = HashMap::from([("permission".to_string(), "read-only".to_string())]);
         assert_eq!(def.resolve_launch(&chosen)[0].2, "read-only");
+    }
+
+    fn pins(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn pins_upgrade_only_when_older() {
+        let b = pins(&["-y", "@agentclientprotocol/claude-agent-acp@0.115.1"]);
+        assert_eq!(
+            upgrade_pin("@agentclientprotocol/claude-agent-acp@0.102.0", &b).as_deref(),
+            Some("@agentclientprotocol/claude-agent-acp@0.115.1")
+        );
+        assert_eq!(upgrade_pin("@agentclientprotocol/claude-agent-acp@0.9.0", &b).as_deref(), Some("@agentclientprotocol/claude-agent-acp@0.115.1"));
+        assert_eq!(upgrade_pin("@agentclientprotocol/claude-agent-acp@0.115.1", &b), None);
+        assert_eq!(upgrade_pin("@agentclientprotocol/claude-agent-acp@0.200.0", &b), None);
+        assert_eq!(upgrade_pin("@openai/codex@0.1.0", &b), None);
+        assert_eq!(upgrade_pin("-y", &b), None);
+        assert_eq!(upgrade_pin("@agentclientprotocol/claude-agent-acp@0.102.0-beta.1", &b), None);
+        assert_eq!(upgrade_pin("@agentclientprotocol/claude-agent-acp@latest", &b), None);
+        assert_eq!(upgrade_pin("@agentclientprotocol/claude-agent-acp", &b), None);
+    }
+
+    #[test]
+    fn old_pins_in_agents_json_are_upgraded() {
+        let mut claude = default_agents().into_iter().find(|a| a.id == "claude").unwrap();
+        claude.args[1] = "@agentclientprotocol/claude-agent-acp@0.102.0".into();
+        claude.login_args[1] = "@agentclientprotocol/claude-agent-acp@0.102.0".into();
+        let mut agents = vec![claude];
+        assert!(upgrade_builtins(&mut agents));
+        assert!(agents[0].args[1].ends_with("@0.115.1"));
+        assert!(agents[0].login_args[1].ends_with("@0.115.1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_executable_claude_on_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("baton-claude-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(a.join("claude"), "x").unwrap(); // not executable
+        std::fs::write(b.join("claude"), "x").unwrap();
+        std::fs::set_permissions(b.join("claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let joined = std::env::join_paths([&a, &b]).unwrap();
+        assert_eq!(find_system_claude(&joined), Some(b.join("claude")));
+        assert_eq!(find_system_claude(a.as_os_str()), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

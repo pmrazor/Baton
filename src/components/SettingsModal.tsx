@@ -8,10 +8,11 @@ import TeamsPanel from "./TeamsPanel";
 import AboutPanel from "./AboutPanel";
 import ExtensionsPanel from "./ExtensionsPanel";
 import AppearancePanel from "./AppearancePanel";
+import { adapterStatusText, ADAPTER_UPDATED_TEXT } from "./adapterUpdate";
 import McpPanel from "./McpPanel";
 import NotificationsPanel from "./NotificationsPanel";
 import type { State } from "../store";
-import { accountKey, DEFAULT_PROFILE, type AgentInfo, type AgentStatus } from "../types";
+import { accountKey, DEFAULT_PROFILE, type AdapterCheck, type AgentCliInfo, type AgentInfo, type AgentStatus } from "../types";
 
 const STATUS_LABEL: Record<AgentStatus, string> = {
   idle: "대기",
@@ -131,6 +132,10 @@ export default function SettingsModal({
               })}
             </ul>
 
+            {state.agents.some((a) => a.id === "claude" && a.installed) && <ClaudeCliSetting />}
+
+            <AdapterSettings agents={state.agents.filter((a) => a.installed)} />
+
             <h3>에이전트 설정 파일</h3>
             <p className="muted small">실행 명령, 인자, 환경 변수, 세션 기본값을 바꿀 수 있어요. 수정 후 앱을 다시 시작하세요.</p>
             <div className="path-row">
@@ -151,6 +156,133 @@ export default function SettingsModal({
           </>
         )}
       </div>
+    </div>
+  );
+}
+
+/** Choose between the user's installed Claude Code and the adapter's bundled copy. */
+function ClaudeCliSetting() {
+  const [info, setInfo] = useState<AgentCliInfo | null>(null);
+  const [enabled, setEnabled] = useState(true);
+  const [changed, setChanged] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    api
+      .agentCliInfo("claude")
+      .then((i) => {
+        setInfo(i);
+        setEnabled(i.useSystemCli);
+      })
+      .catch(() => {});
+  }, []);
+  if (!info) return null;
+  const toggle = (next: boolean) => {
+    setEnabled(next);
+    setError(null);
+    api
+      .setAgentUseSystemCli("claude", next)
+      .then(() => setChanged(true))
+      .catch((e) => {
+        setEnabled(!next);
+        setError(typeof e === "string" ? e : toHubError(e).message);
+      });
+  };
+  const using = !changed && info.usingSystem;
+  return (
+    <>
+      <h3>Claude Code 실행 파일</h3>
+      <label className="ext-toggle small">
+        <input type="checkbox" checked={enabled} onChange={(e) => toggle(e.target.checked)} />
+        <span>설치된 Claude Code 사용 (업데이트를 따라가요)</span>
+      </label>
+      <p className="muted small ellipsis">
+        {using && info.path
+          ? `설치된 Claude Code ${info.version ?? ""} · ${info.path}`.replace("  ", " ")
+          : "Baton에 포함된 버전을 써요"}
+      </p>
+      <p className="muted small">바꾼 뒤에는 Baton을 다시 시작해야 적용돼요.</p>
+      {error && <p className="error-text small">{error}</p>}
+    </>
+  );
+}
+
+/** Show and update the npm adapter package each agent runs through. */
+function AdapterSettings({ agents }: { agents: AgentInfo[] }) {
+  const [pins, setPins] = useState<Record<string, [string, string]>>({});
+  useEffect(() => {
+    let alive = true;
+    for (const a of agents) {
+      api
+        .adapterInfo(a.id)
+        .then((p) => alive && p && setPins((cur) => ({ ...cur, [a.id]: p })))
+        .catch(() => {});
+    }
+    return () => {
+      alive = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [agents.map((a) => a.id).join(",")]);
+  const rows = agents.filter((a) => pins[a.id]);
+  if (rows.length === 0) return null;
+  return (
+    <>
+      <h3>연결 패키지</h3>
+      {rows.map((a) => (
+        <AdapterRow key={a.id} agent={a} pkg={pins[a.id][0]} version={pins[a.id][1]} onUpdated={(v) => setPins((cur) => ({ ...cur, [a.id]: [cur[a.id][0], v] }))} />
+      ))}
+      <p className="muted small">새 버전은 처음 실행할 때 한 번 내려받아서 조금 걸릴 수 있어요.</p>
+    </>
+  );
+}
+
+function AdapterRow({ agent, pkg, version, onUpdated }: { agent: AgentInfo; pkg: string; version: string; onUpdated: (v: string) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [check, setCheck] = useState<AdapterCheck | null>(null);
+  const [done, setDone] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const run = () => {
+    setBusy(true);
+    setError(null);
+    setDone(false);
+    api
+      .adapterCheck(agent.id)
+      .then(setCheck)
+      .catch((e) => setError(typeof e === "string" ? e : toHubError(e).message))
+      .finally(() => setBusy(false));
+  };
+  const update = () => {
+    if (!check?.latest) return;
+    const v = check.latest;
+    setBusy(true);
+    setError(null);
+    api
+      .adapterUpdate(agent.id, v)
+      .then(() => {
+        setDone(true);
+        setCheck(null);
+        onUpdated(v);
+      })
+      .catch((e) => setError(typeof e === "string" ? e : toHubError(e).message))
+      .finally(() => setBusy(false));
+  };
+  return (
+    <div className="small">
+      <p className="ellipsis">
+        {agent.name} · {pkg} {version}
+      </p>
+      <div className="settings-head">
+        <button className="btn small-btn" disabled={busy} onClick={run}>
+          {busy && !check ? "확인 중…" : "업데이트 확인"}
+        </button>
+        {check && <span className="muted">{adapterStatusText(check)}</span>}
+        {check?.newer && (
+          <button className="btn small-btn" disabled={busy} onClick={update}>
+            업데이트
+          </button>
+        )}
+      </div>
+      {done && <p className="muted">{ADAPTER_UPDATED_TEXT}</p>}
+      {error && <p className="error-text">{error}</p>}
     </div>
   );
 }

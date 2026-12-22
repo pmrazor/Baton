@@ -4,6 +4,8 @@ import type {
   MigrateCandidate,
   MigrateOrphan,
   MigrateSummary,
+  AdapterCheck,
+  AgentCliInfo,
   AgentInfo,
   ApplyOutcome,
   AgentStatus,
@@ -213,6 +215,14 @@ export const api = {
   appInstallKind: () => invoke<InstallKind>("app_install_kind"),
   listAgents: () => invoke<AgentInfo[]>("list_agents"),
   agentsConfigPath: () => invoke<string>("agents_config_path"),
+  agentCliInfo: (agentId: string) => invoke<AgentCliInfo>("agent_cli_info", { agentId }),
+  /** Takes effect after Baton restarts. */
+  setAgentUseSystemCli: (agentId: string, enabled: boolean) =>
+    invoke<void>("set_agent_use_system_cli", { agentId, enabled }),
+  adapterInfo: (agentId: string) => invoke<[string, string] | null>("adapter_info", { agentId }),
+  adapterCheck: (agentId: string) => invoke<AdapterCheck>("adapter_check", { agentId }),
+  /** Writes the new pin to agents.json; running Baton keeps the old one until restart. */
+  adapterUpdate: (agentId: string, version: string) => invoke<void>("adapter_update", { agentId, version }),
   /** Re-read PATH (after installing an agent) and list agents again. */
   refreshAgents: () => invoke<AgentInfo[]>("refresh_agents"),
   installAgent: (agentId: string) => invoke<void>("install_agent", { agentId }),
