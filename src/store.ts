@@ -9,6 +9,7 @@ import type {
   ConfigOption,
   Launch,
   PermissionRequest,
+  ElicitationRequest,
   Profile,
   QuotaEntry,
   Session,
@@ -18,6 +19,7 @@ import type {
   ToolCallFields,
   TurnStats,
 } from "./types";
+import { isAsyncQuestion, lateQuestions } from "./components/questionForm";
 import { accountKey, attachmentOf, isTaskActive, profileOf, sessionKey } from "./types";
 import type { InboxItem, TaskSessionEvent } from "./api";
 import { accountLimit } from "./handoff";
@@ -44,6 +46,8 @@ export interface State {
   sessions: Session[];
   activeKey: string | null;
   permissions: PermissionRequest[];
+  /** Questions waiting for the user, including late ones the agent withdrew. */
+  elicitations: ElicitationRequest[];
   authPrompt: AuthPrompt | null;
   /** Account-level limits, keyed by accountKey(agent, profile). */
   accountUsage: Record<string, AccountUsage>;
@@ -70,6 +74,7 @@ export const initialState: State = {
   sessions: [],
   activeKey: null,
   permissions: [],
+  elicitations: [],
   authPrompt: null,
   accountUsage: {},
   identities: {},
@@ -146,6 +151,11 @@ export type Action =
   | { type: "mode"; key: string; modeId: string }
   | { type: "permissionAdd"; request: PermissionRequest }
   | { type: "permissionRemove"; key: string }
+  | { type: "elicitationAdd"; request: ElicitationRequest }
+  | { type: "elicitationRemove"; key: string }
+  | { type: "elicitationClosed"; key: string; reason: "cancelled" | "exited" | "withdrawn" }
+  /** The user sent a message themselves: their late questions are moot. */
+  | { type: "elicitationDropLate"; agentId: string; sessionId: string }
   | { type: "authPrompt"; prompt: AuthPrompt | null };
 
 const MAX_LOG_LINES = 500;
@@ -290,7 +300,8 @@ export function reducer(state: State, action: Action): State {
     case "closeSession": {
       const sessions = state.sessions.filter((s) => s.key !== action.key);
       const activeKey = state.activeKey === action.key ? null : state.activeKey;
-      return { ...state, sessions, activeKey };
+      const elicitations = state.elicitations.filter((e) => sessionKey(e.agentId, e.sessionId) !== action.key);
+      return { ...state, sessions, activeKey, elicitations };
     }
     case "userMessage": {
       const now = Date.now();
@@ -583,6 +594,25 @@ export function reducer(state: State, action: Action): State {
       return { ...state, permissions: [...state.permissions, action.request] };
     case "permissionRemove":
       return { ...state, permissions: state.permissions.filter((p) => p.key !== action.key) };
+    case "elicitationAdd":
+      return { ...state, elicitations: [...state.elicitations, action.request] };
+    case "elicitationRemove":
+      return { ...state, elicitations: state.elicitations.filter((e) => e.key !== action.key) };
+    case "elicitationClosed": {
+      // An async question stays answerable after the agent stops waiting for it.
+      const elicitations = state.elicitations.flatMap((e) => {
+        if (e.key !== action.key) return [e];
+        const keep = action.reason === "withdrawn" && isAsyncQuestion(e) && lateQuestions(e).length > 0;
+        return keep ? [{ ...e, late: true }] : [];
+      });
+      return { ...state, elicitations };
+    }
+    case "elicitationDropLate": {
+      const elicitations = state.elicitations.filter(
+        (e) => !(e.late && e.agentId === action.agentId && e.sessionId === action.sessionId),
+      );
+      return elicitations.length === state.elicitations.length ? state : { ...state, elicitations };
+    }
     case "authPrompt":
       return { ...state, authPrompt: action.prompt };
   }

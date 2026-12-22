@@ -12,7 +12,7 @@ Backend `src-tauri/src/` (crate `baton_lib`; `main.rs` only calls into `lib.rs`)
 - `lib.rs` — app setup, Tauri state, ALL `#[tauri::command]` wrappers for hub/orchestra/teams/profiles, and the
   `generate_handler![…]` list (every new command must be registered there; module commands like `files::fs_read` too).
   `app_install_kind` reports `appimage` / `package` (deb/rpm/pacman) / `bundle` (macOS/Windows) for the updater.
-- `hub.rs` — owns agent processes ("runtimes") and ACP sessions; turns agent traffic into events; usage/limits plumbing.
+- `hub.rs` — owns agent processes ("runtimes") and ACP sessions; turns agent traffic into events; usage/limits plumbing. Form questions (`elicitation/create`; `url` mode not declared) are held until `respond_elicitation`, session cancel, process exit or the agent's `$/cancel_request` (which also covers permission prompts).
 - `acp.rs` — ACP JSON-RPC 2.0 transport over a child's stdin/stdout (requests, responses, agent-initiated calls).
 - `mcp.rs` — shared MCP servers (`mcp.json`) merged into every ACP session's `mcpServers`; connection check over stdio/http;
   TOML parse for import.
@@ -52,7 +52,7 @@ Frontend `src/`:
   `concurrency.ts` (other conversations working in the same folder), `handoff.ts` (lead handoff memo), `usage.ts` (quota extraction per agent
   family), `codeNav.ts`, `chatNav.ts`, `platform.ts`, `update.ts` (updater; `updateMode`: package installs only notify and link the release); `styles.css` (tokens) and `scrollbars.css`.
 - `components/` — `ChatView`, `Composer`, `Messages`, `Turn`, `TaskCard`, `Sidebar`, `SettingsModal`, `TeamsPanel`,
-  `UsagePanel`, `ExtensionsPanel`, `AppearancePanel` (Settings → 화면 theme pickers), `McpPanel`, `MigratePanel` (Settings → 대화 이전, orphan list + `RELOAD_SESSIONS_EVENT`), `MigrateBanner` (chat banner offering the move), `NotificationsPanel`, `GuideBanner`, `TerminalView` (+`terminalLinks.ts`, link modifier/URL helpers), `ProLayout`
+  `UsagePanel`, `QuestionCard` (agent questions; pure schema/answer helpers in `questionForm.ts`; a withdrawn async Codex question stays as a "late" card answered by a chat message), `ExtensionsPanel`, `AppearancePanel` (Settings → 화면 theme pickers), `McpPanel`, `MigratePanel` (Settings → 대화 이전, orphan list + `RELOAD_SESSIONS_EVENT`), `MigrateBanner` (chat banner offering the move), `NotificationsPanel`, `GuideBanner`, `TerminalView` (+`terminalLinks.ts`, link modifier/URL helpers), `ProLayout`
   (+`proLayoutState.ts`), `PermissionCard`, `ContextMenu`, `Popover`, banners…
   - `CommandCenter.tsx` — title-bar quick open (files + conversations), command palette (`>`), and go-to-line (`:`).
   - `teamTransfer.ts` — pure helpers for team export/import: file names, import warnings (`importIssues`), fixes, overwrite/copy planning.
@@ -69,7 +69,7 @@ Bundle targets (`src-tauri/tauri.conf.json`): app, dmg, nsis, deb, rpm, appimage
 
 ## How a request flows
 1. UI action → `api.ts` wrapper → `invoke("cmd", args)` → command in `lib.rs` (or `files::`/`git::`/… module) → hub/module logic.
-2. Async results come back as Tauri events (`app.emit`): `acp-update`, `acp-permission`, `agent-status`, `agent-log`,
+2. Async results come back as Tauri events (`app.emit`): `acp-update`, `acp-permission`, `acp-elicitation`, `acp-elicitation-closed`, `agent-status`, `agent-log`,
    `agent-auth`, `account-usage`, `task-update`, `task-session`, `task-brief`, `inbox-delivered`, `terminal-output`,
    `terminal-exit` → `listen` in `api.ts` (`subscribe`) → handlers in `App.tsx` → `store.ts` reducer.
 3. Agent mode: lead calls an MCP tool (`delegate` …) → `orchestra.rs` tool handler → task created as a hub session →

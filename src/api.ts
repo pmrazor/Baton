@@ -14,6 +14,7 @@ import type {
   HubError,
   Launch,
   PermissionRequest,
+  ElicitationRequest,
   Profile,
   SessionModes,
   TaskChanges,
@@ -298,6 +299,9 @@ export const api = {
   /** Move a stalled running task to another team member (`memberId` or the automatic pick). */
   reassignTask: (taskId: string, memberId?: string) => invoke<void>("reassign_task", { taskId, memberId: memberId ?? null }),
   respondPermission: (key: string, optionId: string | null) => invoke<void>("respond_permission", { key, optionId }),
+  /** `content` (field → value) goes with `accept` only. */
+  respondElicitation: (key: string, action: "accept" | "decline" | "cancel", content?: Record<string, unknown>) =>
+    invoke<void>("respond_elicitation", { key, action, content: content ?? null }),
   setConfigOption: (agentId: string, sessionId: string, configId: string, value: unknown) =>
     invoke<{ configOptions?: ConfigOption[] }>("set_config_option", { agentId, sessionId, configId, value }),
   setMode: (agentId: string, sessionId: string, modeId: string) =>
@@ -386,6 +390,9 @@ export interface HubEvents {
   onUpdate: (agentId: string, profileId: string, sessionId: string, update: unknown) => void;
   onAuth: (agentId: string, profileId: string, status: AuthStatus | null) => void;
   onPermission: (req: PermissionRequest) => void;
+  onElicitation: (req: ElicitationRequest) => void;
+  /** A question (or permission prompt) is no longer waiting for an answer. */
+  onElicitationClosed: (key: string, reason: "cancelled" | "exited" | "withdrawn") => void;
   onStatus: (agentId: string, status: AgentStatus, message: string | null) => void;
   onLog: (agentId: string, line: string) => void;
   onTask: (task: TaskInfo) => void;
@@ -424,6 +431,10 @@ export async function subscribe(h: HubEvents): Promise<UnlistenFn> {
       h.onAuth(e.payload.agentId, e.payload.profileId, e.payload.authStatus),
     ),
     listen<PermissionRequest>("acp-permission", (e) => h.onPermission(e.payload)),
+    listen<ElicitationRequest>("acp-elicitation", (e) => h.onElicitation(e.payload)),
+    listen<{ key: string; reason: "cancelled" | "exited" | "withdrawn" }>("acp-elicitation-closed", (e) =>
+      h.onElicitationClosed(e.payload.key, e.payload.reason),
+    ),
     listen<{ agentId: string; status: AgentStatus; message: string | null }>("agent-status", (e) =>
       h.onStatus(e.payload.agentId, e.payload.status, e.payload.message),
     ),

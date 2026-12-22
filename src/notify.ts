@@ -104,6 +104,10 @@ export function permissionNotice(request: Pick<PermissionRequest, "toolCall">): 
   return tool ? `권한 확인이 필요해요: ${truncate(tool, 80)}` : "권한 확인이 필요해요";
 }
 
+export function questionNotice(question: string): string {
+  return question ? `질문이 있어요: ${truncate(question, 80)}` : "질문이 있어요";
+}
+
 const isEnded = (s: TaskInfo["status"] | undefined) => s === "done" || s === "failed";
 
 /** Fires once, when a task moves into done or failed. */

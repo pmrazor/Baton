@@ -8,6 +8,8 @@
 //! Agent → client traffic is turned into Tauri events:
 //!   - `acp-update`      every `session/update` notification
 //!   - `acp-permission`  a `session/request_permission` waiting for the user
+//!   - `acp-elicitation` an `elicitation/create` question waiting for the user
+//!   - `acp-elicitation-closed`  that question (or a withdrawn prompt) is gone
 //!   - `agent-status`    starting / ready / exited / error
 //!   - `agent-log`       agent stderr, for the debug panel
 //!   - `agent-auth`      the logged-in account of one profile (Claude only)
@@ -58,11 +60,64 @@ struct SessionHome {
     meta: Value,
 }
 
+/// The JSON-RPC answer to send for an agent-initiated request.
+type Reply = oneshot::Sender<Result<Value, RpcError>>;
+
 struct PendingPermission {
     agent_id: String,
     session_id: String,
     runtime_key: String,
-    reply: oneshot::Sender<Value>,
+    request_id: Value,
+    reply: Reply,
+}
+
+/// An `elicitation/create` question the user hasn't answered.
+struct PendingElicitation {
+    agent_id: String,
+    session_id: String,
+    runtime_key: String,
+    request_id: Value,
+    reply: Reply,
+}
+
+/// Remove and return the entries that match; whoever removes a pending request
+/// is the one that answers it, so each is answered exactly once.
+fn take_where<T>(map: &mut HashMap<String, T>, matches: impl Fn(&T) -> bool) -> Vec<(String, T)> {
+    let keys: Vec<String> = map.iter().filter(|(_, v)| matches(v)).map(|(k, _)| k.clone()).collect();
+    keys.into_iter().filter_map(|k| map.remove_entry(&k)).collect()
+}
+
+/// Whether a `$/cancel_request` from `runtime_key` names this pending request.
+/// Ids are only unique within one process.
+fn same_request(runtime_key: &str, request_id: &Value, other_key: &str, other_id: &Value) -> bool {
+    runtime_key == other_key && request_id == other_id
+}
+
+/// Only form elicitations with a property map can be shown.
+fn is_form_elicitation(params: &Value) -> bool {
+    params.get("mode").and_then(Value::as_str) == Some("form")
+        && params.pointer("/requestedSchema/properties").is_some_and(Value::is_object)
+}
+
+/// Build the `elicitation/create` result from what the UI sent.
+fn elicitation_result(action: &str, content: Option<Value>) -> Result<Value, &'static str> {
+    const BAD: &str = "답변 형식이 올바르지 않아요.";
+    match action {
+        "accept" => {
+            let content = content.unwrap_or_else(|| json!({}));
+            let scalar = |v: &Value| match v {
+                Value::String(_) | Value::Number(_) | Value::Bool(_) => true,
+                Value::Array(items) => items.iter().all(Value::is_string),
+                _ => false,
+            };
+            if !content.as_object().is_some_and(|o| o.values().all(scalar)) {
+                return Err(BAD);
+            }
+            Ok(json!({ "action": "accept", "content": content }))
+        }
+        "decline" | "cancel" => Ok(json!({ "action": action })),
+        _ => Err(BAD),
+    }
 }
 
 pub struct Hub {
@@ -85,6 +140,8 @@ pub struct Hub {
     captures: std::sync::Mutex<HashMap<(String, String), Vec<Value>>>,
     permissions: std::sync::Mutex<HashMap<String, PendingPermission>>,
     next_permission: AtomicU64,
+    elicitations: std::sync::Mutex<HashMap<String, PendingElicitation>>,
+    next_elicitation: AtomicU64,
     /// What lead sessions reported about their tool calls, by (agent,
     /// session, tool call id), for recognising Baton tools when they ask.
     lead_tool_calls: std::sync::Mutex<HashMap<(String, String, String), String>>,
@@ -170,6 +227,8 @@ impl Hub {
             captures: Default::default(),
             permissions: Default::default(),
             next_permission: AtomicU64::new(1),
+            elicitations: Default::default(),
+            next_elicitation: AtomicU64::new(1),
             usage_checked: Default::default(),
             lead_tool_calls: Default::default(),
         }
@@ -345,7 +404,9 @@ impl Hub {
                 "terminal": false,
                 "auth": { "terminal": true },
                 // Agents only report context compaction to clients that ask for it.
-                "session": { "compaction": {} }
+                "session": { "compaction": {} },
+                // Questions for the user. `url` mode is deliberately not offered.
+                "elicitation": { "form": {} }
             },
             "clientInfo": { "name": "baton", "version": env!("CARGO_PKG_VERSION") }
         });
@@ -564,6 +625,7 @@ impl Hub {
             let _ = rt.conn.request("session/close", json!({ "sessionId": session_id })).await;
         }
         self.homes.lock().unwrap().remove(&(agent_id.to_string(), session_id.to_string()));
+        self.cancel_elicitations(agent_id, session_id);
         rt.conn.request("session/delete", json!({ "sessionId": session_id })).await?;
         Ok(true)
     }
@@ -577,6 +639,10 @@ impl Hub {
             }
             None => false,
         }
+    }
+
+    fn is_capturing(&self, agent_id: &str, session_id: &str) -> bool {
+        self.captures.lock().unwrap().contains_key(&(agent_id.to_string(), session_id.to_string()))
     }
 
     /// The runtime hosting a session; restarts and resumes it if its process
@@ -666,18 +732,12 @@ impl Hub {
 
     pub async fn cancel(&self, agent_id: &str, session_id: &str) -> Result<(), HubError> {
         // ACP requires answering outstanding permission prompts with `cancelled`.
-        let cancelled: Vec<_> = {
-            let mut perms = self.permissions.lock().unwrap();
-            let keys: Vec<_> = perms
-                .iter()
-                .filter(|(_, p)| p.agent_id == agent_id && p.session_id == session_id)
-                .map(|(k, _)| k.clone())
-                .collect();
-            keys.into_iter().filter_map(|k| perms.remove(&k)).collect()
-        };
-        for p in cancelled {
-            let _ = p.reply.send(json!({ "outcome": "cancelled" }));
+        let owns = |a: &str, s: &str| a == agent_id && s == session_id;
+        let cancelled = take_where(&mut self.permissions.lock().unwrap(), |p| owns(&p.agent_id, &p.session_id));
+        for (_, p) in cancelled {
+            let _ = p.reply.send(Ok(permission_cancelled()));
         }
+        self.cancel_elicitations(agent_id, session_id);
 
         let key = self
             .homes
@@ -782,11 +842,11 @@ impl Hub {
             .unwrap()
             .remove(key)
             .ok_or_else(|| HubError::plain("이미 처리된 권한 요청입니다"))?;
-        let outcome = match option_id {
-            Some(id) => json!({ "outcome": "selected", "optionId": id }),
-            None => json!({ "outcome": "cancelled" }),
+        let result = match option_id {
+            Some(id) => json!({ "outcome": { "outcome": "selected", "optionId": id } }),
+            None => permission_cancelled(),
         };
-        let _ = pending.reply.send(outcome);
+        let _ = pending.reply.send(Ok(result));
         Ok(())
     }
 
@@ -817,12 +877,103 @@ impl Hub {
         }
     }
 
-    /// A permission prompt for this session is waiting for the user.
+    /// A permission prompt or question for this session is waiting for the user.
     pub fn has_pending_permission(&self, agent_id: &str, session_id: &str) -> bool {
         self.permissions.lock().unwrap().values().any(|p| p.agent_id == agent_id && p.session_id == session_id)
+            || self.elicitations.lock().unwrap().values().any(|p| p.agent_id == agent_id && p.session_id == session_id)
     }
 
-    fn register_permission(&self, agent_id: &str, session_id: &str, runtime_key: &str) -> (String, oneshot::Receiver<Value>) {
+    pub fn respond_elicitation(&self, key: &str, action: &str, content: Option<Value>) -> Result<(), HubError> {
+        let result = elicitation_result(action, content).map_err(HubError::plain)?;
+        let pending = self
+            .elicitations
+            .lock()
+            .unwrap()
+            .remove(key)
+            .ok_or_else(|| HubError::plain("이미 처리된 질문이에요"))?;
+        let _ = pending.reply.send(Ok(result));
+        Ok(())
+    }
+
+    /// Show a question to the user; the receiver yields the answer to send back.
+    fn register_elicitation(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        runtime_key: &str,
+        request_id: Value,
+        params: &Value,
+    ) -> oneshot::Receiver<Result<Value, RpcError>> {
+        let key = format!("elicit-{}", self.next_elicitation.fetch_add(1, Ordering::Relaxed));
+        let (reply, rx) = oneshot::channel();
+        let mut pending = self.elicitations.lock().unwrap();
+        pending.insert(
+            key.clone(),
+            PendingElicitation {
+                agent_id: agent_id.into(),
+                session_id: session_id.into(),
+                runtime_key: runtime_key.into(),
+                request_id,
+                reply,
+            },
+        );
+        // Emitted under the lock so a concurrent cancel can't report it closed first.
+        let _ = self.app.emit(
+            "acp-elicitation",
+            json!({
+                "key": key,
+                "agentId": agent_id,
+                "sessionId": session_id,
+                "toolCallId": params.get("toolCallId"),
+                "message": params.get("message"),
+                "requestedSchema": params.get("requestedSchema"),
+                "meta": params.get("_meta"),
+            }),
+        );
+        rx
+    }
+
+    fn cancel_elicitations(&self, agent_id: &str, session_id: &str) {
+        let taken = take_where(&mut self.elicitations.lock().unwrap(), |p| {
+            p.agent_id == agent_id && p.session_id == session_id
+        });
+        for (key, p) in taken {
+            let _ = p.reply.send(Ok(json!({ "action": "cancel" })));
+            self.emit_closed(&key, "cancelled");
+        }
+    }
+
+    /// The agent gave up on one of its requests (`$/cancel_request`).
+    fn withdraw_request(&self, runtime_key: &str, request_id: &Value) {
+        let error = || RpcError::new(-32800, "request cancelled");
+        let questions = take_where(&mut self.elicitations.lock().unwrap(), |p| {
+            same_request(&p.runtime_key, &p.request_id, runtime_key, request_id)
+        });
+        for (key, p) in questions {
+            let _ = p.reply.send(Err(error()));
+            self.emit_closed(&key, "withdrawn");
+        }
+        let prompts = take_where(&mut self.permissions.lock().unwrap(), |p| {
+            same_request(&p.runtime_key, &p.request_id, runtime_key, request_id)
+        });
+        for (key, p) in prompts {
+            let _ = p.reply.send(Ok(permission_cancelled()));
+            self.emit_closed(&key, "withdrawn");
+        }
+    }
+
+    /// Tell the UI to drop a card. Permission keys (`perm-…`) use this too.
+    fn emit_closed(&self, key: &str, reason: &str) {
+        let _ = self.app.emit("acp-elicitation-closed", json!({ "key": key, "reason": reason }));
+    }
+
+    fn register_permission(
+        &self,
+        agent_id: &str,
+        session_id: &str,
+        runtime_key: &str,
+        request_id: Value,
+    ) -> (String, oneshot::Receiver<Result<Value, RpcError>>) {
         let key = format!("perm-{}", self.next_permission.fetch_add(1, Ordering::Relaxed));
         let (reply, rx) = oneshot::channel();
         self.permissions.lock().unwrap().insert(
@@ -831,6 +982,7 @@ impl Hub {
                 agent_id: agent_id.into(),
                 session_id: session_id.into(),
                 runtime_key: runtime_key.into(),
+                request_id,
                 reply,
             },
         );
@@ -847,6 +999,10 @@ impl Hub {
         }
         drop(guard);
         self.permissions.lock().unwrap().retain(|_, p| p.runtime_key != runtime_key);
+        let dropped = take_where(&mut self.elicitations.lock().unwrap(), |p| p.runtime_key == runtime_key);
+        for (key, _) in dropped {
+            self.emit_closed(&key, "exited");
+        }
         let msg = code.map(|c| format!("exit code {c}"));
         self.emit_status(agent_id, "exited", msg.as_deref());
     }
@@ -903,6 +1059,11 @@ async fn pump_incoming(
                     json!({ "agentId": agent_id, "profileId": profile_id, "authStatus": params.get("authStatus") }),
                 );
             }
+            Incoming::Notification { method, params } if method == "$/cancel_request" => {
+                if let Some(request_id) = params.get("requestId") {
+                    app.state::<Hub>().withdraw_request(&runtime_key, request_id);
+                }
+            }
             Incoming::Notification { .. } => {}
             Incoming::Request { id, method, params } if method == "session/request_permission" => {
                 let hub = app.state::<Hub>();
@@ -913,7 +1074,7 @@ async fn pump_incoming(
                     let _ = conn.respond(id, Ok(json!({ "outcome": { "outcome": "selected", "optionId": option_id } }))).await;
                     continue;
                 }
-                let (key, reply) = hub.register_permission(&agent_id, session_id, &runtime_key);
+                let (key, reply) = hub.register_permission(&agent_id, session_id, &runtime_key, id.clone());
                 let _ = app.emit(
                     "acp-permission",
                     json!({
@@ -926,8 +1087,28 @@ async fn pump_incoming(
                 );
                 let conn = conn.clone();
                 tokio::spawn(async move {
-                    let outcome = reply.await.unwrap_or_else(|_| json!({ "outcome": "cancelled" }));
-                    let _ = conn.respond(id, Ok(json!({ "outcome": outcome }))).await;
+                    let result = reply.await.unwrap_or_else(|_| Ok(permission_cancelled()));
+                    let _ = conn.respond(id, result).await;
+                });
+            }
+            Incoming::Request { id, method, params } if method == "elicitation/create" => {
+                if !is_form_elicitation(&params) {
+                    let error = RpcError::new(-32602, "only form elicitations with requestedSchema.properties are supported");
+                    let _ = conn.respond(id, Err(error)).await;
+                    continue;
+                }
+                let hub = app.state::<Hub>();
+                // Without a session, or while one is loading, no chat could show the card.
+                let session_id = params.get("sessionId").and_then(Value::as_str).filter(|s| !hub.is_capturing(&agent_id, s));
+                let Some(session_id) = session_id else {
+                    let _ = conn.respond(id, Ok(json!({ "action": "cancel" }))).await;
+                    continue;
+                };
+                let reply = hub.register_elicitation(&agent_id, session_id, &runtime_key, id.clone(), &params);
+                let conn = conn.clone();
+                tokio::spawn(async move {
+                    let result = reply.await.unwrap_or_else(|_| Ok(json!({ "action": "cancel" })));
+                    let _ = conn.respond(id, result).await;
                 });
             }
             Incoming::Request { id, method, .. } => {
@@ -956,9 +1137,56 @@ fn agent_default_env(agent_id: &str) -> &'static [(&'static str, &'static str)] 
     }
 }
 
+fn permission_cancelled() -> Value {
+    json!({ "outcome": { "outcome": "cancelled" } })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::agent_default_env;
+    use super::{agent_default_env, elicitation_result, is_form_elicitation, same_request, take_where};
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    #[test]
+    fn only_form_elicitations_with_properties() {
+        let schema = json!({ "type": "object", "properties": {} });
+        assert!(is_form_elicitation(&json!({ "mode": "form", "requestedSchema": schema })));
+        assert!(!is_form_elicitation(&json!({ "mode": "url", "requestedSchema": schema })));
+        assert!(!is_form_elicitation(&json!({ "mode": "form" })));
+        assert!(!is_form_elicitation(&json!({ "mode": "form", "requestedSchema": { "properties": [] } })));
+    }
+
+    #[test]
+    fn elicitation_answers_are_validated() {
+        let content = json!({ "a": "x", "b": 1, "c": true, "d": ["y"] });
+        assert_eq!(
+            elicitation_result("accept", Some(content.clone())).unwrap(),
+            json!({ "action": "accept", "content": content })
+        );
+        assert_eq!(elicitation_result("accept", None).unwrap(), json!({ "action": "accept", "content": {} }));
+        assert_eq!(elicitation_result("decline", Some(json!({ "a": 1 }))).unwrap(), json!({ "action": "decline" }));
+        assert_eq!(elicitation_result("cancel", None).unwrap(), json!({ "action": "cancel" }));
+        assert!(elicitation_result("accept", Some(json!({ "a": null }))).is_err());
+        assert!(elicitation_result("accept", Some(json!({ "a": [1] }))).is_err());
+        assert!(elicitation_result("accept", Some(json!("x"))).is_err());
+        assert!(elicitation_result("maybe", None).is_err());
+    }
+
+    #[test]
+    fn withdrawn_requests_match_process_and_id() {
+        assert!(same_request("codex", &json!(3), "codex", &json!(3)));
+        assert!(same_request("codex", &json!("a"), "codex", &json!("a")));
+        assert!(!same_request("codex", &json!(3), "claude", &json!(3)));
+        assert!(!same_request("codex", &json!(3), "codex", &json!("3")));
+    }
+
+    #[test]
+    fn taken_requests_are_gone() {
+        let mut map = HashMap::from([("a".to_string(), 1), ("b".to_string(), 2)]);
+        assert_eq!(take_where(&mut map, |v| *v == 1), vec![("a".to_string(), 1)]);
+        assert!(take_where(&mut map, |v| *v == 1).is_empty());
+        assert_eq!(map.len(), 1);
+    }
 
     #[test]
     fn claude_gets_long_mcp_timeouts() {

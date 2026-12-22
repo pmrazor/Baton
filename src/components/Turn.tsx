@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Atom, ChevronRight } from "lucide-react";
-import type { AgentInfo, ChatItem, PermissionRequest, TaskInfo } from "../types";
+import type { AgentInfo, ChatItem, ElicitationRequest, PermissionRequest, TaskInfo } from "../types";
+import type { Answers } from "./questionForm";
 import { ChatItemView, Md, PlanView, ThoughtRow, ToolRow } from "./Messages";
 import TaskCard from "./TaskCard";
 
@@ -72,6 +73,8 @@ interface TurnProps {
   permissions?: PermissionRequest[];
   onOpen?: (sessionKey: string) => void;
   onPermission?: (key: string, optionId: string | null) => void;
+  elicitations?: ElicitationRequest[];
+  onQuestion?: (request: ElicitationRequest, answers: Answers | null) => void;
   onMerge?: (taskId: string, files?: string[]) => Promise<unknown> | void;
   onDiscard?: (taskId: string) => void;
   onOpenTaskDiff?: (hash: string, path: string) => void;
@@ -106,6 +109,8 @@ export function TurnView(p: TurnProps) {
           permissions={permissions ?? []}
           onOpen={onOpen ?? (() => {})}
           onPermission={onPermission ?? (() => {})}
+          elicitations={p.elicitations ?? []}
+          onQuestion={p.onQuestion ?? (() => {})}
           onMerge={p.onMerge ?? (() => {})}
           onDiscard={p.onDiscard ?? (() => {})}
           onOpenDiff={p.onOpenTaskDiff}

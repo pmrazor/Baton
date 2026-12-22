@@ -496,3 +496,67 @@ describe("queued messages and mid-turn inbox delivery", () => {
     expect(next).toBe(base);
   });
 });
+
+describe("elicitations", () => {
+  const ask = (key: string, extra: { delivery?: string; secret?: boolean; sessionId?: string } = {}): Action => ({
+    type: "elicitationAdd",
+    request: {
+      key,
+      agentId: "claude",
+      sessionId: extra.sessionId ?? "s",
+      toolCallId: null,
+      message: "",
+      requestedSchema: {
+        properties: { q: { type: "string", _meta: extra.secret ? { codex: { isSecret: true } } : undefined } },
+      },
+      meta: extra.delivery ? { codex: { delivery: extra.delivery } } : null,
+    },
+  });
+  const closed = (key: string, reason: "cancelled" | "exited" | "withdrawn"): Action => ({
+    type: "elicitationClosed",
+    key,
+    reason,
+  });
+  const keys = (s: State) => s.elicitations.map((e) => `${e.key}${e.late ? " late" : ""}`);
+
+  it("adds and removes", () => {
+    const s = run(initialState, ask("a"), ask("b"), { type: "elicitationRemove", key: "a" });
+    expect(keys(s)).toEqual(["b"]);
+  });
+
+  it("keeps only withdrawn async questions, as late", () => {
+    const s = run(
+      initialState,
+      ask("sync"),
+      ask("async", { delivery: "async" }),
+      ask("secret", { delivery: "async", secret: true }),
+      ask("stopped", { delivery: "async" }),
+      closed("sync", "withdrawn"),
+      closed("async", "withdrawn"),
+      closed("secret", "withdrawn"),
+      closed("stopped", "cancelled"),
+    );
+    expect(keys(s)).toEqual(["async late"]);
+  });
+
+  it("drops late questions of a conversation the user writes in, but not on queued drains", () => {
+    const late = run(
+      initialState,
+      created("s"),
+      ask("a", { delivery: "async" }),
+      ask("other", { delivery: "async", sessionId: "t" }),
+      ask("live"),
+      closed("a", "withdrawn"),
+      closed("other", "withdrawn"),
+    );
+    const drained = run(late, { type: "userMessage", key: "claude:s", text: "queued" });
+    expect(keys(drained)).toEqual(["a late", "other late", "live"]);
+    const sent = run(drained, { type: "elicitationDropLate", agentId: "claude", sessionId: "s" });
+    expect(keys(sent)).toEqual(["other late", "live"]);
+  });
+
+  it("forgets the questions of a deleted conversation", () => {
+    const s = run(initialState, created("s"), ask("a"), { type: "closeSession", key: "claude:s" });
+    expect(keys(s)).toEqual([]);
+  });
+});

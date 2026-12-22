@@ -1,7 +1,9 @@
 import { useCallback, useContext, useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, Lock } from "lucide-react";
 import { api, toHubError } from "../api";
-import type { AgentInfo, PermissionRequest, TaskChanges, TaskInfo, Team } from "../types";
+import type { AgentInfo, ElicitationRequest, PermissionRequest, TaskChanges, TaskInfo, Team } from "../types";
+import QuestionCard from "./QuestionCard";
+import type { Answers } from "./questionForm";
 import { isTaskActive, sessionKey } from "../types";
 import { commitFileLetter, LETTER_TITLE, letterTone } from "./git/gitHelpers";
 import {
@@ -27,6 +29,8 @@ interface Props {
   permissions: PermissionRequest[];
   onOpen: (sessionKey: string) => void;
   onPermission: (key: string, optionId: string | null) => void;
+  elicitations: ElicitationRequest[];
+  onQuestion: (request: ElicitationRequest, answers: Answers | null) => void;
   /** Merge everything left, or only `files`. */
   onMerge: (taskId: string, files?: string[]) => Promise<unknown> | void;
   onDiscard: (taskId: string) => void;
@@ -44,6 +48,8 @@ export default function TaskCard({
   permissions,
   onOpen,
   onPermission,
+  elicitations,
+  onQuestion,
   onMerge,
   onDiscard,
   onOpenDiff,
@@ -86,13 +92,18 @@ export default function TaskCard({
         const key = t.sessionId ? sessionKey(t.agentId, t.sessionId) : null;
         const asks = key ? permissions.filter((p) => sessionKey(p.agentId, p.sessionId) === key) : [];
         const agent = agents.find((a) => a.id === t.agentId);
-        const st = taskStatusBadge(t, asks.length > 0);
+        const questions = key ? elicitations.filter((q) => sessionKey(q.agentId, q.sessionId) === key) : [];
+        // Late questions don't block the task.
+        const asking = questions.some((q) => !q.late);
+        const blocked = asks.length > 0 || asking;
+        const st =
+          asking && asks.length === 0 ? { label: "질문 있음", tone: "wait" } : taskStatusBadge(t, asks.length > 0);
         const time =
           t.startedAt && (t.status === "running" || t.endedAt) ? ` · ${clock((t.endedAt ?? now) - t.startedAt)}` : "";
         const sub = taskSubLine(t, leadBusy);
         const reassignedLine = formatReassigned(t.reassigned, memberNames);
         const usageLine = formatTaskUsage(t.usage);
-        const stalled = asks.length === 0 && waited[t.id] !== t.stalledSince ? stalledLine(t, now) : null;
+        const stalled = !blocked && waited[t.id] !== t.stalledSince ? stalledLine(t, now) : null;
         return (
           <div key={t.id} className="task-block">
             <button className="task" disabled={!key} onClick={() => key && onOpen(key)}>
@@ -115,9 +126,9 @@ export default function TaskCard({
                 )}
               </span>
               <span className={`task-status ${st.tone}`}>
-                {t.status === "running" && asks.length === 0 && <span className="spinner" />}
+                {t.status === "running" && !blocked && <span className="spinner" />}
                 {st.label}
-                {asks.length === 0 && time}
+                {!blocked && time}
               </span>
               {key && <ChevronRight size={15} className="task-chev" />}
             </button>
@@ -151,6 +162,9 @@ export default function TaskCard({
                 <span className="grow">{progressWarningLine(t)}</span>
               </div>
             )}
+            {questions.map((q) => (
+              <QuestionCard key={q.key} request={q} agentName={t.memberName} compact onAnswer={onQuestion} />
+            ))}
             {asks.map((p) => (
               <div key={p.key} className="task-perm">
                 <Lock size={13} aria-hidden />

@@ -123,6 +123,19 @@ export interface PermissionRequest {
   options: PermissionOption[];
 }
 
+/** A question from an agent (ACP `elicitation/create`, form mode). */
+export interface ElicitationRequest {
+  key: string;
+  agentId: string;
+  sessionId: string;
+  toolCallId: string | null;
+  message: string;
+  requestedSchema: { type?: string; properties: Record<string, unknown>; required?: string[] };
+  meta: Record<string, unknown> | null;
+  /** UI only: the agent withdrew an async question; an answer goes as a message. */
+  late?: boolean;
+}
+
 export interface ContentBlock {
   type: string;
   text?: string;

@@ -11,12 +11,22 @@ import {
   profileOf,
   sessionKey,
   type Attachment,
+  type ElicitationRequest,
   type Launch,
   type Session,
   type TaskInfo,
 } from "./types";
 import { HANDOFF_BRIEF_LABEL, handoffMemo, isLimitError } from "./handoff";
 import Sidebar from "./components/Sidebar";
+import {
+  answerNotice,
+  buildContent,
+  formatLateAnswer,
+  isAsyncQuestion,
+  parseQuestions,
+  questionSummary,
+  type Answers,
+} from "./components/questionForm";
 import { canReviewChanges, TeamsContext } from "./components/taskLabels";
 import ChatView, { TitleBar, type ChatViewProps, type Tab } from "./components/ChatView";
 import ProLayout from "./components/ProLayout";
@@ -53,6 +63,7 @@ import {
   noticeTitle,
   notifier,
   permissionNotice,
+  questionNotice,
   reassignNotice,
   taskStalledNotice,
   taskTransitionNotice,
@@ -251,6 +262,17 @@ export default function App() {
         dispatch({ type: "permissionAdd", request });
         const key = sessionKey(request.agentId, request.sessionId);
         notifier.notify("permission", titleOf(stateRef.current, key, request.agentId), permissionNotice(request));
+      },
+      onElicitation: (request) => {
+        dispatch({ type: "elicitationAdd", request });
+        const key = sessionKey(request.agentId, request.sessionId);
+        const title = titleOf(stateRef.current, key, request.agentId);
+        notifier.notify("permission", title, questionNotice(questionSummary(request)));
+      },
+      onElicitationClosed: (key, reason) => {
+        dispatch({ type: "elicitationClosed", key, reason });
+        // A permission prompt the agent withdrew is reported the same way.
+        dispatch({ type: "permissionRemove", key });
       },
       onStatus: (agentId, status, message) => {
         dispatch({ type: "agentStatus", agentId, status, message });
@@ -785,6 +807,43 @@ export default function App() {
   }, []);
 
 
+  /** Answer (or, with `null`, skip) an agent's question. */
+  const answerQuestion = useCallback(
+    async (request: ElicitationRequest, answers: Answers | null) => {
+      dispatch({ type: "elicitationRemove", key: request.key });
+      const key = sessionKey(request.agentId, request.sessionId);
+      const questions = parseQuestions(request);
+      // The agent stopped waiting: the answer goes as an ordinary message.
+      const sendAsMessage = (given: Answers) => {
+        const session = stateRef.current.sessions.find((s) => s.key === key);
+        if (!session) return;
+        if (questions.some((q) => q.secret && given[q.field]?.text)) {
+          dispatch({ type: "notice", key, text: "비밀 값은 메시지로 보낼 수 없어서 전달하지 않았어요.", tone: "info" });
+        }
+        const text = formatLateAnswer(request, given);
+        if (!text) return;
+        if (session.busy) queueMessage(session, text);
+        else void sendPrompt(session, text);
+      };
+      if (request.late) {
+        if (answers) sendAsMessage(answers);
+        return;
+      }
+      try {
+        if (answers) {
+          await api.respondElicitation(request.key, "accept", buildContent(questions, answers));
+          dispatch({ type: "notice", key, text: answerNotice(questions, answers), tone: "info" });
+        } else {
+          await api.respondElicitation(request.key, "decline");
+        }
+      } catch {
+        // Already closed. An async question may have been withdrawn just now.
+        if (answers && isAsyncQuestion(request)) sendAsMessage(answers);
+      }
+    },
+    [queueMessage, sendPrompt],
+  );
+
   const setMode = useCallback(async (session: Session, modeId: string) => {
     try {
       await api.setMode(session.agentId, session.sessionId, modeId);
@@ -807,6 +866,9 @@ export default function App() {
 
   useEffect(() => onOpenRequest(openCode), [openCode]);
 
+  // Conversations blocked on the user, for the sidebar's waiting marks.
+  const waitingOn = [...state.permissions, ...state.elicitations.filter((e) => !e.late)];
+
   const chatProps: ChatViewProps = {
     state,
     session: active,
@@ -825,11 +887,18 @@ export default function App() {
     onTab: setTab,
     onAddWorkspace: addWorkspace,
     onNewChat: newChat,
-    onSend: sendPrompt,
-    onQueue: queueMessage,
+    onSend: (session, text, attachments) => {
+      dispatch({ type: "elicitationDropLate", agentId: session.agentId, sessionId: session.sessionId });
+      void sendPrompt(session, text, attachments);
+    },
+    onQueue: (session, text, attachments) => {
+      dispatch({ type: "elicitationDropLate", agentId: session.agentId, sessionId: session.sessionId });
+      queueMessage(session, text, attachments);
+    },
     onUnqueue: unqueueMessage,
     onCancel: cancel,
     onPermission: answerPermission,
+    onQuestion: answerQuestion,
     onSetConfig: setConfig,
     onSetMode: setMode,
     onDismissAuth: () => dispatch({ type: "authPrompt", prompt: null }),
@@ -1121,7 +1190,7 @@ export default function App() {
             sessions: state.sessions,
             teams: state.teams,
             activeKey: state.activeKey,
-            permissions: state.permissions,
+            permissions: waitingOn,
             missing: state.missing,
             onNewChat: (ws) => newChat(ws),
             onAddWorkspace: addWorkspace,
@@ -1157,7 +1226,7 @@ export default function App() {
             sessions={state.sessions}
             teams={state.teams}
             activeKey={state.activeKey}
-            permissions={state.permissions}
+            permissions={waitingOn}
             onNewChat={(ws) => newChat(ws)}
             onAddWorkspace={addWorkspace}
             onSelectWorkspace={(path) => dispatch({ type: "workspaceSelect", path })}

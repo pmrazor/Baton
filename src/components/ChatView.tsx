@@ -15,6 +15,8 @@ import {
   type Launch,
   type Session,
 } from "../types";
+import type { ElicitationRequest } from "../types";
+import type { Answers } from "./questionForm";
 import { otherWorkInFolder } from "../concurrency";
 import Composer from "./Composer";
 import UnmergedBanner from "./UnmergedBanner";
@@ -23,6 +25,7 @@ import MigrateBanner from "./MigrateBanner";
 import { ChatRootContext, ToolRow } from "./Messages";
 import { groupTurns, TurnView } from "./Turn";
 import PermissionCard from "./PermissionCard";
+import QuestionCard from "./QuestionCard";
 import CommandCenter from "./CommandCenter";
 import { baseName } from "./Sidebar";
 import { fmtReset } from "./UsagePanel";
@@ -45,6 +48,7 @@ export interface ChatViewProps {
   onUnqueue: (session: Session, id: string) => void;
   onCancel: (session: Session) => void;
   onPermission: (key: string, optionId: string | null) => void;
+  onQuestion: (request: ElicitationRequest, answers: Answers | null) => void;
   onSetConfig: (session: Session, configId: string, value: unknown) => void;
   onSetMode: (session: Session, modeId: string) => void;
   onDismissAuth: () => void;
@@ -268,6 +272,9 @@ export function ConversationView(p: ChatViewProps & { agentName: (id: string) =>
   const permissions = session
     ? state.permissions.filter((r) => sessionKey(r.agentId, r.sessionId) === session.key)
     : [];
+  const questions = session
+    ? state.elicitations.filter((r) => sessionKey(r.agentId, r.sessionId) === session.key)
+    : [];
   const items = session?.items ?? [];
   const turns = groupTurns(items);
   const lastTurn = turns.at(-1);
@@ -369,7 +376,7 @@ export function ConversationView(p: ChatViewProps & { agentName: (id: string) =>
     };
   }, [revealTarget, session?.key]);
 
-  useEffect(pinToBottom, [items, permissions.length]);
+  useEffect(pinToBottom, [items, permissions.length, questions.length]);
 
   // Markdown, code blocks and thumbnails grow after the first paint: keep
   // following them while the user hasn't scrolled up.
@@ -410,6 +417,8 @@ export function ConversationView(p: ChatViewProps & { agentName: (id: string) =>
                 permissions={state.permissions}
                 onOpen={p.onOpenSession}
                 onPermission={p.onPermission}
+                elicitations={state.elicitations}
+                onQuestion={p.onQuestion}
                 onMerge={(id, files) => (session ? p.onMergeTask(session, id, files) : undefined)}
                 onDiscard={(id) => session && p.onDiscardTask(session, id)}
                 onOpenTaskDiff={(hash, path) => session && p.onOpenTaskDiff?.(session.cwd, hash, path)}
@@ -421,7 +430,10 @@ export function ConversationView(p: ChatViewProps & { agentName: (id: string) =>
           {permissions.map((r) => (
             <PermissionCard key={r.key} request={r} agentName={p.agentName(r.agentId)} onAnswer={p.onPermission} />
           ))}
-          {busy && permissions.length === 0 && lastTurn && lastTurn.process.length === 0 && !lastTurn.answer && (
+          {questions.map((r) => (
+            <QuestionCard key={r.key} request={r} agentName={p.agentName(r.agentId)} onAnswer={p.onQuestion} />
+          ))}
+          {busy && permissions.length === 0 && questions.every((q) => q.late) && lastTurn && lastTurn.process.length === 0 && !lastTurn.answer && (
             <div className="typing">응답 중…</div>
           )}
         </div>

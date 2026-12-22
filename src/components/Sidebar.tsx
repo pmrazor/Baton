@@ -44,7 +44,8 @@ export interface RailProps {
   sessions: Session[];
   teams?: Team[];
   activeKey: string | null;
-  permissions: PermissionRequest[];
+  /** Pending permission prompts and questions. */
+  permissions: Pick<PermissionRequest, "agentId" | "sessionId">[];
   missing: string[];
   onNewChat: (workspace?: string) => void;
   onAddWorkspace: () => void;
@@ -181,7 +182,7 @@ export default function Sidebar(p: Props) {
                       {s.lead && <span className="lead-tag">총괄</span>}
                       <span className="session-meta">
                         {waiting.has(s.key) ? (
-                          <Lock size={12} className="waiting" aria-label="권한 요청 대기" />
+                          <Lock size={12} className="waiting" aria-label="응답 대기" />
                         ) : s.busy ? (
                           <span className="spinner" aria-label="응답 중" />
                         ) : (

@@ -226,7 +226,7 @@ export function taskLabel(lead: Session, child: Session, waiting: Set<string>, t
   const task = lead.tasks?.find((t) => t.id === child.parent?.taskId);
   const parts: string[] = [child.title];
   if (waiting.has(child.key)) {
-    parts.push("권한 요청");
+    parts.push("응답 대기");
   } else if (task) {
     if (isLimitFailed(task)) {
       parts.push(LIMIT_FAILED_LABEL);

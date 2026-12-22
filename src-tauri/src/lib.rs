@@ -575,6 +575,16 @@ fn respond_permission(hub: State<'_, Hub>, key: String, option_id: Option<String
 }
 
 #[tauri::command]
+fn respond_elicitation(
+    hub: State<'_, Hub>,
+    key: String,
+    action: String,
+    content: Option<serde_json::Value>,
+) -> Result<(), HubError> {
+    hub.respond_elicitation(&key, &action, content)
+}
+
+#[tauri::command]
 async fn set_config_option(
     hub: State<'_, Hub>,
     agent_id: String,
@@ -765,6 +775,7 @@ pub fn run() {
             cancel_prompt,
             reassign_task,
             respond_permission,
+            respond_elicitation,
             set_config_option,
             set_mode,
             stop_agent,
