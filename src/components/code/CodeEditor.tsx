@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   ChevronUp,
@@ -181,7 +181,9 @@ interface EditorAreaMenuState {
   endLine: number;
 }
 
-export default function CodeEditor({ root }: CodeEditorProps) {
+export default memo(CodeEditor);
+
+function CodeEditor({ root }: CodeEditorProps) {
   const { tabs, active, jump } = useEditorRoot(root);
   const [, bump] = useState(0);
   const rerender = useCallback(() => bump((n) => n + 1), []);

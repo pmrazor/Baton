@@ -25,13 +25,14 @@ Backend `src-tauri/src/` (crate `baton_lib`; `main.rs` only calls into `lib.rs`)
 - `teams.rs` — team rosters the lead may delegate to (agent + profile + settings + role line; "auto" built in); `teams_export`/`teams_import_read` read and write `.baton-team.json` team files (format/version checks, 1 MB limit).
 - `profiles.rs` — named accounts per agent (own home dir via `profileEnv`); `login.rs` — terminal-based ACP auth.
 - `usage.rs` — plan limits read outside ACP (same `groups/buckets` shape for UI and `list_agents`).
-- `history.rs` — chat transcripts as JSON in `<workspace>/.baton/sessions/`; `legacy.rs` — migration from "Agent Hub".
+- `history.rs` — chat transcripts as JSON in `<workspace>/.baton/sessions/` (async commands, one lock); `legacy.rs` — migration from "Agent Hub".
 - `guide.rs` — project-guide presence + staleness signals from git; per-workspace mode in `.baton/settings.json`; note
   injected into a lead's first prompt.
 - `attachments.rs` — attached files → ACP prompt content (image / embedded resource / resource_link).
 - `extensions.rs` — downloadable data-only extensions: registry fetch over https/local path, sha256-checked install into
   app data, `state.json`.
 - `migrate.rs` — "대화 이전하기": rewrites an old project path to the new one in `.baton/sessions`, Claude `projects/*` (+`.claude.json`) and Codex sessions (only `cwd` keys), backups first to `<app data>/migrate-backups/<ms>/`; verifies Claude's folder-name encoding at runtime; commands `migrate_scan/migrate_orphans/migrate_apply`.
+- `external_links.rs` — creates the main window (config has `create: false`, also in `tauri.windows.conf.json`) with navigation/new-window guards: app content loads, web/mailto/tel links open in the system browser, everything else is blocked.
 - `atomic.rs` — `write_atomic_bytes`: power-loss-safe replace (unique tmp, fsync, rename, fsync parent dir); use it for every config/state write instead of `fs::write`.
 - `files.rs` — sandboxed workspace fs (list/read/atomic write/stat/rename/trash); defines `FsError`; rejects `..`/escaping symlinks.
 - `git.rs` — Source-control commands (status, stage, commit, branches, push/pull, log); `gitdiff.rs` — original/modified
@@ -41,13 +42,17 @@ Backend `src-tauri/src/` (crate `baton_lib`; `main.rs` only calls into `lib.rs`)
 Frontend `src/`:
 - `main.tsx` wraps `<App />` in `AppErrorBoundary` (`components/ErrorScreen.tsx`, helpers in `errorReport.ts`) and shows the same screen for uncaught errors if the window stays blank; its reset button clears `baton.*` localStorage keys.
 - `App.tsx` — shell, wires `subscribe()` events into the reducer, simple/pro layouts. `main.tsx` — entry.
-- `store.ts` — the reducer (`reducer`, `initialState`, `Action`): sessions, messages, tasks, permissions, queues.
+- `store.ts` — the reducer (`reducer`, `initialState`, `Action`): sessions, messages, tasks, permissions, queues. It must keep the references of untouched sessions/items.
+- `updateQueue.ts` — batches `acp-update` events into one `updates` action per frame (timer fallback while the window is hidden); App's `dispatch` flushes it before any other action, so order is kept.
+- `sessionSaver.ts` — `SessionSaver`: when transcripts are saved (busy: at most every 5 s, idle/turn end: ~800 ms), one disk operation at a time per conversation; delete through `remove`, reload moved chats inside `whilePaused`.
+- `stable.ts` — reference-stability helpers: `useStableCallback`, `useReused`, `reuseArray`, `pickStable`, and the session fields the sidebar (`ListedSession`) and composer (`ComposerSession`) may read.
 - `api.ts` — ALL `invoke` wrappers (one function per command) and event subscriptions (`subscribe`, `subscribeTerminals`).
 - `types.ts` — shapes shared with Rust (keep in sync with serde structs, which use camelCase).
 - `extensions/` — downloadable data-only extensions: `api.ts` (contract), `registry.ts` (contribution kinds),
   `languages.ts` (legacy/simple-mode grammars), `themes.ts` ("themes" kind: theme index, `isSafeColor`/`themeCssText`, applies the active theme as one `<style id="baton-theme">` + `baton.themeCache`, `onThemeChanged`), `catalog.ts` (registry cache/filtering).
 - `mcp/` — shared MCP servers UI: `api.ts` (invoke wrappers), `helpers.ts` (validation, JSON/TOML import, checks).
 - `commands/` — command center helpers: `registry.ts` (command registry + recent ordering), `fuzzy.ts` (fuzzy scoring/ranking), `conversationSearch.ts` (past conversation content search).
+- `openExternal.ts` — `openExternal(url)`: http/https check + system browser, logs failures.
 - Small modules: `composerBus.ts` (attach/insert into composer), `notify.ts` (desktop notifications, coalescing queue),
   `concurrency.ts` (other conversations working in the same folder), `handoff.ts` (lead handoff memo), `usage.ts` (quota extraction per agent
   family), `codeNav.ts`, `chatNav.ts`, `platform.ts`, `update.ts` (updater; `updateMode`: package installs only notify and link the release); `styles.css` (tokens) and `scrollbars.css`.
@@ -71,7 +76,7 @@ Bundle targets (`src-tauri/tauri.conf.json`): app, dmg, nsis, deb, rpm, appimage
 1. UI action → `api.ts` wrapper → `invoke("cmd", args)` → command in `lib.rs` (or `files::`/`git::`/… module) → hub/module logic.
 2. Async results come back as Tauri events (`app.emit`): `acp-update`, `acp-permission`, `acp-elicitation`, `acp-elicitation-closed`, `agent-status`, `agent-log`,
    `agent-auth`, `account-usage`, `task-update`, `task-session`, `task-brief`, `inbox-delivered`, `terminal-output`,
-   `terminal-exit` → `listen` in `api.ts` (`subscribe`) → handlers in `App.tsx` → `store.ts` reducer.
+   `terminal-exit` → `listen` in `api.ts` (`subscribe`) → handlers in `App.tsx` (`acp-update` via `updateQueue.ts`) → `store.ts` reducer.
 3. Agent mode: lead calls an MCP tool (`delegate` …) → `orchestra.rs` tool handler → task created as a hub session →
    `run_turn` (acquires workspace write lock if the task writes, creates a worktree) → events stream to the UI →
    `wait`/`get_result` return the answer → `merge_task` (or `discard_task`) merges worktree changes into the workspace.
@@ -88,9 +93,14 @@ New command checklist: Rust fn + register in `generate_handler!` → wrapper in 
 - `npm run licenses` after dependency changes (regenerates `src/assets/licenses.json`). CI runs typecheck, tests, build, `cargo test --locked`.
 
 ## Conventions
+- Open links only via `openExternal` (`src/openExternal.ts`), never `openUrl`/`window.open` directly.
 - UI strings are Korean polite 해요체 (e.g. "찾을 수 없어요."). Code, comments, identifiers are English.
 - Colors only via CSS custom properties from `src/styles.css` (`--bg`, `--surface`, `--text`, `--accent`, …); the file defines
   light values in `:root` and dark ones under `@media (prefers-color-scheme: dark)`. No hard-coded colors in components.
+- Chat components (`TurnView`, `ChatItemView`, `Md`, `ToolRow`, `TaskCard`, …) and the panels around them (`Sidebar`, `Rail`, `Composer`, `FileTree`,
+  `SearchPanel`, `GitPanel`, `CodeEditor`) are wrapped in `memo` so a streamed chunk renders only its own message. Props passed to them must be
+  stable: no inline objects, arrays or callbacks (use `useStableCallback`/`useMemo`), and never the whole streaming `Session`. To show another
+  session field in the sidebar or composer, add it to the key list in `stable.ts`.
 - Tests live next to sources: `*.test.ts` (vitest) and Rust `#[cfg(test)] mod tests` in the same file.
   Extract pure helpers (no Tauri/CodeMirror imports, e.g. `codeHelpers.ts`, `gitHelpers.ts`, `taskLabels.ts`) so they are unit-testable.
 - Tauri commands return user-facing Korean errors; fs/git/search use `FsError` (`files.rs`) with kinds like `invalid_path`, `io`, `not_found`.

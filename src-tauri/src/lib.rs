@@ -3,6 +3,7 @@ pub mod agents;
 mod atomic;
 mod attachments;
 mod extensions;
+mod external_links;
 mod files;
 mod git;
 mod gitblame;
@@ -722,6 +723,8 @@ pub fn run() {
                 let (token, mcp) = orchestra.register_lead("claude", &cwd, teams::AUTO_TEAM, Some("debug-lead".into()));
                 eprintln!("BATON_DEBUG_LEAD token={token} mcp={mcp}");
             }
+            // Last: the page may invoke commands as soon as the window exists.
+            external_links::create_main_window(app.handle())?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

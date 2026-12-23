@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { getVersion } from "@tauri-apps/api/app";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { openExternal } from "../openExternal";
 import type { Update } from "@tauri-apps/plugin-updater";
 import {
   currentUpdateMode,
@@ -97,7 +97,7 @@ export default function AboutPanel() {
           </span>
         </div>
       </div>
-      <button className="link-btn" onClick={() => openUrl("https://github.com/pmrazor/Baton")}>
+      <button className="link-btn" onClick={() => openExternal("https://github.com/pmrazor/Baton")}>
         github.com/pmrazor/Baton
       </button>
 
@@ -123,7 +123,7 @@ export default function AboutPanel() {
             <ul className="license-pkgs">
               {pkgs.map((p) => (
                 <li key={`${p.source}:${p.name}@${p.version}`}>
-                  <button className="link-btn" onClick={() => /^https?:/.test(p.url) && openUrl(p.url)}>
+                  <button className="link-btn" onClick={() => openExternal(p.url)}>
                     {p.name}
                   </button>
                   <span className="muted small">

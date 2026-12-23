@@ -1,6 +1,7 @@
 import { createContext } from "react";
 import { isLimitError } from "../handoff";
-import { isTaskActive, type Session, type TaskInfo, type TaskStatus, type TaskUsage, type Team } from "../types";
+import type { ListedSession } from "../stable";
+import { isTaskActive, type TaskInfo, type TaskStatus, type TaskUsage, type Team } from "../types";
 
 /** Provides the current teams list to nested task views without threading extra props through ChatView. */
 export const TeamsContext = createContext<Team[]>([]);
@@ -211,7 +212,7 @@ export function taskSubLine(t: TaskInfo, leadBusy: boolean): string {
 }
 
 /** Status colour of a task chat dot in the sidebar and rail. */
-export function taskTone(lead: Session, child: Session, waiting: Set<string>): string {
+export function taskTone(lead: ListedSession, child: ListedSession, waiting: Set<string>): string {
   const task = lead.tasks?.find((t) => t.id === child.parent?.taskId);
   if (waiting.has(child.key)) return "wait";
   if (task?.status === "running" || task?.status === "starting" || child.busy) return "run";
@@ -222,7 +223,7 @@ export function taskTone(lead: Session, child: Session, waiting: Set<string>): s
 }
 
 /** "README 갱신 · 실행 중": a task chat's title, status, and limit/reassignment note. */
-export function taskLabel(lead: Session, child: Session, waiting: Set<string>, teams?: Team[]): string {
+export function taskLabel(lead: ListedSession, child: ListedSession, waiting: Set<string>, teams?: Team[]): string {
   const task = lead.tasks?.find((t) => t.id === child.parent?.taskId);
   const parts: string[] = [child.title];
   if (waiting.has(child.key)) {

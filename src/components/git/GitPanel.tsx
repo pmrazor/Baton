@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -171,7 +172,9 @@ function errorText(e: unknown): string {
   return toFsError(e).message;
 }
 
-export default function GitPanel({ root, onOpenDiff, onOpenCommitDiff }: GitPanelProps) {
+export default memo(GitPanel);
+
+function GitPanel({ root, onOpenDiff, onOpenCommitDiff }: GitPanelProps) {
   const [status, setStatus] = useState<GitStatus | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [opError, setOpError] = useState<string | null>(null);

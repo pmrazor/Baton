@@ -21,7 +21,7 @@ const STATUS_LABEL: Record<QuotaEntry["status"], string> = {
 };
 
 interface Props {
-  session: Session | null;
+  session: Pick<Session, "usage" | "lastTurn"> | null;
   agentName: string;
   account: AccountUsage | null;
   identity?: AuthStatus;

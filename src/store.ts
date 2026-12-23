@@ -84,6 +84,14 @@ export const initialState: State = {
   early: {},
 };
 
+/** One `acp-update` event. */
+export interface AgentUpdate {
+  agentId: string;
+  profileId: string;
+  sessionId: string;
+  update: any;
+}
+
 export type Action =
   | { type: "agents"; agents: AgentInfo[] }
   | { type: "agentStatus"; agentId: string; status: AgentStatus; message?: string | null }
@@ -119,7 +127,9 @@ export type Action =
   | { type: "sessionLimited"; key: string; resetsAt?: number }
   | { type: "dismissLimited"; key: string }
   | { type: "handoff"; fromKey: string; toKey: string; toAgentName: string }
-  | { type: "update"; agentId: string; profileId: string; sessionId: string; update: any }
+  | ({ type: "update" } & AgentUpdate)
+  /** Updates streamed since the last frame, oldest first. */
+  | { type: "updates"; updates: AgentUpdate[] }
   | { type: "auth"; agentId: string; profileId: string; status: AuthStatus | null }
   | { type: "accountUsage"; agentId: string; profileId: string; quotas: QuotaEntry[] }
   | { type: "profiles"; profiles: Profile[] }
@@ -164,8 +174,16 @@ const RUN = Math.random().toString(36).slice(2, 8);
 let idCounter = 0;
 const nextId = () => `${RUN}-${++idCounter}`;
 
+/** Replace one session; the same state when `fn` changed nothing. */
 function mapSession(state: State, key: string, fn: (s: Session) => Session): State {
-  return { ...state, sessions: state.sessions.map((s) => (s.key === key ? fn(s) : s)) };
+  let changed = false;
+  const sessions = state.sessions.map((s) => {
+    if (s.key !== key) return s;
+    const next = fn(s);
+    if (next !== s) changed = true;
+    return next;
+  });
+  return changed ? { ...state, sessions } : state;
 }
 
 export function reducer(state: State, action: Action): State {
@@ -431,6 +449,8 @@ export function reducer(state: State, action: Action): State {
         }),
       };
     }
+    case "updates":
+      return action.updates.reduce((s, u) => reducer(s, { type: "update", ...u }), state);
     case "update": {
       const key = sessionKey(action.agentId, action.sessionId);
       const known = state.sessions.some((s) => s.key === key);

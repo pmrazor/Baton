@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { api } from "../api";
 import type { MigrateCandidate } from "../types";
 import { RELOAD_SESSIONS_EVENT } from "./MigratePanel";
@@ -6,8 +6,10 @@ import { RELOAD_SESSIONS_EVENT } from "./MigratePanel";
 /** Workspaces already scanned during this run. */
 const scanned = new Set<string>();
 
+export default memo(MigrateBanner);
+
 /** Offers to move chats made at an old location of this folder (after a reinstall / moved project). */
-export default function MigrateBanner({ workspace }: { workspace: string }) {
+function MigrateBanner({ workspace }: { workspace: string }) {
   const [candidates, setCandidates] = useState<MigrateCandidate[]>([]);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState<string | null>(null);

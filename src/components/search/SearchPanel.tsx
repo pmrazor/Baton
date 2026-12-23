@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   CaseSensitive,
   ChevronDown,
@@ -42,7 +42,9 @@ const FILE_MENU: ContextMenuSection<FileMenuAction>[] = [
   { id: "chat", items: [{ id: "attach", label: "채팅에 첨부" }] },
 ];
 
-export default function SearchPanel({ root, onOpen }: SearchPanelProps) {
+export default memo(SearchPanel);
+
+function SearchPanel({ root, onOpen }: SearchPanelProps) {
   const [s, setS] = useState<SearchViewState>(() => loadSearchState(root));
   const [loading, setLoading] = useState(false);
   const [opError, setOpError] = useState<string | null>(null);

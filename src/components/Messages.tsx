@@ -1,7 +1,6 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
-import Markdown from "react-markdown";
+import { createContext, memo, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   ArrowLeftRight,
   Atom,
@@ -25,6 +24,7 @@ import {
 import type { ChatItem, PlanEntry, ToolCallContent } from "../types";
 import AttachmentView from "./AttachmentView";
 import { api } from "../api";
+import { openExternal } from "../openExternal";
 import { requestOpenCode } from "../codeNav";
 import { openAbsolutePath, openDiff, openFile, registerRoot } from "./code/editorStore";
 import { isEditCall, locationLabel, resolveLocation } from "./toolLocations";
@@ -50,32 +50,40 @@ const STATUS_LABEL: Record<string, string> = {
   failed: "실패",
 };
 
-export function Md({ text }: { text: string }) {
+const MD_PLUGINS = [remarkGfm];
+
+// One object for all messages: a new component type would remount every link and code block.
+const MD_COMPONENTS: Components = {
+  // Never navigate the app webview away; open links in the system browser.
+  a: ({ href, children }) => (
+    <a
+      href={href}
+      onClick={(e) => {
+        e.preventDefault();
+        if (href) void openExternal(href);
+      }}
+      onAuxClick={(e) => {
+        if (e.button !== 1) return;
+        e.preventDefault();
+        if (href) void openExternal(href);
+      }}
+    >
+      {children}
+    </a>
+  ),
+  pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
+};
+
+/** Markdown is the costly part of a chat: parsed again only when its text changes. */
+export const Md = memo(function Md({ text }: { text: string }) {
   return (
     <div className="md">
-      <Markdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          // Never navigate the app webview away; open links in the system browser.
-          a: ({ href, children }) => (
-            <a
-              href={href}
-              onClick={(e) => {
-                e.preventDefault();
-                if (href && /^https?:/i.test(href)) openUrl(href);
-              }}
-            >
-              {children}
-            </a>
-          ),
-          pre: ({ children }) => <CodeBlock>{children}</CodeBlock>,
-        }}
-      >
+      <Markdown remarkPlugins={MD_PLUGINS} components={MD_COMPONENTS}>
         {text}
       </Markdown>
     </div>
   );
-}
+});
 
 /** Fenced code block with a copy button in its top-right corner. */
 function CodeBlock({ children }: { children?: ReactNode }) {
@@ -106,7 +114,7 @@ function CopyButton({ text, className = "" }: { text: string | (() => string); c
   );
 }
 
-export function ChatItemView({
+export const ChatItemView = memo(function ChatItemView({
   item,
   isLast,
   onOpenSession,
@@ -179,7 +187,7 @@ export function ChatItemView({
         </div>
       );
   }
-}
+});
 
 /** A divider where the agent condensed earlier history; click to read the summary. */
 function CompactionMarker({ item }: { item: Extract<ChatItem, { kind: "compaction" }> }) {
@@ -217,7 +225,7 @@ function CompactionMarker({ item }: { item: Extract<ChatItem, { kind: "compactio
  * `live`: the agent is writing this thought right now. It opens on its own and
  * follows the text, then folds back to one line, unless the user toggled it.
  */
-export function ThoughtRow({ text, live = false }: { text: string; live?: boolean }) {
+export const ThoughtRow = memo(function ThoughtRow({ text, live = false }: { text: string; live?: boolean }) {
   const [userOpen, setUserOpen] = useState<boolean | null>(null);
   const open = userOpen ?? live;
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -242,7 +250,7 @@ export function ThoughtRow({ text, live = false }: { text: string; live?: boolea
       )}
     </div>
   );
-}
+});
 
 /** Some agents (dsh) report shell tools as kind "other"; recognise them by name. */
 function toolIcon(item: ToolItem): LucideIcon {
@@ -254,7 +262,7 @@ function toolIcon(item: ToolItem): LucideIcon {
 /** The chat's folder: relative file links in tool calls open in the code editor under it. */
 export const ChatRootContext = createContext<string | null>(null);
 
-export function ToolRow({ item }: { item: ToolItem }) {
+export const ToolRow = memo(function ToolRow({ item }: { item: ToolItem }) {
   const root = useContext(ChatRootContext);
   const [open, setOpen] = useState(false);
   const editCall = isEditCall(item.toolKind, item.content);
@@ -322,7 +330,7 @@ export function ToolRow({ item }: { item: ToolItem }) {
       )}
     </div>
   );
-}
+});
 
 function ToolContent({ c }: { c: ToolCallContent }) {
   if (c.type === "diff") return <DiffView path={c.path ?? ""} oldText={c.oldText ?? ""} newText={c.newText ?? ""} />;

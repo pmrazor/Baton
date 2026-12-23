@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
@@ -179,7 +179,9 @@ export function FileIcon({ path }: { path: string }) {
   return <File size={14} className="code-tree-icon" />;
 }
 
-export default function FileTree({ root, onOpen }: FileTreeProps) {
+export default memo(FileTree);
+
+function FileTree({ root, onOpen }: FileTreeProps) {
   const { active, reveal } = useEditorRoot(root);
   const [, bump] = useState(0);
   const [refreshing, setRefreshing] = useState(false);

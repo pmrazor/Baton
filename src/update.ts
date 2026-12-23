@@ -1,7 +1,7 @@
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { api, type InstallKind } from "./api";
+import { openExternal } from "./openExternal";
 
 /** Where package installs (deb/rpm/pacman) get the new version. */
 export const RELEASES_URL = "https://github.com/pmrazor/Baton/releases/latest";
@@ -28,7 +28,7 @@ export function currentUpdateMode(): Promise<UpdateMode> {
 }
 
 export function openReleasesPage() {
-  return openUrl(RELEASES_URL);
+  return openExternal(RELEASES_URL);
 }
 
 /** "0.1.3" as-is; a pre-release keeps every number: "0.1.0-alpha.2" → "0.1.0 Alpha 2". */

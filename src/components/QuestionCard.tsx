@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { memo, useId, useMemo, useState } from "react";
 import { MessageCircleQuestion } from "lucide-react";
 import type { ElicitationRequest } from "../types";
 import {
@@ -23,8 +23,10 @@ interface Props {
   onAnswer: (request: ElicitationRequest, answers: Answers | null) => void;
 }
 
+export default memo(QuestionCard);
+
 /** A question an agent asks the user (ACP form elicitation). */
-export default function QuestionCard({ request, agentName, compact, onAnswer }: Props) {
+function QuestionCard({ request, agentName, compact, onAnswer }: Props) {
   const id = useId();
   const all = useMemo(() => parseQuestions(request), [request.requestedSchema, request.meta, request.message]);
   const questions = request.late ? lateQuestions(request) : all;

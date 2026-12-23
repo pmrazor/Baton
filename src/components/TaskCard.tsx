@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useState } from "react";
+import { memo, useCallback, useContext, useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, Lock } from "lucide-react";
 import { api, toHubError } from "../api";
 import type { AgentInfo, ElicitationRequest, PermissionRequest, TaskChanges, TaskInfo, Team } from "../types";
@@ -41,8 +41,10 @@ interface Props {
   teams?: Team[];
 }
 
+export default memo(TaskCard);
+
 /** The lead's delegation summary for one turn: one row per task. */
-export default function TaskCard({
+function TaskCard({
   tasks,
   agents,
   permissions,

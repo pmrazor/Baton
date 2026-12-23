@@ -1,10 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useState } from "react";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { api } from "../api";
 import type { UnmergedPatch } from "../types";
 
+export default memo(UnmergedBanner);
+
 /** Work saved from worktrees that were cleaned up unmerged (`.baton/unmerged`). */
-export default function UnmergedBanner({ workspace }: { workspace: string }) {
+function UnmergedBanner({ workspace }: { workspace: string }) {
   const [patches, setPatches] = useState<UnmergedPatch[]>([]);
   const [open, setOpen] = useState(false);
   const [result, setResult] = useState<string | null>(null);

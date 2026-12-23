@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Lock } from "lucide-react";
 import type { PermissionRequest } from "../types";
 
@@ -8,7 +9,9 @@ interface Props {
   onAnswer: (key: string, optionId: string | null) => void;
 }
 
-export default function PermissionCard({ request, agentName, compact, onAnswer }: Props) {
+export default memo(PermissionCard);
+
+function PermissionCard({ request, agentName, compact, onAnswer }: Props) {
   const title = request.toolCall?.title ?? "도구 실행";
   return (
     <div className={`permission ${compact ? "compact" : ""}`}>

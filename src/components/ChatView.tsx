@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowDown, Download, FolderPlus } from "lucide-react";
 import { api } from "../api";
 import { consumePendingReveal, getPendingReveal, onRevealMessage } from "../chatNav";
@@ -14,16 +14,26 @@ import {
   type ChatItem,
   type Launch,
   type Session,
+  type TaskInfo,
 } from "../types";
 import type { ElicitationRequest } from "../types";
 import type { Answers } from "./questionForm";
 import { otherWorkInFolder } from "../concurrency";
+import {
+  COMPOSER_KEYS,
+  pickStable,
+  reuseArray,
+  useReused,
+  useStableCallback,
+  type ComposerSession,
+  type OtherWork,
+} from "../stable";
 import Composer from "./Composer";
 import UnmergedBanner from "./UnmergedBanner";
 import GuideBanner from "./GuideBanner";
 import MigrateBanner from "./MigrateBanner";
 import { ChatRootContext, ToolRow } from "./Messages";
-import { groupTurns, TurnView } from "./Turn";
+import { groupTurns, reuseTurns, tasksByTurn, TurnView, type TurnGroup } from "./Turn";
 import PermissionCard from "./PermissionCard";
 import QuestionCard from "./QuestionCard";
 import CommandCenter from "./CommandCenter";
@@ -157,13 +167,13 @@ export function TabBar(p: {
   );
 }
 
-export function TerminalPane({ cwd }: { cwd: string }) {
+export const TerminalPane = memo(function TerminalPane({ cwd }: { cwd: string }) {
   return (
     <Suspense fallback={<div className="terminal-view" />}>
       <TerminalView cwd={cwd} />
     </Suspense>
   );
-}
+});
 
 export function ChatBanners(p: ChatViewProps) {
   const { state, session } = p;
@@ -252,7 +262,7 @@ export default function ChatView(p: ChatViewProps) {
       ) : tab === "activity" && session ? (
         <ActivityView session={session} />
       ) : tab === "logs" && session ? (
-        <LogsView lines={state.logs[session.agentId] ?? []} />
+        <LogsView lines={state.logs[session.agentId] ?? NO_LINES} />
       ) : (
         <ConversationView {...p} agentName={agentName} />
       )}
@@ -265,6 +275,18 @@ export function isNearBottom(scrollTop: number, scrollHeight: number, clientHeig
   return scrollHeight - scrollTop - clientHeight < threshold;
 }
 
+const NO_ITEMS: ChatItem[] = [];
+export const NO_LINES: string[] = [];
+
+/** Other conversations busy in this one's folder; the same list while none of them changes. */
+function reuseOtherWork(prev: OtherWork[] | undefined, sessions: Session[]): OtherWork[] {
+  const byKey = new Map(prev?.map((s) => [s.key, s]));
+  return reuseArray(
+    prev,
+    sessions.map((s) => pickStable<Session, "key" | "title">(byKey.get(s.key), s, ["key", "title"])),
+  );
+}
+
 export function ConversationView(p: ChatViewProps & { agentName: (id: string) => string }) {
   const { session, state } = p;
   const listRef = useRef<HTMLDivElement>(null);
@@ -275,14 +297,65 @@ export function ConversationView(p: ChatViewProps & { agentName: (id: string) =>
   const questions = session
     ? state.elicitations.filter((r) => sessionKey(r.agentId, r.sessionId) === session.key)
     : [];
-  const items = session?.items ?? [];
-  const turns = groupTurns(items);
+  const items = session?.items ?? NO_ITEMS;
+  // Everything handed to the memoised turns and composer keeps its reference
+  // while unchanged, so a streamed chunk renders only the message it belongs to.
+  const turns = useReused<TurnGroup[]>((prev) => reuseTurns(prev ?? [], groupTurns(items)));
+  const tasks = useReused<Map<string, TaskInfo[]>>((prev) => tasksByTurn(turns, session?.tasks, prev));
   const lastTurn = turns.at(-1);
   const busy = !!session?.busy;
-  const usable = installedAgents(state.agents);
+  const usable = useMemo(() => installedAgents(state.agents), [state.agents]);
   const agentId = session?.agentId ?? p.connecting ?? usable[0]?.id ?? null;
   const profileId = profileOf(session?.launch);
   const account = agentId ? accountKey(agentId, profileId) : null;
+  const composerSession = useReused<ComposerSession | null>((prev) =>
+    session ? pickStable<Session, (typeof COMPOSER_KEYS)[number]>(prev, session, COMPOSER_KEYS) : null,
+  );
+  const otherWork = useReused<OtherWork[]>((prev) =>
+    reuseOtherWork(prev, session && !session.parent ? otherWorkInFolder(state.sessions, session) : []),
+  );
+
+  const onOpenSession = useStableCallback(p.onOpenSession);
+  const onPermission = useStableCallback(p.onPermission);
+  const onQuestion = useStableCallback(p.onQuestion);
+  const onMerge = useStableCallback((id: string, files?: string[]) =>
+    session ? p.onMergeTask(session, id, files) : undefined,
+  );
+  const onDiscard = useStableCallback((id: string) => {
+    if (session) p.onDiscardTask(session, id);
+  });
+  const onOpenTaskDiff = useStableCallback((hash: string, path: string) => {
+    if (session) p.onOpenTaskDiff?.(session.cwd, hash, path);
+  });
+  const onAddAgent = useStableCallback(p.onOpenAgents);
+  const onChangeMode = useStableCallback(p.onChangeMode);
+  const onSwitchAgent = useStableCallback((id: string, profile: string) =>
+    p.onNewChat(state.workspace ?? undefined, id, {
+      ...(id === agentId ? session?.launch : undefined),
+      profile,
+    }),
+  );
+  const onSetLaunch = useStableCallback((id: string, value: string) => {
+    if (agentId) p.onNewChat(state.workspace ?? undefined, agentId, { ...session?.launch, [id]: value });
+  });
+  const onSend = useStableCallback((text: string, attachments: Attachment[]) => {
+    if (session) p.onSend(session, text, attachments);
+  });
+  const onQueue = useStableCallback((text: string, attachments: Attachment[]) => {
+    if (session) p.onQueue(session, text, attachments);
+  });
+  const onUnqueue = useStableCallback((id: string) => {
+    if (session) p.onUnqueue(session, id);
+  });
+  const onCancel = useStableCallback(() => {
+    if (session) p.onCancel(session);
+  });
+  const onSetConfig = useStableCallback((id: string, value: unknown) => {
+    if (session) p.onSetConfig(session, id, value);
+  });
+  const onSetMode = useStableCallback((id: string) => {
+    if (session) p.onSetMode(session, id);
+  });
 
   const threadRef = useRef<HTMLDivElement>(null);
   const pinToBottom = () => {
@@ -406,32 +479,37 @@ export function ConversationView(p: ChatViewProps & { agentName: (id: string) =>
               <p className="muted">{state.workspace}</p>
             </div>
           ) : (
-            turns.map((turn, i) => (
-              <TurnView
-                key={turn.key}
-                turn={turn}
-                running={busy && i === turns.length - 1}
-                isLast={i === turns.length - 1}
-                tasks={session?.tasks?.filter((t) => t.turnId === turn.user?.id || (i === 0 && !t.turnId))}
-                agents={state.agents}
-                permissions={state.permissions}
-                onOpen={p.onOpenSession}
-                onPermission={p.onPermission}
-                elicitations={state.elicitations}
-                onQuestion={p.onQuestion}
-                onMerge={(id, files) => (session ? p.onMergeTask(session, id, files) : undefined)}
-                onDiscard={(id) => session && p.onDiscardTask(session, id)}
-                onOpenTaskDiff={(hash, path) => session && p.onOpenTaskDiff?.(session.cwd, hash, path)}
-                leadBusy={busy}
-                revealItemId={revealTarget?.itemId ?? null}
-              />
-            ))
+            turns.map((turn, i) => {
+              const own = tasks.get(turn.key);
+              const reveals = !!revealTarget && turn.process.some((s) => s.id === revealTarget.itemId);
+              return (
+                <TurnView
+                  key={turn.key}
+                  turn={turn}
+                  running={busy && i === turns.length - 1}
+                  isLast={i === turns.length - 1}
+                  tasks={own}
+                  agents={state.agents}
+                  // Only a turn with tasks shows these; the others needn't follow them.
+                  permissions={own && state.permissions}
+                  elicitations={own && state.elicitations}
+                  leadBusy={!!own && busy}
+                  onOpen={onOpenSession}
+                  onPermission={onPermission}
+                  onQuestion={onQuestion}
+                  onMerge={onMerge}
+                  onDiscard={onDiscard}
+                  onOpenTaskDiff={onOpenTaskDiff}
+                  revealItemId={reveals ? revealTarget.itemId : null}
+                />
+              );
+            })
           )}
           {permissions.map((r) => (
-            <PermissionCard key={r.key} request={r} agentName={p.agentName(r.agentId)} onAnswer={p.onPermission} />
+            <PermissionCard key={r.key} request={r} agentName={p.agentName(r.agentId)} onAnswer={onPermission} />
           ))}
           {questions.map((r) => (
-            <QuestionCard key={r.key} request={r} agentName={p.agentName(r.agentId)} onAnswer={p.onQuestion} />
+            <QuestionCard key={r.key} request={r} agentName={p.agentName(r.agentId)} onAnswer={onQuestion} />
           ))}
           {busy && permissions.length === 0 && questions.every((q) => q.late) && lastTurn && lastTurn.process.length === 0 && !lastTurn.answer && (
             <div className="typing">응답 중…</div>
@@ -446,9 +524,9 @@ export function ConversationView(p: ChatViewProps & { agentName: (id: string) =>
         </div>
       )}
       <Composer
-        session={session}
+        session={composerSession}
         agents={usable}
-        onAddAgent={p.onOpenAgents}
+        onAddAgent={onAddAgent}
         agentId={agentId}
         profileId={profileId}
         profiles={state.profiles}
@@ -456,28 +534,21 @@ export function ConversationView(p: ChatViewProps & { agentName: (id: string) =>
         accountName={agentId ? accountLabel(state, agentId, profileId) : "에이전트"}
         accountUsage={account ? (state.accountUsage[account] ?? null) : null}
         connecting={!!p.connecting}
-        onSwitchAgent={(id, profile) =>
-          p.onNewChat(state.workspace ?? undefined, id, {
-            ...(id === agentId ? session?.launch : undefined),
-            profile,
-          })
-        }
-        onSetLaunch={(id, value) =>
-          agentId && p.onNewChat(state.workspace ?? undefined, agentId, { ...session?.launch, [id]: value })
-        }
-        onSend={(text, attachments) => session && p.onSend(session, text, attachments)}
-        onQueue={(text, attachments) => session && p.onQueue(session, text, attachments)}
-        onUnqueue={(id) => session && p.onUnqueue(session, id)}
-        onCancel={() => session && p.onCancel(session)}
-        onSetConfig={(id, v) => session && p.onSetConfig(session, id, v)}
-        onSetMode={(id) => session && p.onSetMode(session, id)}
+        onSwitchAgent={onSwitchAgent}
+        onSetLaunch={onSetLaunch}
+        onSend={onSend}
+        onQueue={onQueue}
+        onUnqueue={onUnqueue}
+        onCancel={onCancel}
+        onSetConfig={onSetConfig}
+        onSetMode={onSetMode}
         agentMode={session && !session.draft ? !!session.lead : p.agentMode}
         teamId={session?.lead?.teamId ?? p.teamId}
         teams={state.teams}
         isTask={!!session?.parent}
-        onChangeMode={p.onChangeMode}
-        otherWork={session && !session.parent ? otherWorkInFolder(state.sessions, session) : []}
-        onOpenSession={p.onOpenSession}
+        onChangeMode={onChangeMode}
+        otherWork={otherWork}
+        onOpenSession={onOpenSession}
       />
     </ChatRootContext.Provider>
   );
@@ -498,7 +569,7 @@ export function ActivityView({ session }: { session: Session }) {
   );
 }
 
-export function LogsView({ lines }: { lines: string[] }) {
+export const LogsView = memo(function LogsView({ lines }: { lines: string[] }) {
   return (
     <div className="scroll">
       <div className="thread">
@@ -506,7 +577,7 @@ export function LogsView({ lines }: { lines: string[] }) {
       </div>
     </div>
   );
-}
+});
 
 function AuthBanner(p: ChatViewProps & { agentName: string }) {
   const name = accountLabel(p.state, p.state.authPrompt!.agentId, p.state.authPrompt!.profileId);

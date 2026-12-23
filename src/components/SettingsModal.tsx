@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import MigratePanel from "./MigratePanel";
 import { ask } from "@tauri-apps/plugin-dialog";
 import { Check, Copy, Download, ExternalLink, LogIn, Pencil, Plus, RefreshCw, Trash2, X } from "lucide-react";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { openExternal } from "../openExternal";
 import { api, toHubError } from "../api";
 import TeamsPanel from "./TeamsPanel";
 import AboutPanel from "./AboutPanel";
@@ -340,7 +340,7 @@ function AgentInstall({ agents, onAgentsChanged }: { agents: AgentInfo[]; onAgen
               {!a.installed && a.install && (
                 <div className="install-actions">
                   {needsNode ? (
-                    <button className="btn small-btn" onClick={() => openUrl("https://nodejs.org/en/download")}>
+                    <button className="btn small-btn" onClick={() => openExternal("https://nodejs.org/en/download")}>
                       <ExternalLink size={13} /> Node.js 받기
                     </button>
                   ) : a.install.command && !missing.length ? (
@@ -348,7 +348,7 @@ function AgentInstall({ agents, onAgentsChanged }: { agents: AgentInfo[]; onAgen
                       <Download size={13} /> 설치
                     </button>
                   ) : null}
-                  <button className="icon-btn" title="설치 안내 페이지" onClick={() => openUrl(a.install!.url)}>
+                  <button className="icon-btn" title="설치 안내 페이지" onClick={() => openExternal(a.install!.url)}>
                     <ExternalLink size={15} />
                   </button>
                 </div>

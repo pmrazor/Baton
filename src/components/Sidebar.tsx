@@ -1,4 +1,4 @@
-import { Fragment, useContext, useState, type ComponentType, type MouseEvent } from "react";
+import { Fragment, memo, useContext, useEffect, useState, type ComponentType, type MouseEvent } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -19,7 +19,8 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import { isTaskActive, sessionKey, type AgentInfo, type PermissionRequest, type Session, type Team } from "../types";
+import { isTaskActive, sessionKey, type AgentInfo, type PermissionRequest, type Team } from "../types";
+import type { ListedSession } from "../stable";
 import type { ProViewId, UiMode } from "./proLayoutState";
 import { canReviewChanges, taskLabel, taskTone, TeamsContext } from "./taskLabels";
 import logo from "../assets/logo.png";
@@ -41,7 +42,8 @@ export interface ProRailConfig {
 export interface RailProps {
   workspaces: string[];
   workspace: string | null;
-  sessions: Session[];
+  /** Only what is listed (`listedSessions`), so streaming doesn't re-render this. */
+  sessions: ListedSession[];
   teams?: Team[];
   activeKey: string | null;
   /** Pending permission prompts and questions. */
@@ -78,7 +80,18 @@ function relativeTime(ts: number) {
   return `${Math.floor(min / 1440)}일`;
 }
 
-export default function Sidebar(p: Props) {
+/** Re-render now and then: the shown times ("5분") get old without any new props. */
+const TIME_REFRESH_MS = 30_000;
+
+export default memo(Sidebar);
+
+function Sidebar(p: Props) {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    if (p.rail) return;
+    const timer = setInterval(() => tick((n) => n + 1), TIME_REFRESH_MS);
+    return () => clearInterval(timer);
+  }, [p.rail]);
   const contextTeams = useContext(TeamsContext);
   const teams = p.teams ?? contextTeams;
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -129,7 +142,7 @@ export default function Sidebar(p: Props) {
           const sessions = p.sessions
             .filter((s) => s.cwd === ws && !s.draft && !(s.parent && p.sessions.some((l) => l.key === s.parent!.key)))
             .sort((a, b) => b.updatedAt - a.updatedAt);
-          const childrenOf = (lead: Session) =>
+          const childrenOf = (lead: ListedSession) =>
             p.sessions.filter((s) => s.parent?.key === lead.key).sort((a, b) => a.createdAt - b.createdAt);
           const isOpen = !collapsed[ws];
           const selected = ws === p.workspace;
@@ -196,7 +209,7 @@ export default function Sidebar(p: Props) {
                   </div>
                   {(() => {
                     const { active, finished } = splitTasks(s, childrenOf(s), waiting);
-                    const row = (c: Session, done: boolean) => (
+                    const row = (c: ListedSession, done: boolean) => (
                       <div
                         key={c.key}
                         className={`session-row child ${done ? "done" : ""} ${c.key === p.activeKey ? "active" : ""}`}
@@ -276,8 +289,8 @@ export default function Sidebar(p: Props) {
  * Split a lead's task chats: still in play (running, queued, asking
  * permission, or awaiting a merge decision) vs. finished.
  */
-function splitTasks(lead: Session, children: Session[], waiting: Set<string>) {
-  const inPlay = (c: Session) => {
+function splitTasks(lead: ListedSession, children: ListedSession[], waiting: Set<string>) {
+  const inPlay = (c: ListedSession) => {
     const task = lead.tasks?.find((t) => t.id === c.parent?.taskId);
     return waiting.has(c.key) || c.busy || (!!task && (isTaskActive(task.status) || canReviewChanges(task)));
   };
@@ -292,12 +305,12 @@ export const RECENT_DONE_LIMIT = 10;
  * most recent ones are at the end; their order is kept. The older ones stay
  * visible when asked for or when the open chat is among them.
  */
-export function recentFinished(
-  finished: Session[],
+export function recentFinished<T extends { key: string }>(
+  finished: T[],
   showAll: boolean,
   activeKey: string | null,
   limit = RECENT_DONE_LIMIT,
-): { shown: Session[]; hidden: number; expanded: boolean; activeOlder: boolean } {
+): { shown: T[]; hidden: number; expanded: boolean; activeOlder: boolean } {
   if (finished.length <= limit) return { shown: finished, hidden: 0, expanded: false, activeOlder: false };
   const cut = finished.length - limit;
   const activeOlder = activeKey !== null && finished.slice(0, cut).some((c) => c.key === activeKey);
@@ -307,7 +320,7 @@ export function recentFinished(
 
 type Tip = { text: string; x: number; y: number };
 
-export function Rail(p: RailProps) {
+export const Rail = memo(function Rail(p: RailProps) {
   const contextTeams = useContext(TeamsContext);
   const teams = p.teams ?? contextTeams;
   const waiting = new Set(p.permissions.map((r) => sessionKey(r.agentId, r.sessionId)));
@@ -412,7 +425,7 @@ export function Rail(p: RailProps) {
                     );
                     const doneOpen = showDone[c.key] || finished.some((f) => f.key === p.activeKey);
                     const recent = recentFinished(finished, !!showAllDone[c.key], p.activeKey);
-                    const dot = (t: Session, done: boolean) => (
+                    const dot = (t: ListedSession, done: boolean) => (
                       <button
                         key={t.key}
                         className={`rail-task ${done ? "done" : ""} ${t.key === p.activeKey ? "active" : ""}`}
@@ -502,4 +515,4 @@ export function Rail(p: RailProps) {
       )}
     </aside>
   );
-}
+});

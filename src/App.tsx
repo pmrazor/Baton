@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { ask, open } from "@tauri-apps/plugin-dialog";
 import { api, subscribe, toHubError } from "./api";
-import { initialState, reducer, type State } from "./store";
+import { initialState, reducer, type Action, type AgentUpdate, type State } from "./store";
+import { createUpdateQueue } from "./updateQueue";
+import { SessionSaver } from "./sessionSaver";
+import { listedSessions, useReused, useStableCallback, type ListedSession } from "./stable";
 import {
   attachmentOf,
   AUTO_TEAM,
@@ -195,7 +198,16 @@ const isWindows = navigator.userAgent.includes("Windows");
 if (isWindows) document.documentElement.classList.add("windows");
 
 export default function App() {
-  const [state, dispatch] = useReducer(reducer, undefined, init);
+  const [state, applyAction] = useReducer(reducer, undefined, init);
+  // Streamed updates wait here for the next frame. Every other action goes through
+  // `dispatch`, which applies them first, so nothing overtakes a streamed chunk.
+  const [updates] = useState(() =>
+    createUpdateQueue<AgentUpdate, Action>({
+      updates: (list) => applyAction({ type: "updates", updates: list }),
+      action: applyAction,
+    }),
+  );
+  const { dispatch } = updates;
   const [connecting, setConnecting] = useState<string | null>(null);
   const [rail, setRail] = useState(() => read<boolean>(STORE.rail, false));
   const [uiMode, setUiMode] = useState<UiMode>(() => parseUiMode(read<string>(STORE.uiMode, "simple")));
@@ -224,7 +236,13 @@ export default function App() {
   const [historyLoaded, setHistoryLoaded] = useState(false);
   const creating = useRef(false);
   const attaching = useRef<string | null>(null);
-  const saved = useRef(new Map<string, Session>());
+  const [saver] = useState(
+    () =>
+      new SessionSaver<Session>(
+        (home, s) => api.saveSession(home, s.key, toSaved(s)),
+        (e) => console.error("대화 저장·삭제 실패", e),
+      ),
+  );
   // Event handlers outlive renders; they read the latest state from here (for notifications).
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -246,7 +264,7 @@ export default function App() {
       .then((raw) => {
         const sessions = raw.map(fromSaved).filter((s): s is Session => s !== null);
         sessions.sort((a, b) => a.updatedAt - b.updatedAt);
-        sessions.forEach((s) => saved.current.set(s.key, s));
+        sessions.forEach((s) => saver.loaded(s));
         dispatch({ type: "restore", sessions, activeKey: read<string | null>(STORE.active, null) });
       })
       .catch((e) => console.error("대화 기록을 불러오지 못했어요", e))
@@ -255,8 +273,7 @@ export default function App() {
     let unlisten: (() => void) | null = null;
     let disposed = false;
     subscribe({
-      onUpdate: (agentId, profileId, sessionId, update) =>
-        dispatch({ type: "update", agentId, profileId, sessionId, update }),
+      onUpdate: (agentId, profileId, sessionId, update) => updates.push({ agentId, profileId, sessionId, update }),
       onAuth: (agentId, profileId, status) => dispatch({ type: "auth", agentId, profileId, status }),
       onPermission: (request) => {
         dispatch({ type: "permissionAdd", request });
@@ -300,6 +317,7 @@ export default function App() {
     return () => {
       disposed = true;
       unlisten?.();
+      updates.dispose();
     };
   }, []);
 
@@ -315,30 +333,31 @@ export default function App() {
     if (historyLoaded) write(STORE.active, state.activeKey);
   }, [state.activeKey, historyLoaded]);
 
-  // Persist changed conversations, debounced so streaming doesn't hammer the disk.
+  // Persist changed conversations; the saver paces it so streaming doesn't hammer the disk.
   useEffect(() => {
     if (!historyLoaded) return;
-    const timer = setTimeout(() => {
-      for (const s of state.sessions) {
-        if (s.draft || saved.current.get(s.key) === s) continue;
+    saver.sync(
+      state.sessions.filter((s) => !s.draft),
+      (s) => {
         const home = homeOf(s, state.sessions);
         // No folder to write into (deleted project, or a task whose lead is gone).
-        if (!home || state.missing.includes(home)) continue;
-        saved.current.set(s.key, s);
-        api.saveSession(home, s.key, toSaved(s)).catch((e) => console.error("대화 저장 실패", e));
-      }
-    }, 800);
-    return () => clearTimeout(timer);
+        return home && !state.missing.includes(home) ? home : null;
+      },
+    );
   }, [state.sessions, state.missing, historyLoaded]);
+  useEffect(() => () => saver.dispose(), []);
 
   // 대화 이전하기 moved a folder's chats: pick up their new location.
   useEffect(() => {
     const onReload = async (e: Event) => {
       const dir = (e as CustomEvent<string>).detail;
-      const raw = await api.loadSessions([dir]).catch(() => [] as unknown[]);
-      const sessions = raw.map(fromSaved).filter((s): s is Session => s !== null);
-      sessions.forEach((s) => saved.current.set(s.key, s));
-      dispatch({ type: "reloadSessions", sessions });
+      // No save may run in between: it would go to a chat's old folder.
+      await saver.whilePaused(async () => {
+        const raw = await api.loadSessions([dir]).catch(() => [] as unknown[]);
+        const sessions = raw.map(fromSaved).filter((s): s is Session => s !== null);
+        sessions.forEach((s) => saver.loaded(s));
+        dispatch({ type: "reloadSessions", sessions });
+      });
     };
     window.addEventListener(RELOAD_SESSIONS_EVENT, onReload);
     return () => window.removeEventListener(RELOAD_SESSIONS_EVENT, onReload);
@@ -351,7 +370,7 @@ export default function App() {
     // Bring in the history this folder already carries in its .baton.
     const raw = await api.loadSessions([dir]).catch(() => [] as unknown[]);
     const sessions = raw.map(fromSaved).filter((s): s is Session => s !== null);
-    sessions.forEach((s) => saved.current.set(s.key, s));
+    sessions.forEach((s) => saver.loaded(s));
     if (sessions.length) dispatch({ type: "restore", sessions, activeKey: null });
   }, []);
 
@@ -443,7 +462,7 @@ export default function App() {
   );
 
   /** Switch chat/agent mode or team; an unused draft is recreated to match. */
-  const changeMode = useCallback(
+  const changeMode = useStableCallback(
     (opts: { lead?: boolean; team?: string }) => {
       if (opts.lead !== undefined) setAgentMode(opts.lead);
       if (opts.team !== undefined) setTeamId(opts.team);
@@ -476,7 +495,6 @@ export default function App() {
       }
       if (current?.draft) newChat(current.cwd, current.agentId, current.launch, opts);
     },
-    [state.sessions, state.activeKey, state.teams, teamId, newChat],
   );
 
   const onImported = useCallback((items: Imported[]) => {
@@ -580,9 +598,8 @@ export default function App() {
             configOptions: res.configOptions ?? [],
             modes: res.modes ?? null,
           });
-          saved.current.delete(s.key);
           const home = homeOf(s, state.sessions);
-          if (home) api.deleteSession(home, s.key).catch(() => {});
+          void saver.remove(s.key, async () => home && api.deleteSession(home, s.key));
           dispatch({
             type: "notice",
             key: sessionKey(s.agentId, res.sessionId),
@@ -598,7 +615,7 @@ export default function App() {
     })();
   }, [active, setConfig, foldersChecked, state.missing]);
 
-  const deleteSession = useCallback(
+  const deleteSession = useStableCallback(
     async (key: string) => {
       // A lead's task chats go with it.
       const target = state.sessions.find((s) => s.key === key);
@@ -614,15 +631,14 @@ export default function App() {
       const doomed = [target, ...children].map((s) => ({ s, home: homeOf(s, state.sessions) }));
       for (const { s, home } of doomed) {
         dispatch({ type: "closeSession", key: s.key });
-        saved.current.delete(s.key);
-        if (home) api.deleteSession(home, s.key).catch((e) => console.error("대화 삭제 실패", e));
+        // Waits for a running save, so the file isn't written again after its deletion.
+        void saver.remove(s.key, async () => home && api.deleteSession(home, s.key));
         // Drop any pending queued messages for a deleted conversation.
         api.inboxTake(s.agentId, s.sessionId).catch(() => {});
         // Otherwise "import previous chats" would bring it right back.
         api.deleteAgentSession(s.agentId, s.sessionId, s.cwd, s.launch).catch(() => {});
       }
     },
-    [state.sessions],
   );
 
   const queueMessage = useCallback((session: Session, text: string, attachments: Attachment[] = []) => {
@@ -776,26 +792,20 @@ export default function App() {
     [newChat, sendPrompt, state.agents],
   );
 
-  const openSession = useCallback(
-    (key: string) => {
-      if (state.sessions.some((s) => s.key === key)) {
-        dispatch({ type: "activate", key });
-        setTab("chat");
-      }
-    },
-    [state.sessions],
-  );
+  const openSession = useStableCallback((key: string) => {
+    if (state.sessions.some((s) => s.key === key)) {
+      dispatch({ type: "activate", key });
+      setTab("chat");
+    }
+  });
 
-  const cancel = useCallback(
-    async (session: Session) => {
-      state.permissions
-        .filter((p) => sessionKey(p.agentId, p.sessionId) === session.key)
-        .forEach((p) => dispatch({ type: "permissionRemove", key: p.key }));
-      if (session.busy) cancelledByUser.current.add(session.key);
-      await api.cancelPrompt(session.agentId, session.sessionId);
-    },
-    [state.permissions],
-  );
+  const cancel = useStableCallback(async (session: Session) => {
+    state.permissions
+      .filter((p) => sessionKey(p.agentId, p.sessionId) === session.key)
+      .forEach((p) => dispatch({ type: "permissionRemove", key: p.key }));
+    if (session.busy) cancelledByUser.current.add(session.key);
+    await api.cancelPrompt(session.agentId, session.sessionId);
+  });
 
   const answerPermission = useCallback(async (key: string, optionId: string | null) => {
     dispatch({ type: "permissionRemove", key });
@@ -867,7 +877,22 @@ export default function App() {
   useEffect(() => onOpenRequest(openCode), [openCode]);
 
   // Conversations blocked on the user, for the sidebar's waiting marks.
-  const waitingOn = [...state.permissions, ...state.elicitations.filter((e) => !e.late)];
+  const waitingOn = useMemo(
+    () => [...state.permissions, ...state.elicitations.filter((e) => !e.late)],
+    [state.permissions, state.elicitations],
+  );
+
+  // The sidebar, rail, file tree, search, git and editor are memoised: what they
+  // get here must keep its reference while unchanged, or every chunk renders them.
+  const listed = useReused<ListedSession[]>((prev) => listedSessions(prev ?? [], state.sessions));
+  const newChatIn = useStableCallback((ws?: string) => void newChat(ws));
+  const selectWorkspace = useCallback((path: string) => dispatch({ type: "workspaceSelect", path }), []);
+  const removeWorkspace = useCallback((path: string) => dispatch({ type: "workspaceRemove", path }), []);
+  const activate = useCallback((key: string) => dispatch({ type: "activate", key }), []);
+  const openSettings = useCallback(() => setSettingsTab("accounts"), []);
+  const closeSettings = useCallback(() => setSettingsTab(null), []);
+  const closeImport = useCallback(() => setImportCwd(null), []);
+  const toggleRail = useCallback(() => setRail((r) => !r), []);
 
   const chatProps: ChatViewProps = {
     state,
@@ -938,12 +963,43 @@ export default function App() {
 
   // The chat's own folder: a task's chat shows its worktree, like the terminal does.
   const codeRoot = active?.cwd ?? state.workspace;
+  const openResult = useCallback(
+    (path: string, line?: number) => {
+      if (!codeRoot) return;
+      openFile(codeRoot, path, line);
+      openCode();
+    },
+    [codeRoot, openCode],
+  );
+  const openFileDiff = useCallback(
+    (path: string, staged: boolean) => {
+      if (!codeRoot) return;
+      openDiff(codeRoot, path, { staged });
+      openCode();
+    },
+    [codeRoot, openCode],
+  );
+  const openFileCommitDiff = useCallback(
+    (hash: string, path: string, origPath?: string) => {
+      if (!codeRoot) return;
+      openCommitDiff(codeRoot, hash, path, origPath);
+      openCode();
+    },
+    [codeRoot, openCode],
+  );
+
+  // What the commands below depend on; `active` itself changes with every streamed chunk.
+  const isAgentMode = active && !active.draft ? !!active.lead : agentMode;
+  const started = !!active && !active.draft;
+  const isTask = !!active?.parent;
+  const responding = !!active?.busy;
+  const cancelActive = useStableCallback(() => {
+    if (active) void cancel(active);
+  });
 
   // Register app-level commands for the command palette (`>`).
   useEffect(() => {
     const isMac = detectPlatform(typeof navigator !== "undefined" ? navigator.userAgent : "") === "mac";
-    const isAgentMode = active && !active.draft ? !!active.lead : agentMode;
-    const started = !!active && !active.draft;
     const toggleProView = (id: "files" | "search" | "git") => {
       if (uiMode !== "pro") changeUiMode("pro");
       requestToggleProView(id);
@@ -962,7 +1018,7 @@ export default function App() {
         title: "에이전트 모드로 전환",
         category: "모드",
         keywords: ["agent", "lead", "orchestra"],
-        when: () => !isAgentMode && !active?.parent,
+        when: () => !isAgentMode && !isTask,
         run: () => changeMode({ lead: true }),
       }),
       registerCommand({
@@ -970,7 +1026,7 @@ export default function App() {
         title: "채팅 모드로 전환",
         category: "모드",
         keywords: ["chat", "normal"],
-        when: () => isAgentMode && !active?.parent,
+        when: () => isAgentMode && !isTask,
         run: () => changeMode({ lead: false }),
       }),
       registerCommand({
@@ -1133,10 +1189,8 @@ export default function App() {
         title: "현재 응답 중단",
         category: "대화",
         keywords: ["stop", "cancel", "abort"],
-        when: () => !!active?.busy,
-        run: () => {
-          if (active) void cancel(active);
-        },
+        when: () => responding,
+        run: cancelActive,
       }),
       registerCommand({
         id: "editor.toggleBlame",
@@ -1151,33 +1205,27 @@ export default function App() {
     return () => {
       for (const dispose of disposers) dispose();
     };
-  }, [active, agentMode, uiMode, codeRoot, newChat, changeMode, changeUiMode, openCode, addWorkspace, cancel]);
+  }, [
+    isAgentMode,
+    started,
+    isTask,
+    responding,
+    uiMode,
+    codeRoot,
+    newChat,
+    changeMode,
+    changeUiMode,
+    openCode,
+    addWorkspace,
+    cancelActive,
+  ]);
+
   const fileTree = codeRoot ? <FileTree key={codeRoot} root={codeRoot} onOpen={openCode} /> : null;
-  const searchPanel = codeRoot ? (
-    <SearchPanel
-      key={codeRoot}
-      root={codeRoot}
-      onOpen={(path, line) => {
-        openFile(codeRoot, path, line);
-        openCode();
-      }}
-    />
-  ) : null;
+  const searchPanel = codeRoot ? <SearchPanel key={codeRoot} root={codeRoot} onOpen={openResult} /> : null;
   const editor = codeRoot ? <CodeEditor key={codeRoot} root={codeRoot} /> : null;
   // TODO: open the diff editor tab for (path, staged) once it lands; for now just show the 코드 tab.
   const gitPanel = codeRoot ? (
-    <GitPanel
-      key={codeRoot}
-      root={codeRoot}
-      onOpenDiff={(path, staged) => {
-        openDiff(codeRoot, path, { staged });
-        openCode();
-      }}
-      onOpenCommitDiff={(hash, path, origPath) => {
-        openCommitDiff(codeRoot, hash, path, origPath);
-        openCode();
-      }}
-    />
+    <GitPanel key={codeRoot} root={codeRoot} onOpenDiff={openFileDiff} onOpenCommitDiff={openFileCommitDiff} />
   ) : null;
 
   return (
@@ -1187,16 +1235,16 @@ export default function App() {
           rail={{
             workspaces: state.workspaces,
             workspace: state.workspace,
-            sessions: state.sessions,
+            sessions: listed,
             teams: state.teams,
             activeKey: state.activeKey,
             permissions: waitingOn,
             missing: state.missing,
-            onNewChat: (ws) => newChat(ws),
+            onNewChat: newChatIn,
             onAddWorkspace: addWorkspace,
-            onSelectWorkspace: (path) => dispatch({ type: "workspaceSelect", path }),
-            onActivate: (key) => dispatch({ type: "activate", key }),
-            onOpenSettings: () => setSettingsTab("accounts"),
+            onSelectWorkspace: selectWorkspace,
+            onActivate: activate,
+            onOpenSettings: openSettings,
           }}
           chat={{ ...chatProps, showTitle: false }}
           fileTree={fileTree}
@@ -1223,21 +1271,21 @@ export default function App() {
             agents={state.agents}
             workspaces={state.workspaces}
             workspace={state.workspace}
-            sessions={state.sessions}
+            sessions={listed}
             teams={state.teams}
             activeKey={state.activeKey}
             permissions={waitingOn}
-            onNewChat={(ws) => newChat(ws)}
+            onNewChat={newChatIn}
             onAddWorkspace={addWorkspace}
-            onSelectWorkspace={(path) => dispatch({ type: "workspaceSelect", path })}
-            onRemoveWorkspace={(path) => dispatch({ type: "workspaceRemove", path })}
+            onSelectWorkspace={selectWorkspace}
+            onRemoveWorkspace={removeWorkspace}
             onImport={setImportCwd}
             missing={state.missing}
-            onActivate={(key) => dispatch({ type: "activate", key })}
+            onActivate={activate}
             onCloseSession={deleteSession}
             rail={rail}
-            onToggleRail={() => setRail((r) => !r)}
-            onOpenSettings={() => setSettingsTab("accounts")}
+            onToggleRail={toggleRail}
+            onOpenSettings={openSettings}
             uiMode={uiMode}
             onUiMode={changeUiMode}
           />
@@ -1251,7 +1299,7 @@ export default function App() {
           cwd={importCwd}
           defaultTeam={teamId}
           onImported={onImported}
-          onClose={() => setImportCwd(null)}
+          onClose={closeImport}
         />
       )}
       {settingsTab && (
@@ -1261,7 +1309,7 @@ export default function App() {
           onAgentsChanged={(agents) => dispatch({ type: "agents", agents })}
           onProfilesChanged={() => api.listProfiles().then((profiles) => dispatch({ type: "profiles", profiles }))}
           onTeamsChanged={() => api.listTeams().then((teams) => dispatch({ type: "teams", teams }))}
-          onClose={() => setSettingsTab(null)}
+          onClose={closeSettings}
         />
       )}
     </TeamsContext.Provider>

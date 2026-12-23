@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
@@ -29,14 +29,15 @@ import {
   type LaunchOption,
   type Profile,
   type SelectOption,
-  type Session,
   type Team,
 } from "../types";
+import type { ComposerSession, OtherWork } from "../stable";
 import { MenuItem, MenuSection, Popover } from "./Popover";
 import UsageButton from "./UsagePanel";
 
 interface Props {
-  session: Session | null;
+  /** Without the transcript, so streaming doesn't re-render the input. */
+  session: ComposerSession | null;
   agents: AgentInfo[];
   agentId: string | null;
   profileId: string;
@@ -66,7 +67,7 @@ interface Props {
   isTask: boolean;
   onChangeMode: (opts: { lead?: boolean; team?: string }) => void;
   /** Other conversations working in this session's folder right now. */
-  otherWork: Session[];
+  otherWork: OtherWork[];
   onOpenSession: (key: string) => void;
 }
 
@@ -106,7 +107,9 @@ function readBase64(file: File): Promise<string> {
   });
 }
 
-export default function Composer(p: Props) {
+export default memo(Composer);
+
+function Composer(p: Props) {
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [attachError, setAttachError] = useState<string | null>(null);

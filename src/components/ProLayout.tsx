@@ -1,18 +1,20 @@
-import { useEffect, useRef, useState, type ComponentType, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentType, type PointerEvent, type ReactNode } from "react";
 import { Download, Folder, FolderPlus, GitBranch, PanelRightClose, PanelRightOpen, Search, X } from "lucide-react";
+import { useStableCallback } from "../stable";
 import { installedAgents } from "../types";
 import {
   ActivityView,
   ChatBanners,
   ConversationView,
   LogsView,
+  NO_LINES,
   PRO_TABS,
   TabBar,
   TerminalPane,
   TitleBar,
   type ChatViewProps,
 } from "./ChatView";
-import { Rail, type ProRailViewItem, type RailProps } from "./Sidebar";
+import { Rail, type ProRailConfig, type ProRailViewItem, type RailProps } from "./Sidebar";
 import {
   PRO_VIEWS,
   clampChatPanelWidth,
@@ -98,18 +100,31 @@ export default function ProLayout(p: ProLayoutProps) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [chatPanelMode]);
 
-  const handleToggleView = (id: ProViewId) => {
+  const handleToggleView = useStableCallback((id: ProViewId) => {
     const next = toggleProView(activeView, id);
     setActiveView(next);
     if (next) setLastView(next);
     if (next === "search") requestSearchFocus();
-  };
+  });
 
-  const handleToggleSubSidebar = () => {
+  const handleToggleSubSidebar = useStableCallback(() => {
     const next = toggleSubSidebar(activeView, lastView);
     setActiveView(next);
     if (next === "search") requestSearchFocus();
-  };
+  });
+
+  const onSwitchSimple = useStableCallback(p.onSwitchSimple);
+  // One object while nothing changes: the rail is memoised.
+  const railPro = useMemo<ProRailConfig>(
+    () => ({
+      views: RAIL_VIEWS,
+      activeView,
+      onToggleView: handleToggleView,
+      onToggleSubSidebar: handleToggleSubSidebar,
+      onSwitchSimple,
+    }),
+    [activeView, handleToggleView, handleToggleSubSidebar, onSwitchSimple],
+  );
 
   // ⌘⇧F / Ctrl+Shift+F opens the 찾기 view and focuses its input. Capture phase so the
   // editor and terminal don't swallow it first.
@@ -175,16 +190,7 @@ export default function ProLayout(p: ProLayoutProps) {
     <div className="app pro-mode">
       <TitleBar className="full" state={state} session={session} onOpenSession={chat.onOpenSession} />
       <div className="pro-body">
-        <Rail
-          {...p.rail}
-          pro={{
-            views: RAIL_VIEWS,
-            activeView,
-            onToggleView: handleToggleView,
-            onToggleSubSidebar: handleToggleSubSidebar,
-            onSwitchSimple: p.onSwitchSimple,
-          }}
-        />
+        <Rail {...p.rail} pro={railPro} />
 
         {activeView && (
           <>
@@ -254,7 +260,7 @@ export default function ProLayout(p: ProLayoutProps) {
             ) : tab === "activity" ? (
               session ? <ActivityView session={session} /> : null
             ) : tab === "logs" ? (
-              session ? <LogsView lines={state.logs[session.agentId] ?? []} /> : null
+              session ? <LogsView lines={state.logs[session.agentId] ?? NO_LINES} /> : null
             ) : (
               <ConversationView {...chat} agentName={agentName} />
             )}

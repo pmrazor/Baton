@@ -8,11 +8,28 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use serde_json::Value;
 use tauri::{AppHandle, Manager};
 
 const BATON_DIR: &str = ".baton";
+
+/// Serialises every session file operation. The commands run on blocking
+/// threads, so a save and a delete (or two saves) could otherwise interleave.
+static SESSIONS_LOCK: Mutex<()> = Mutex::new(());
+
+fn sessions_guard() -> MutexGuard<'static, ()> {
+    SESSIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Runs `f` off the async runtime; a join failure becomes `"{failed}: {error}"`.
+async fn run_blocking<T: Send + 'static>(
+    failed: &'static str,
+    f: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| format!("{failed}: {e}"))?
+}
 
 fn legacy_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join("sessions"))
@@ -75,12 +92,6 @@ fn read_dir_json(dir: &Path) -> Vec<(PathBuf, Value)> {
 
 /// Move app-data conversations into their workspace's `.baton`. A task chat
 /// goes with its lead (its own cwd is a temporary worktree).
-fn migrate_legacy(app: &AppHandle) {
-    if let Ok(dir) = legacy_dir(app) {
-        migrate_from(&dir);
-    }
-}
-
 fn migrate_from(dir: &Path) {
     let files = read_dir_json(dir);
     let cwd_by_key: HashMap<String, String> = files
@@ -102,30 +113,49 @@ fn migrate_from(dir: &Path) {
 }
 
 #[tauri::command]
-pub fn save_session(workspace: String, key: String, data: Value) -> Result<(), String> {
-    let dir = ensure_sessions_dir(&workspace)?;
-    write_atomic(&dir.join(file_name(&key)), &data)
+pub async fn save_session(workspace: String, key: String, data: Value) -> Result<(), String> {
+    run_blocking("대화를 저장하지 못했어요", move || save_in(&workspace, &key, &data)).await
+}
+
+fn save_in(workspace: &str, key: &str, data: &Value) -> Result<(), String> {
+    let _guard = sessions_guard();
+    let dir = ensure_sessions_dir(workspace)?;
+    write_atomic(&dir.join(file_name(key)), data)
 }
 
 /// Every conversation of these workspaces, plus old ones whose folder is gone.
 #[tauri::command]
-pub fn load_sessions(app: AppHandle, workspaces: Vec<String>) -> Result<Vec<Value>, String> {
-    migrate_legacy(&app);
+pub async fn load_sessions(app: AppHandle, workspaces: Vec<String>) -> Result<Vec<Value>, String> {
+    let legacy = legacy_dir(&app).ok();
+    run_blocking("대화를 불러오지 못했어요", move || Ok(load_in(legacy.as_deref(), &workspaces))).await
+}
+
+fn load_in(legacy: Option<&Path>, workspaces: &[String]) -> Vec<Value> {
+    let _guard = sessions_guard();
+    if let Some(dir) = legacy {
+        migrate_from(dir);
+    }
     let mut out: Vec<Value> = Vec::new();
-    for ws in &workspaces {
+    for ws in workspaces {
         out.extend(read_dir_json(&sessions_dir(ws)).into_iter().map(|(_, v)| v));
     }
-    if let Ok(dir) = legacy_dir(&app) {
-        out.extend(read_dir_json(&dir).into_iter().map(|(_, v)| v));
+    if let Some(dir) = legacy {
+        out.extend(read_dir_json(dir).into_iter().map(|(_, v)| v));
     }
-    Ok(out)
+    out
 }
 
 #[tauri::command]
-pub fn delete_session(app: AppHandle, workspace: String, key: String) -> Result<(), String> {
-    let name = file_name(&key);
-    let mut paths = vec![sessions_dir(&workspace).join(&name)];
-    if let Ok(dir) = legacy_dir(&app) {
+pub async fn delete_session(app: AppHandle, workspace: String, key: String) -> Result<(), String> {
+    let legacy = legacy_dir(&app).ok();
+    run_blocking("대화를 삭제하지 못했어요", move || delete_in(&workspace, &key, legacy.as_deref())).await
+}
+
+fn delete_in(workspace: &str, key: &str, legacy: Option<&Path>) -> Result<(), String> {
+    let _guard = sessions_guard();
+    let name = file_name(key);
+    let mut paths = vec![sessions_dir(workspace).join(&name)];
+    if let Some(dir) = legacy {
         paths.push(dir.join(&name));
     }
     for path in paths {
@@ -172,6 +202,54 @@ mod tests {
         assert_eq!(read_dir_json(&legacy).len(), 1, "a chat whose folder is gone stays in app data");
         assert!(!Path::new(&gone).exists(), "a deleted project must not be recreated");
         assert_eq!(std::fs::read_to_string(ws.join(".baton/.gitignore")).unwrap().lines().last(), Some("*"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn scratch(name: &str) -> (PathBuf, String) {
+        let root = std::env::temp_dir().join(format!("baton-history-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("project");
+        std::fs::create_dir_all(&ws).unwrap();
+        (root, ws.display().to_string())
+    }
+
+    #[test]
+    fn save_then_delete_leaves_no_file() {
+        let (root, ws) = scratch("save-delete");
+        save_in(&ws, "claude:s1", &json!({ "key": "claude:s1", "n": 1 })).unwrap();
+        let file = sessions_dir(&ws).join("claude_s1.json");
+        assert!(file.is_file());
+
+        delete_in(&ws, "claude:s1", None).unwrap();
+        assert!(!file.exists());
+        assert_eq!(std::fs::read_dir(sessions_dir(&ws)).unwrap().count(), 0);
+        delete_in(&ws, "claude:s1", None).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn concurrent_saves_of_one_key_leave_one_valid_file() {
+        let (root, ws) = scratch("concurrent");
+        std::thread::scope(|s| {
+            for writer in 0..8 {
+                let ws = ws.clone();
+                s.spawn(move || {
+                    for round in 0..20 {
+                        let data = json!({ "key": "claude:race", "writer": writer, "round": round, "pad": "x".repeat(4_000) });
+                        save_in(&ws, "claude:race", &data).unwrap();
+                    }
+                });
+            }
+        });
+
+        let names: Vec<String> = std::fs::read_dir(sessions_dir(&ws))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["claude_race.json".to_string()], "no temp files may remain");
+        let saved: Value = serde_json::from_slice(&std::fs::read(sessions_dir(&ws).join("claude_race.json")).unwrap()).unwrap();
+        assert_eq!(saved["key"], "claude:race");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

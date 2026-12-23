@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { Atom, ChevronRight } from "lucide-react";
 import type { AgentInfo, ChatItem, ElicitationRequest, PermissionRequest, TaskInfo } from "../types";
+import { reuseArray } from "../stable";
 import type { Answers } from "./questionForm";
 import { ChatItemView, Md, PlanView, ThoughtRow, ToolRow } from "./Messages";
 import TaskCard from "./TaskCard";
@@ -57,6 +58,47 @@ export function groupTurns(items: ChatItem[]): TurnGroup[] {
   return turns;
 }
 
+/**
+ * Reuse the previous render's turns where nothing changed, so memoised views
+ * skip them. A turn whose answer is streaming still keeps its other parts.
+ */
+export function reuseTurns(prev: TurnGroup[], next: TurnGroup[]): TurnGroup[] {
+  const byKey = new Map(prev.map((t) => [t.key, t]));
+  const turns = next.map((t) => {
+    const old = byKey.get(t.key);
+    if (!old) return t;
+    const process = reuseArray(old.process, t.process);
+    const notices = reuseArray(old.notices, t.notices);
+    const markers = reuseArray(old.markers, t.markers);
+    const same =
+      old.user === t.user &&
+      old.answer === t.answer &&
+      old.process === process &&
+      old.notices === notices &&
+      old.markers === markers;
+    return same ? old : { ...t, process, notices, markers };
+  });
+  return reuseArray(prev, turns);
+}
+
+/**
+ * The tasks each turn started, keyed by turn. Tasks without a turn belong to
+ * the first one. Lists with the same tasks as in `prev` are reused.
+ */
+export function tasksByTurn(
+  turns: TurnGroup[],
+  tasks: TaskInfo[] | undefined,
+  prev?: Map<string, TaskInfo[]>,
+): Map<string, TaskInfo[]> {
+  const out = new Map<string, TaskInfo[]>();
+  if (!tasks?.length) return out;
+  turns.forEach((turn, i) => {
+    const own = tasks.filter((t) => t.turnId === turn.user?.id || (i === 0 && !t.turnId));
+    if (own.length > 0) out.set(turn.key, reuseArray(prev?.get(turn.key), own));
+  });
+  return out;
+}
+
 function fmtDuration(ms: number) {
   const s = ms / 1000;
   if (s < 60) return `${s.toFixed(1)}초`;
@@ -84,7 +126,13 @@ interface TurnProps {
   revealItemId?: string | null;
 }
 
-export function TurnView(p: TurnProps) {
+// Stable defaults: fresh ones would defeat the memoised TaskCard.
+const NOOP = () => {};
+const NO_AGENTS: AgentInfo[] = [];
+const NO_PERMISSIONS: PermissionRequest[] = [];
+const NO_QUESTIONS: ElicitationRequest[] = [];
+
+export const TurnView = memo(function TurnView(p: TurnProps) {
   const { turn, running, isLast, tasks, agents, permissions, onOpen, onPermission, revealItemId } = p;
   return (
     <>
@@ -105,14 +153,14 @@ export function TurnView(p: TurnProps) {
       {tasks && tasks.length > 0 && (
         <TaskCard
           tasks={tasks}
-          agents={agents ?? []}
-          permissions={permissions ?? []}
-          onOpen={onOpen ?? (() => {})}
-          onPermission={onPermission ?? (() => {})}
-          elicitations={p.elicitations ?? []}
-          onQuestion={p.onQuestion ?? (() => {})}
-          onMerge={p.onMerge ?? (() => {})}
-          onDiscard={p.onDiscard ?? (() => {})}
+          agents={agents ?? NO_AGENTS}
+          permissions={permissions ?? NO_PERMISSIONS}
+          onOpen={onOpen ?? NOOP}
+          onPermission={onPermission ?? NOOP}
+          elicitations={p.elicitations ?? NO_QUESTIONS}
+          onQuestion={p.onQuestion ?? NOOP}
+          onMerge={p.onMerge ?? NOOP}
+          onDiscard={p.onDiscard ?? NOOP}
           onOpenDiff={p.onOpenTaskDiff}
           leadBusy={!!p.leadBusy}
         />
@@ -123,9 +171,19 @@ export function TurnView(p: TurnProps) {
       ))}
     </>
   );
+});
+
+/** "작업 중 · 12.3초", ticking on its own so the steps below don't re-render with it. */
+function RunningLabel({ startedAt }: { startedAt?: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 100);
+    return () => clearInterval(timer);
+  }, []);
+  return <>{`작업 중${startedAt ? ` · ${fmtDuration(now - startedAt)}` : ""}`}</>;
 }
 
-function ProcessGroup(p: {
+const ProcessGroup = memo(function ProcessGroup(p: {
   steps: ChatItem[];
   running: boolean;
   /** Running and no answer yet: the last step is what the agent is doing now. */
@@ -141,25 +199,13 @@ function ProcessGroup(p: {
     if (hasReveal) setUserOpen(true);
   }, [hasReveal, p.revealItemId]);
   const open = userOpen ?? (p.running || hasReveal);
-  const [now, setNow] = useState(Date.now());
-
-  useEffect(() => {
-    if (!p.running) return;
-    const timer = setInterval(() => setNow(Date.now()), 100);
-    return () => clearInterval(timer);
-  }, [p.running]);
-
-  const label = p.running
-    ? `작업 중${p.startedAt ? ` · ${fmtDuration(now - p.startedAt)}` : ""}`
-    : p.durationMs !== undefined
-      ? `${fmtDuration(p.durationMs)} 동안 작업`
-      : "작업 과정";
+  const doneLabel = p.durationMs !== undefined ? `${fmtDuration(p.durationMs)} 동안 작업` : "작업 과정";
 
   return (
     <div className={`process ${open ? "open" : ""} ${p.running ? "running" : ""}`}>
       <button className="process-head" onClick={() => setUserOpen(!open)}>
         <Atom size={15} className="process-icon" />
-        <span>{label}</span>
+        <span>{p.running ? <RunningLabel startedAt={p.startedAt} /> : doneLabel}</span>
         <ChevronRight size={14} className="trace-chev" />
       </button>
       {open && (
@@ -171,9 +217,9 @@ function ProcessGroup(p: {
       )}
     </div>
   );
-}
+});
 
-function Step({ item, live }: { item: ChatItem; live: boolean }) {
+const Step = memo(function Step({ item, live }: { item: ChatItem; live: boolean }) {
   switch (item.kind) {
     case "thought":
       return <ThoughtRow text={item.text} live={live} />;
@@ -190,4 +236,4 @@ function Step({ item, live }: { item: ChatItem; live: boolean }) {
     default:
       return <ChatItemView item={item} isLast={false} />;
   }
-}
+});

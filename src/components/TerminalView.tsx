@@ -4,7 +4,7 @@ import { ask } from "@tauri-apps/plugin-dialog";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import { openExternal } from "../openExternal";
 import { isWebUrl, shouldOpenTerminalLink, terminalLinkHint } from "./terminalLinks";
 import { getActiveTheme, getEffectiveScheme, onThemeChanged, safeTerminalColors } from "../extensions/themes";
 import "@xterm/xterm/css/xterm.css";
@@ -209,6 +209,21 @@ async function start(e: Entry) {
 function addEntry(f: Folder, cwd: string, n: number): Entry {
   const id = terminalId(cwd, n);
   const css = getComputedStyle(document.documentElement);
+  const el = document.createElement("div");
+  el.className = "terminal-screen";
+  // Links open only with Cmd (macOS) / Ctrl (elsewhere) held, so plain clicks keep selecting text.
+  const activateLink = (ev: MouseEvent, uri: string) => {
+    if (!shouldOpenTerminalLink(ev, isMac) || !isWebUrl(uri)) return;
+    void openExternal(uri);
+  };
+  const linkHover = {
+    hover: () => {
+      el.title = terminalLinkHint(isMac);
+    },
+    leave: () => {
+      el.title = "";
+    },
+  };
   const term = new Terminal({
     fontFamily: css.getPropertyValue("--mono").trim(),
     fontSize: 13,
@@ -216,28 +231,12 @@ function addEntry(f: Folder, cwd: string, n: number): Entry {
     cursorBlink: true,
     scrollback: 5000,
     theme: theme(),
+    // OSC 8 hyperlinks bypass WebLinksAddon; without this xterm calls window.open().
+    linkHandler: { activate: activateLink, ...linkHover },
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
-  const el = document.createElement("div");
-  el.className = "terminal-screen";
-  // Links open only with Cmd (macOS) / Ctrl (elsewhere) held, so plain clicks keep selecting text.
-  term.loadAddon(
-    new WebLinksAddon(
-      (ev, uri) => {
-        if (!shouldOpenTerminalLink(ev, isMac) || !isWebUrl(uri)) return;
-        openUrl(uri).catch(() => undefined);
-      },
-      {
-        hover: () => {
-          el.title = terminalLinkHint(isMac);
-        },
-        leave: () => {
-          el.title = "";
-        },
-      },
-    ),
-  );
+  term.loadAddon(new WebLinksAddon(activateLink, linkHover));
   const e: Entry = {
     id,
     cwd,

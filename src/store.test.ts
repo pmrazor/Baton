@@ -560,3 +560,52 @@ describe("elicitations", () => {
     expect(keys(s)).toEqual([]);
   });
 });
+
+describe("batched updates", () => {
+  const chunk = (sessionId: string, text: string) => ({
+    agentId: "claude",
+    profileId: "default",
+    sessionId,
+    update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } },
+  });
+
+  it("folds them in order, across sessions and early ones", () => {
+    const state = run(initialState, created("s1"), created("s2"), {
+      type: "updates",
+      updates: [chunk("s1", "a"), chunk("s2", "x"), chunk("s1", "b"), chunk("later", "early")],
+    });
+    expect(session(state, "s1").items).toMatchObject([{ kind: "assistant", text: "ab" }]);
+    expect(session(state, "s2").items).toMatchObject([{ kind: "assistant", text: "x" }]);
+    expect(state.early["claude:later"]).toHaveLength(1);
+  });
+
+  it("keeps untouched sessions and items the same objects", () => {
+    const before = run(
+      initialState,
+      created("s1"),
+      created("s2"),
+      { type: "userMessage", key: "claude:s1", text: "hi" },
+      update("s1", { sessionUpdate: "tool_call", toolCallId: "t1", title: "read" }),
+      update("s1", { sessionUpdate: "tool_call", toolCallId: "t2", title: "edit" }),
+      update("s1", { sessionUpdate: "compaction_update", compactionId: "c", status: "in_progress" }),
+      { type: "updates", updates: [chunk("s1", "a")] },
+    );
+    const old = session(before, "s1").items;
+    const changed = (u: object) => {
+      const after = run(before, update("s1", u));
+      expect(session(after, "s2")).toBe(session(before, "s2"));
+      return session(after, "s1").items.flatMap((it, i) => (it === old[i] ? [] : [i]));
+    };
+    expect(old).toHaveLength(5);
+    expect(changed({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "b" } })).toEqual([4]);
+    expect(changed({ sessionUpdate: "tool_call_update", toolCallId: "t1", status: "completed" })).toEqual([1]);
+    expect(changed({ sessionUpdate: "compaction_update", compactionId: "c", status: "completed" })).toEqual([3]);
+    expect(changed({ sessionUpdate: "usage_update", used: 1, size: 2 })).toEqual([]);
+  });
+
+  it("returns the same state for an update that changes nothing", () => {
+    const state = run(initialState, created("s1"));
+    expect(run(state, update("s1", { sessionUpdate: "user_message_chunk", content: { type: "text", text: "x" } }))).toBe(state);
+    expect(run(state, { type: "updates", updates: [] })).toBe(state);
+  });
+});
