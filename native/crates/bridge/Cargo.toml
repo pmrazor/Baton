@@ -1,0 +1,16 @@
+[package]
+name = "baton-bridge"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Bridge between baton-core and the native front end (tokio runtime, event channel, commands). No UI toolkit."
+
+[dependencies]
+baton-core = { path = "../../../src-tauri/crates/core" }
+async-channel = "=2.5.0"
+dirs = "=6.0.0"
+serde_json = "=1.0.157"
+tokio = { version = "=1.54.1", features = ["rt-multi-thread", "time", "sync"] }
+
+[dev-dependencies]
+futures-executor = "=0.3.34"

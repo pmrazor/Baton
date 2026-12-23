@@ -875,6 +875,36 @@ impl Hub {
         }
     }
 
+    /// Stop every running agent process (e.g. on app exit).
+    pub async fn stop_all(&self) {
+        let slots: Vec<Slot> = self.slots.lock().unwrap().values().cloned().collect();
+        let mut taken = Vec::new();
+        let mut busy = Vec::new();
+        for slot in slots {
+            let locked = match slot.try_lock() {
+                Ok(mut guard) => Some(guard.take()),
+                Err(_) => None,
+            };
+            match locked {
+                Some(Some(rt)) => {
+                    rt.conn.kill();
+                    taken.push(rt);
+                }
+                Some(None) => {}
+                None => busy.push(slot),
+            }
+        }
+        for rt in taken {
+            rt.conn.wait_exit().await;
+        }
+        for slot in busy {
+            if let Some(rt) = slot.lock().await.take() {
+                rt.conn.kill();
+                rt.conn.wait_exit().await;
+            }
+        }
+    }
+
     /// A permission prompt or question for this session is waiting for the user.
     pub fn has_pending_permission(&self, agent_id: &str, session_id: &str) -> bool {
         self.permissions.lock().unwrap().values().any(|p| p.agent_id == agent_id && p.session_id == session_id)

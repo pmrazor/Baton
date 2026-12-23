@@ -14,7 +14,7 @@ fn tmp_path(path: &Path) -> PathBuf {
 }
 
 /// Replaces `path` with `bytes` so a power loss leaves either the old or the new content.
-pub(crate) fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = tmp_path(path);
     let written = (|| {
         let mut f = std::fs::File::create(&tmp)?;

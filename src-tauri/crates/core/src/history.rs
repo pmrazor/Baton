@@ -33,12 +33,12 @@ async fn run_blocking<T: Send + 'static>(
     core.spawn_blocking(f).await.map_err(|e| format!("{failed}: {e}"))?
 }
 
-fn legacy_dir(core: &Core) -> PathBuf {
-    core.data_dir().join("sessions")
+fn legacy_dir(core: &Core) -> Option<PathBuf> {
+    core.options().migrate_legacy.then(|| core.data_dir().join("sessions"))
 }
 
-fn sessions_dir(workspace: &str) -> PathBuf {
-    Path::new(workspace).join(BATON_DIR).join("sessions")
+fn sessions_dir(workspace: &str, dir_name: &str) -> PathBuf {
+    Path::new(workspace).join(BATON_DIR).join(dir_name)
 }
 
 /// `<folder>/.baton/<sub>`, created along with a `.gitignore` keeping `.baton`
@@ -56,8 +56,8 @@ pub fn baton_subdir(folder: &Path, sub: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn ensure_sessions_dir(workspace: &str) -> Result<PathBuf, String> {
-    baton_subdir(Path::new(workspace), "sessions")
+fn ensure_sessions_dir(workspace: &str, dir_name: &str) -> Result<PathBuf, String> {
+    baton_subdir(Path::new(workspace), dir_name)
 }
 
 /// Session keys are `agentId:sessionId`; keep file names portable.
@@ -94,7 +94,7 @@ fn read_dir_json(dir: &Path) -> Vec<(PathBuf, Value)> {
 
 /// Move app-data conversations into their workspace's `.baton`. A task chat
 /// goes with its lead (its own cwd is a temporary worktree).
-fn migrate_from(dir: &Path) {
+fn migrate_from(dir: &Path, dir_name: &str) {
     let files = read_dir_json(dir);
     let cwd_by_key: HashMap<String, String> = files
         .iter()
@@ -107,7 +107,7 @@ fn migrate_from(dir: &Path) {
             .and_then(|lead| cwd_by_key.get(lead).cloned())
             .or_else(|| value.get("cwd").and_then(Value::as_str).map(str::to_owned));
         let (Some(workspace), Some(key)) = (workspace, value.get("key").and_then(Value::as_str)) else { continue };
-        let Ok(target_dir) = ensure_sessions_dir(&workspace) else { continue };
+        let Ok(target_dir) = ensure_sessions_dir(&workspace, dir_name) else { continue };
         if write_atomic(&target_dir.join(file_name(key)), &value).is_ok() {
             let _ = std::fs::remove_file(&path);
         }
@@ -115,29 +115,31 @@ fn migrate_from(dir: &Path) {
 }
 
 pub async fn save_session(core: &Core, workspace: String, key: String, data: Value) -> Result<(), String> {
-    run_blocking(core, "대화를 저장하지 못했어요", move || save_in(&workspace, &key, &data)).await
+    let dir_name = core.options().sessions_dir;
+    run_blocking(core, "대화를 저장하지 못했어요", move || save_in(&workspace, dir_name, &key, &data)).await
 }
 
-fn save_in(workspace: &str, key: &str, data: &Value) -> Result<(), String> {
+fn save_in(workspace: &str, dir_name: &str, key: &str, data: &Value) -> Result<(), String> {
     let _guard = sessions_guard();
-    let dir = ensure_sessions_dir(workspace)?;
+    let dir = ensure_sessions_dir(workspace, dir_name)?;
     write_atomic(&dir.join(file_name(key)), data)
 }
 
 /// Every conversation of these workspaces, plus old ones whose folder is gone.
 pub async fn load_sessions(core: &Core, workspaces: Vec<String>) -> Result<Vec<Value>, String> {
     let legacy = legacy_dir(core);
-    run_blocking(core, "대화를 불러오지 못했어요", move || Ok(load_in(Some(&legacy), &workspaces))).await
+    let dir_name = core.options().sessions_dir;
+    run_blocking(core, "대화를 불러오지 못했어요", move || Ok(load_in(legacy.as_deref(), dir_name, &workspaces))).await
 }
 
-fn load_in(legacy: Option<&Path>, workspaces: &[String]) -> Vec<Value> {
+fn load_in(legacy: Option<&Path>, dir_name: &str, workspaces: &[String]) -> Vec<Value> {
     let _guard = sessions_guard();
     if let Some(dir) = legacy {
-        migrate_from(dir);
+        migrate_from(dir, dir_name);
     }
     let mut out: Vec<Value> = Vec::new();
     for ws in workspaces {
-        out.extend(read_dir_json(&sessions_dir(ws)).into_iter().map(|(_, v)| v));
+        out.extend(read_dir_json(&sessions_dir(ws, dir_name)).into_iter().map(|(_, v)| v));
     }
     if let Some(dir) = legacy {
         out.extend(read_dir_json(dir).into_iter().map(|(_, v)| v));
@@ -147,13 +149,17 @@ fn load_in(legacy: Option<&Path>, workspaces: &[String]) -> Vec<Value> {
 
 pub async fn delete_session(core: &Core, workspace: String, key: String) -> Result<(), String> {
     let legacy = legacy_dir(core);
-    run_blocking(core, "대화를 삭제하지 못했어요", move || delete_in(&workspace, &key, Some(&legacy))).await
+    let dir_name = core.options().sessions_dir;
+    run_blocking(core, "대화를 삭제하지 못했어요", move || {
+        delete_in(&workspace, dir_name, &key, legacy.as_deref())
+    })
+    .await
 }
 
-fn delete_in(workspace: &str, key: &str, legacy: Option<&Path>) -> Result<(), String> {
+fn delete_in(workspace: &str, dir_name: &str, key: &str, legacy: Option<&Path>) -> Result<(), String> {
     let _guard = sessions_guard();
     let name = file_name(key);
-    let mut paths = vec![sessions_dir(workspace).join(&name)];
+    let mut paths = vec![sessions_dir(workspace, dir_name).join(&name)];
     if let Some(dir) = legacy {
         paths.push(dir.join(&name));
     }
@@ -190,9 +196,9 @@ mod tests {
             write_atomic(&legacy.join(file_name(v["key"].as_str().unwrap())), v).unwrap();
         }
 
-        migrate_from(&legacy);
+        migrate_from(&legacy, "sessions");
 
-        let moved: Vec<String> = read_dir_json(&sessions_dir(&ws_s))
+        let moved: Vec<String> = read_dir_json(&sessions_dir(&ws_s, "sessions"))
             .into_iter()
             .map(|(_, v)| v["key"].as_str().unwrap().to_string())
             .collect();
@@ -215,14 +221,14 @@ mod tests {
     #[test]
     fn save_then_delete_leaves_no_file() {
         let (root, ws) = scratch("save-delete");
-        save_in(&ws, "claude:s1", &json!({ "key": "claude:s1", "n": 1 })).unwrap();
-        let file = sessions_dir(&ws).join("claude_s1.json");
+        save_in(&ws, "sessions", "claude:s1", &json!({ "key": "claude:s1", "n": 1 })).unwrap();
+        let file = sessions_dir(&ws, "sessions").join("claude_s1.json");
         assert!(file.is_file());
 
-        delete_in(&ws, "claude:s1", None).unwrap();
+        delete_in(&ws, "sessions", "claude:s1", None).unwrap();
         assert!(!file.exists());
-        assert_eq!(std::fs::read_dir(sessions_dir(&ws)).unwrap().count(), 0);
-        delete_in(&ws, "claude:s1", None).unwrap();
+        assert_eq!(std::fs::read_dir(sessions_dir(&ws, "sessions")).unwrap().count(), 0);
+        delete_in(&ws, "sessions", "claude:s1", None).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -235,20 +241,92 @@ mod tests {
                 s.spawn(move || {
                     for round in 0..20 {
                         let data = json!({ "key": "claude:race", "writer": writer, "round": round, "pad": "x".repeat(4_000) });
-                        save_in(&ws, "claude:race", &data).unwrap();
+                        save_in(&ws, "sessions", "claude:race", &data).unwrap();
                     }
                 });
             }
         });
 
-        let names: Vec<String> = std::fs::read_dir(sessions_dir(&ws))
+        let names: Vec<String> = std::fs::read_dir(sessions_dir(&ws, "sessions"))
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, vec!["claude_race.json".to_string()], "no temp files may remain");
-        let saved: Value = serde_json::from_slice(&std::fs::read(sessions_dir(&ws).join("claude_race.json")).unwrap()).unwrap();
+        let saved: Value =
+            serde_json::from_slice(&std::fs::read(sessions_dir(&ws, "sessions").join("claude_race.json")).unwrap())
+                .unwrap();
         assert_eq!(saved["key"], "claude:race");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn migrate_legacy_false_leaves_legacy_sessions_untouched() {
+        use std::sync::Arc;
+        use crate::context::{tests::Recorder, Dirs, Options};
+
+        let (root, ws) = scratch("no-legacy");
+        let data = root.join("data");
+        let legacy = data.join("sessions");
+        std::fs::create_dir_all(&legacy).unwrap();
+        let legacy_file = legacy.join(file_name("claude:old"));
+        write_atomic(&legacy_file, &json!({ "key": "claude:old", "cwd": ws })).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let options = Options { migrate_legacy: false, sessions_dir: "sessions" };
+        let core = Core::new(
+            Dirs { config: root.join("config"), data },
+            "0.1.0",
+            Arc::<Recorder>::default(),
+            rt.handle().clone(),
+            options,
+        );
+
+        let loaded = rt.block_on(load_sessions(&core, vec![ws.clone()])).unwrap();
+        assert!(loaded.is_empty());
+        assert!(legacy_file.is_file());
+        assert!(!sessions_dir(&ws, "sessions").exists());
+
+        rt.block_on(delete_session(&core, ws, "claude:old".into())).unwrap();
+        assert!(legacy_file.is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_sessions_dir_isolates_save_load_delete() {
+        use std::sync::Arc;
+        use crate::context::{tests::Recorder, Dirs, Options};
+
+        let (root, ws) = scratch("custom-dir");
+        let desktop_dir = ensure_sessions_dir(&ws, "sessions").unwrap();
+        let desktop_file = desktop_dir.join(file_name("claude:same"));
+        write_atomic(&desktop_file, &json!({ "key": "claude:same", "origin": "desktop" })).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let options = Options { migrate_legacy: false, sessions_dir: "native-sessions" };
+        let core = Core::new(
+            Dirs { config: root.join("config"), data: root.join("data") },
+            "0.1.0",
+            Arc::<Recorder>::default(),
+            rt.handle().clone(),
+            options,
+        );
+
+        rt.block_on(save_session(&core, ws.clone(), "claude:same".into(), json!({ "key": "claude:same", "origin": "native" })))
+            .unwrap();
+        let native_file = sessions_dir(&ws, "native-sessions").join(file_name("claude:same"));
+        assert!(native_file.is_file());
+
+        let loaded = rt.block_on(load_sessions(&core, vec![ws.clone()])).unwrap();
+        assert_eq!(loaded, vec![json!({ "key": "claude:same", "origin": "native" })]);
+
+        let desktop_after_save: Value = serde_json::from_slice(&std::fs::read(&desktop_file).unwrap()).unwrap();
+        assert_eq!(desktop_after_save["origin"], "desktop");
+
+        rt.block_on(delete_session(&core, ws, "claude:same".into())).unwrap();
+        assert!(!native_file.exists());
+        let desktop_after_delete: Value = serde_json::from_slice(&std::fs::read(&desktop_file).unwrap()).unwrap();
+        assert_eq!(desktop_after_delete["origin"], "desktop");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

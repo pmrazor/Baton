@@ -1,0 +1,185 @@
+//! `shell.json`: open tabs and the window's place, kept between runs.
+
+use baton_core::atomic::write_atomic_bytes;
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+};
+
+use gpui::{App, Bounds, Pixels, Size, WindowBounds, point, px, size};
+use serde_json::{Map, Value, json};
+
+const DEFAULT_SIZE: Size<Pixels> = size(px(1280.), px(820.));
+pub const MIN_SIZE: Size<Pixels> = size(px(860.), px(560.));
+/// How much of the title bar must be on a screen for the window to be reachable.
+const REACHABLE: Pixels = px(80.);
+
+#[derive(Default)]
+pub struct Saved {
+    pub tabs: BTreeMap<String, Vec<String>>,
+    pub last_shown: BTreeMap<String, String>,
+    pub window: Option<WindowBounds>,
+}
+
+impl Saved {
+    /// Reads what it can; anything missing or malformed is left out.
+    pub fn load(path: &Path) -> Self {
+        fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).map_or_else(Self::default, |v| Self::parse(&v))
+    }
+
+    fn parse(value: &Value) -> Self {
+        let object = |key: &str| value.get(key).and_then(Value::as_object).into_iter().flatten();
+        let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let tabs = object("tabs").filter_map(|(folder, list)| {
+            let mut keys: Vec<String> = Vec::new();
+            for key in list.as_array()?.iter().filter_map(text) {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            Some((folder.clone(), keys))
+        });
+        let last_shown = object("lastShown").filter_map(|(folder, key)| Some((folder.clone(), text(key)?)));
+        Self { tabs: tabs.collect(), last_shown: last_shown.collect(), window: value.get("window").and_then(parse_window) }
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut out = Map::new();
+        out.insert("tabs".into(), json!(self.tabs));
+        out.insert("lastShown".into(), json!(self.last_shown));
+        if let Some(window) = self.window {
+            let (state, bounds) = match window {
+                WindowBounds::Windowed(bounds) => ("windowed", bounds),
+                WindowBounds::Maximized(bounds) => ("maximized", bounds),
+                WindowBounds::Fullscreen(bounds) => ("fullscreen", bounds),
+            };
+            let n = |v: Pixels| f64::from(v).round();
+            let (origin, size) = (bounds.origin, bounds.size);
+            out.insert(
+                "window".into(),
+                json!({ "state": state, "x": n(origin.x), "y": n(origin.y), "width": n(size.width), "height": n(size.height) }),
+            );
+        }
+        Value::Object(out)
+    }
+}
+
+fn parse_window(value: &Value) -> Option<WindowBounds> {
+    let number = |key: &str| value.get(key)?.as_f64().filter(|n| n.abs() < 100_000.).map(|n| px(n as f32));
+    let bounds = Bounds {
+        origin: point(number("x")?, number("y")?),
+        size: size(number("width")?.max(MIN_SIZE.width), number("height")?.max(MIN_SIZE.height)),
+    };
+    Some(match value.get("state").and_then(Value::as_str) {
+        Some("maximized") => WindowBounds::Maximized(bounds),
+        Some("fullscreen") => WindowBounds::Fullscreen(bounds),
+        _ => WindowBounds::Windowed(bounds),
+    })
+}
+
+/// Where to open the window: the saved place if a screen still shows it, else the middle.
+pub fn window_bounds(saved: Option<WindowBounds>, cx: &App) -> WindowBounds {
+    let screens: Vec<_> = cx.displays().iter().map(|display| display.bounds()).collect();
+    match saved {
+        Some(saved) if is_reachable(saved.get_bounds(), &screens) => saved,
+        saved => {
+            let size = saved.map_or(DEFAULT_SIZE, |saved| saved.get_bounds().size);
+            let screen = cx.primary_display().map_or(size, |display| display.visible_bounds().size);
+            WindowBounds::Windowed(Bounds::centered(None, size.min(&screen).max(&MIN_SIZE), cx))
+        }
+    }
+}
+
+fn is_reachable(window: Bounds<Pixels>, screens: &[Bounds<Pixels>]) -> bool {
+    let title_bar = Bounds { origin: window.origin, size: size(window.size.width, px(38.)) };
+    screens.iter().any(|screen| {
+        let seen = screen.intersect(&title_bar);
+        seen.size.width >= REACHABLE && seen.size.height >= px(20.)
+    })
+}
+
+/// Writes one file; an older write that comes late never replaces a newer one.
+#[derive(Clone)]
+pub struct Writer {
+    path: PathBuf,
+    written: Arc<Mutex<u64>>,
+}
+
+impl Writer {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, written: Arc::default() }
+    }
+
+    pub fn load(&self) -> Saved {
+        Saved::load(&self.path)
+    }
+
+    /// Blocks; `version` grows with every change.
+    pub fn write(&self, version: u64, value: &Value) {
+        let mut written = self.written.lock().unwrap_or_else(PoisonError::into_inner);
+        if version <= *written {
+            return;
+        }
+        let folder = self.path.parent().map_or(Ok(()), fs::create_dir_all);
+        match folder.and_then(|()| write_atomic_bytes(&self.path, format!("{value:#}\n").as_bytes())) {
+            Ok(()) => *written = version,
+            Err(error) => eprintln!("{}을(를) 저장할 수 없어요: {error}", self.path.display()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_saved_is_read_back() {
+        let saved = Saved {
+            tabs: BTreeMap::from([("/a".into(), vec!["c:1".into()]), ("/b".into(), vec![])]),
+            last_shown: BTreeMap::from([("/a".into(), "c:1".into())]),
+            window: Some(WindowBounds::Maximized(Bounds { origin: point(px(-10.), px(20.)), size: size(px(900.), px(700.)) })),
+        };
+        let read = Saved::parse(&saved.to_json());
+        assert_eq!((read.tabs, read.last_shown), (saved.tabs, saved.last_shown));
+        assert_eq!(read.window, saved.window);
+    }
+
+    #[test]
+    fn malformed_parts_are_left_out() {
+        let read = Saved::parse(&json!({
+            "tabs": { "/a": ["c:1", 3, "", "c:1", "c:2"], "/b": "c:3" },
+            "lastShown": { "/a": null },
+            "window": { "x": 1, "y": "2", "width": 900, "height": 700 },
+        }));
+        assert_eq!(read.tabs, BTreeMap::from([("/a".into(), vec!["c:1".into(), "c:2".into()])]));
+        assert!(read.last_shown.is_empty() && read.window.is_none());
+        assert!(Saved::parse(&json!([1, 2])).tabs.is_empty());
+        assert!(Saved::load(Path::new("/없는/shell.json")).tabs.is_empty());
+    }
+
+    #[test]
+    fn a_window_off_every_screen_is_not_reachable() {
+        let screen = Bounds { origin: point(px(0.), px(0.)), size: size(px(1440.), px(900.)) };
+        let at = |x: f32, y: f32| Bounds { origin: point(px(x), px(y)), size: size(px(900.), px(700.)) };
+        assert!(is_reachable(at(100., 100.), &[screen]));
+        assert!(is_reachable(at(-700., 100.), &[screen]));
+        assert!(!is_reachable(at(3000., 100.), &[screen]));
+        assert!(!is_reachable(at(100., 895.), &[screen]));
+    }
+
+    #[test]
+    fn a_late_write_does_not_replace_a_newer_one() {
+        let dir = std::env::temp_dir().join(format!("baton-shell-saved-{}", std::process::id()));
+        let path = dir.join("config/shell.json");
+        let writer = Writer::new(path.clone());
+        writer.write(2, &json!({ "tabs": { "/new": [] } }));
+        writer.write(1, &json!({ "tabs": { "/old": [] } }));
+        let read = Saved::load(&path);
+        let files = fs::read_dir(path.parent().unwrap()).unwrap().count();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(read.tabs.contains_key("/new"));
+        assert_eq!(files, 1, "no temporary file stays");
+    }
+}

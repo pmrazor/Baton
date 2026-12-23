@@ -43,6 +43,7 @@ pub fn run() {
                 env!("CARGO_PKG_VERSION"),
                 Arc::new(TauriSink(app.handle().clone())),
                 tauri::async_runtime::handle().inner().clone(),
+                baton_core::Options::default(),
             )?;
             app.manage(core);
             // Last: the page may invoke commands as soon as the window exists.

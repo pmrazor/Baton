@@ -337,10 +337,12 @@ pub struct Roots {
     /// Baton's task worktrees (`<app data>/worktrees`); paths below are never migrated.
     pub worktrees: PathBuf,
     pub backups: PathBuf,
+    /// Subfolder under `<workspace>/.baton/` where chat transcripts live.
+    pub sessions_dir: &'static str,
 }
 
 impl Roots {
-    fn detect(data: &Path, profiles: &Profiles) -> Self {
+    fn detect(data: &Path, profiles: &Profiles, sessions_dir: &'static str) -> Self {
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
         let mut claude = Vec::new();
         let mut codex = Vec::new();
@@ -356,7 +358,7 @@ impl Roots {
                 _ => {}
             }
         }
-        Self { claude, codex, worktrees: data.join("worktrees"), backups: data.join("migrate-backups") }
+        Self { claude, codex, worktrees: data.join("worktrees"), backups: data.join("migrate-backups"), sessions_dir }
     }
 }
 
@@ -418,12 +420,12 @@ fn matching_folders<'a>(folders: &'a [Folder], verified: bool, old: &str) -> Vec
         .collect()
 }
 
-fn sessions_dir(workspace: &str) -> PathBuf {
-    Path::new(workspace).join(".baton").join("sessions")
+fn sessions_dir(workspace: &str, dir: &str) -> PathBuf {
+    Path::new(workspace).join(".baton").join(dir)
 }
 
-fn baton_files(workspace: &str) -> Vec<PathBuf> {
-    let Ok(rd) = std::fs::read_dir(sessions_dir(workspace)) else { return Vec::new() };
+fn baton_files(workspace: &str, dir: &str) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(sessions_dir(workspace, dir)) else { return Vec::new() };
     rd.flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json")).collect()
 }
 
@@ -485,7 +487,7 @@ fn session_cwds(path: &Path) -> Vec<String> {
 
 pub fn scan(roots: &Roots, workspace: &str) -> ScanResult {
     let wt = roots.worktrees.to_string_lossy().into_owned();
-    let per_file: Vec<Vec<String>> = baton_files(workspace).iter().map(|p| session_cwds(p)).collect();
+    let per_file: Vec<Vec<String>> = baton_files(workspace, roots.sessions_dir).iter().map(|p| session_cwds(p)).collect();
     let mut cwds: Vec<String> = per_file
         .iter()
         .flatten()
@@ -603,7 +605,7 @@ pub fn apply(roots: &Roots, old: &str, new: &str, workspace: Option<&str>, now_m
 
     // ---- plan
     let ws = workspace.unwrap_or(new);
-    let baton: Vec<PathBuf> = baton_files(ws)
+    let baton: Vec<PathBuf> = baton_files(ws, roots.sessions_dir)
         .into_iter()
         .filter(|p| session_cwds(p).iter().any(|c| under(c, old) && !under(c, &wt)))
         .collect();
@@ -710,7 +712,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, FsError> + Se
 }
 
 fn detect_roots(core: &Core) -> Roots {
-    Roots::detect(core.data_dir(), &core.state::<Arc<Profiles>>())
+    Roots::detect(core.data_dir(), &core.state::<Arc<Profiles>>(), core.options().sessions_dir)
 }
 
 pub async fn migrate_scan(core: &Core, workspace: String) -> Result<ScanResult, FsError> {
@@ -785,6 +787,7 @@ mod tests {
             codex: vec![base.join("home/.codex")],
             worktrees: base.join("data/worktrees"),
             backups: base.join("data/migrate-backups"),
+            sessions_dir: "sessions",
         };
         Env { base, roots, new }
     }
@@ -849,9 +852,9 @@ mod tests {
         let e = env("baton");
         let wt = e.roots.worktrees.join("run1/task");
         let ws = e.new.to_string_lossy().into_owned();
-        write(&sessions_dir(&ws).join("a.json"), &json!({"key":"a","cwd":"/old/p","tasks":[{"cwd": wt.to_string_lossy()}]}).to_string());
-        write(&sessions_dir(&ws).join("b.json"), &json!({"key":"b","cwd":"/elsewhere"}).to_string());
-        write(&sessions_dir(&ws).join("c.json"), &json!({"key":"c","cwd":wt.to_string_lossy()}).to_string());
+        write(&sessions_dir(&ws, "sessions").join("a.json"), &json!({"key":"a","cwd":"/old/p","tasks":[{"cwd": wt.to_string_lossy()}]}).to_string());
+        write(&sessions_dir(&ws, "sessions").join("b.json"), &json!({"key":"b","cwd":"/elsewhere"}).to_string());
+        write(&sessions_dir(&ws, "sessions").join("c.json"), &json!({"key":"c","cwd":wt.to_string_lossy()}).to_string());
 
         let scanned = scan(&e.roots, &ws);
         let olds: Vec<_> = scanned.candidates.iter().map(|c| c.old_path.as_str()).collect();
@@ -860,11 +863,11 @@ mod tests {
 
         let s = apply(&e.roots, "/old/p", &ws, None, 1).unwrap();
         assert_eq!(s.baton_chats, 1);
-        let a: Value = serde_json::from_slice(&std::fs::read(sessions_dir(&ws).join("a.json")).unwrap()).unwrap();
+        let a: Value = serde_json::from_slice(&std::fs::read(sessions_dir(&ws, "sessions").join("a.json")).unwrap()).unwrap();
         assert_eq!(a["cwd"], ws.as_str());
         assert_eq!(a["tasks"][0]["cwd"], wt.to_string_lossy().as_ref());
         // original kept in the backup
-        let backed = mirror_path(Path::new(&s.backup_dir), &sessions_dir(&ws).join("a.json"));
+        let backed = mirror_path(Path::new(&s.backup_dir), &sessions_dir(&ws, "sessions").join("a.json"));
         assert!(std::fs::read_to_string(backed).unwrap().contains("/old/p"));
         let _ = std::fs::remove_dir_all(&e.base);
     }

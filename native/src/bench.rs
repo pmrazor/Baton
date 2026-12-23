@@ -16,13 +16,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+use baton_model::{Action, AgentUpdate, DEFAULT_PROFILE};
 use gpui::{App, AppContext as _, Entity, PlatformInput, ScrollDelta, ScrollEvent, Window, point, px};
 use gpui_component::input::EditorState;
 
-use crate::chat::{CHUNK_INTERVAL, ChatView};
+use serde_json::json;
+
+use crate::{chat_pane::ChatPane, store::Store};
 
 const SETTLE: Duration = Duration::from_secs(3);
 const CHUNKS: usize = 200;
+const CHUNK_INTERVAL: Duration = Duration::from_millis(16);
 const TYPE_INTERVAL: Duration = Duration::from_millis(50);
 const TYPED: &str = "let value = compute(42); // 한글 주석\n";
 const SCROLL_INTERVAL: Duration = Duration::from_micros(16_667);
@@ -57,6 +61,14 @@ struct Samples {
     gap_ms: Vec<f64>,
 }
 
+/// What is measured: chunks go through the store like an agent's.
+pub struct Subject {
+    pub store: Entity<Store>,
+    pub key: String,
+    pub chat: Entity<ChatPane>,
+    pub editor: Entity<EditorState>,
+}
+
 #[derive(Clone, Default)]
 pub struct Bench(Rc<RefCell<Samples>>);
 
@@ -81,15 +93,8 @@ impl Bench {
     }
 
     /// Settles, streams the chunks, prints one line and quits.
-    pub fn run(
-        &self,
-        launched: Instant,
-        chat: Entity<ChatView>,
-        editor: Entity<EditorState>,
-        mode: Mode,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
+    pub fn run(&self, launched: Instant, subject: Subject, mode: Mode, window: &mut Window, cx: &mut App) {
+        let Subject { store, key, chat, editor } = subject;
         let samples = self.0.clone();
         cx.spawn(async move |cx| {
             let mut last = Instant::now();
@@ -112,7 +117,13 @@ impl Bench {
                 let timer = |duration| executor.timer(duration);
                 timer(SETTLE).await;
                 let loaded = memory_mb();
-                let mut len = cx.update(|_, cx| chat.read(cx).painted_answer_len(cx))?;
+                // The chunks go to a turn of their own, so their answer starts empty.
+                let mut len = 0;
+                let (agent, session) = key.split_once(':').unwrap_or((&key, ""));
+                let (agent, session) = (agent.to_owned(), session.to_owned());
+                let question =
+                    Action::UserMessage { key: key.clone(), text: "측정".into(), attachments: vec![], brief_label: None };
+                cx.update_entity(&store, |store, cx| store.apply(question, cx));
                 let start = Instant::now();
                 samples.borrow_mut().start = Some(start);
 
@@ -166,7 +177,17 @@ impl Bench {
                     let chunk = format!("조각 {i} **굵게** ");
                     len += chunk.len();
                     samples.borrow_mut().chunks.push((Instant::now(), len));
-                    cx.update_entity(&chat, |chat, cx| chat.append_chunk(&chunk, cx));
+                    let update = json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": chunk },
+                    });
+                    let update = AgentUpdate {
+                        agent_id: agent.clone(),
+                        profile_id: DEFAULT_PROFILE.into(),
+                        session_id: session.clone(),
+                        update,
+                    };
+                    cx.update_entity(&store, |store, cx| store.apply(Action::Update(update), cx));
                     timer(CHUNK_INTERVAL).await;
                 }
                 while samples.borrow().end.is_none() && start.elapsed() < TIMEOUT {

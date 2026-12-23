@@ -1,0 +1,62 @@
+# Manually builds the native GPUI prototype (native/baton-native) for Windows
+# and Linux and uploads the binaries as workflow artifacts so people can test
+# Korean text input there.
+#
+# Start it from the Actions tab ("Native Test Build" -> "Run workflow") or
+# with `gh workflow run native-test-build.yml`.
+
+name: Native Test Build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            artifact: baton-native-windows
+            binary: native/target/release/baton-native.exe
+          - platform: ubuntu-22.04
+            artifact: baton-native-linux
+            binary: native/target/release/baton-native
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig-dev libfreetype-dev libwayland-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-dev libvulkan1
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "native -> target"
+
+      - name: Test
+        working-directory: native
+        run: cargo test --locked --workspace
+
+      - name: Build
+        working-directory: native
+        run: cargo build --release --locked
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.binary }}
+          retention-days: 7
+          if-no-files-found: error

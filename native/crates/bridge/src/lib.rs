@@ -1,0 +1,680 @@
+//! Bridge between [`baton_core`] and a non-tokio UI front end (such as GPUI).
+//!
+//! Call [`baton_core::shell_env::inherit_login_shell_path`] in `main` while the
+//! process is still single-threaded, then call [`Backend::start`]. It owns a
+//! multi-thread tokio runtime, disables legacy Agent Hub migration, isolates
+//! chat history under `.baton/native-sessions`, forwards backend events into an
+//! unbounded [`Receiver`], and exposes runtime-independent async command
+//! methods whose futures can be awaited on any executor.
+
+use std::ffi::OsString;
+use std::future::Future;
+use std::io;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use baton_core::hub::Hub;
+use baton_core::terminal::Terminals;
+use baton_core::{EventSink, history, ops};
+use serde_json::Value;
+use tokio::sync::RwLock;
+
+pub use baton_core::hub::{AgentInfo, HubError, InstallInfo, Launch};
+pub use baton_core::{Core, Dirs, Options};
+
+/// OS config/data folder identifier for the native app (separate from the shipping app).
+pub const NATIVE_IDENTIFIER: &str = "app.baton.native";
+/// History subfolder under `<workspace>/.baton/` used by the native app.
+pub const NATIVE_SESSIONS_DIR: &str = "native-sessions";
+/// Environment variable overriding config (`<dir>/config`) and data (`<dir>/data`).
+pub const HOME_ENV: &str = "BATON_NATIVE_HOME";
+
+/// One backend event: `(event_name, json_payload)`.
+pub type Event = (String, Value);
+
+const STOP_AGENTS_TIMEOUT: Duration = Duration::from_secs(2);
+const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_MESSAGE: &str = "백엔드가 종료됐어요.";
+
+struct ChannelSink(async_channel::Sender<Event>);
+
+impl EventSink for ChannelSink {
+    fn emit(&self, event: &str, payload: Value) {
+        // Unbounded channel: never blocks and preserves emission order.
+        let _ = self.0.try_send((event.to_owned(), payload));
+    }
+}
+
+/// Event stream delivered by [`Backend`]; awaitable on any async executor.
+#[derive(Clone)]
+pub struct Receiver {
+    rx: async_channel::Receiver<Event>,
+}
+
+impl Receiver {
+    /// Wait for the next event, or `None` once the backend shuts down and the queue is empty.
+    pub async fn recv(&self) -> Option<Event> {
+        self.rx.recv().await.ok()
+    }
+
+    /// Take the next queued event without blocking.
+    pub fn try_recv(&self) -> Option<Event> {
+        self.rx.try_recv().ok()
+    }
+
+    /// Drain every event currently queued in FIFO order without blocking.
+    pub fn drain(&self) -> Vec<Event> {
+        let mut out = Vec::new();
+        while let Ok(event) = self.rx.try_recv() {
+            out.push(event);
+        }
+        out
+    }
+
+    /// Wait for at least one event, then drain anything else already queued.
+    pub async fn recv_batch(&self) -> Option<Vec<Event>> {
+        let first = self.recv().await?;
+        let mut batch = vec![first];
+        batch.extend(self.drain());
+        Some(batch)
+    }
+}
+
+/// Owns the tokio runtime hosting [`baton_core`] and exposes async commands.
+pub struct Backend {
+    core: Core,
+    handle: tokio::runtime::Handle,
+    event_tx: async_channel::Sender<Event>,
+    runtime: Mutex<Option<tokio::runtime::Runtime>>,
+    /// Read-held by every transcript save and deletion, so `flush_sessions` can wait for them.
+    disk: Arc<RwLock<()>>,
+}
+
+/// One transcript to write: `(workspace, key, data)`.
+pub type SessionSave = (String, String, Value);
+
+impl Backend {
+    /// Default config/data directories for `app.baton.native`.
+    ///
+    /// When `BATON_NATIVE_HOME` is set and non-empty, returns `<dir>/config` and
+    /// `<dir>/data`; otherwise uses the OS config and data directories joined
+    /// with [`NATIVE_IDENTIFIER`].
+    pub fn default_dirs() -> io::Result<Dirs> {
+        default_dirs_from(std::env::var_os(HOME_ENV))
+    }
+
+    /// Start the backend on a new multi-thread tokio runtime.
+    ///
+    /// Call [`baton_core::shell_env::inherit_login_shell_path`] first in `main`,
+    /// while the process is still single-threaded.
+    pub fn start(dirs: Dirs, version: &str) -> io::Result<(Backend, Receiver)> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("baton-backend")
+            .build()?;
+        let handle = runtime.handle().clone();
+        let (event_tx, rx) = async_channel::unbounded();
+        let options = Options {
+            migrate_legacy: false,
+            sessions_dir: NATIVE_SESSIONS_DIR,
+        };
+        let core = match baton_core::start(
+            dirs,
+            version,
+            Arc::new(ChannelSink(event_tx.clone())),
+            handle.clone(),
+            options,
+        ) {
+            Ok(core) => core,
+            Err(err) => {
+                shutdown_runtime(runtime);
+                return Err(err);
+            }
+        };
+        Ok((
+            Backend {
+                core,
+                handle,
+                event_tx,
+                runtime: Mutex::new(Some(runtime)),
+                disk: Arc::default(),
+            },
+            Receiver { rx },
+        ))
+    }
+
+    /// Borrow the underlying [`Core`] context.
+    pub fn core(&self) -> &Core {
+        &self.core
+    }
+
+    /// List configured agents without refreshing `PATH`.
+    pub fn list_agents(&self) -> impl Future<Output = Result<Vec<AgentInfo>, HubError>> + Send + 'static {
+        self.spawn_hub(|core| async move { Ok(core.state::<Hub>().list().await) })
+    }
+
+    /// Re-read `PATH` and list configured agents.
+    pub fn refresh_agents(&self) -> impl Future<Output = Result<Vec<AgentInfo>, HubError>> + Send + 'static {
+        self.spawn_hub(|core| async move { ops::refresh_agents(&core).await })
+    }
+
+    /// Create a new agent session.
+    pub fn new_session(
+        &self,
+        agent_id: impl Into<String>,
+        cwd: impl Into<String>,
+        launch: Option<Launch>,
+    ) -> impl Future<Output = Result<Value, HubError>> + Send + 'static {
+        let agent_id = agent_id.into();
+        let cwd = cwd.into();
+        self.spawn_hub(move |core| async move { ops::new_session(&core, &agent_id, &cwd, launch).await })
+    }
+
+    /// Reattach a previously persisted agent session.
+    pub fn resume_session(
+        &self,
+        agent_id: impl Into<String>,
+        session_id: impl Into<String>,
+        cwd: impl Into<String>,
+        launch: Option<Launch>,
+    ) -> impl Future<Output = Result<Value, HubError>> + Send + 'static {
+        let agent_id = agent_id.into();
+        let session_id = session_id.into();
+        let cwd = cwd.into();
+        self.spawn_hub(move |core| async move {
+            ops::resume_session(&core, &agent_id, &session_id, &cwd, launch).await
+        })
+    }
+
+    /// Send a prompt with optional file attachment paths.
+    pub fn send_prompt(
+        &self,
+        agent_id: impl Into<String>,
+        session_id: impl Into<String>,
+        text: impl Into<String>,
+        attachments: Vec<String>,
+    ) -> impl Future<Output = Result<Value, HubError>> + Send + 'static {
+        let agent_id = agent_id.into();
+        let session_id = session_id.into();
+        let text = text.into();
+        self.spawn_hub(move |core| async move {
+            let attachments = (!attachments.is_empty()).then_some(attachments);
+            ops::send_prompt(&core, &agent_id, &session_id, &text, attachments).await
+        })
+    }
+
+    /// Cancel an active prompt (and any lead tasks it started).
+    pub fn cancel_prompt(
+        &self,
+        agent_id: impl Into<String>,
+        session_id: impl Into<String>,
+    ) -> impl Future<Output = Result<(), HubError>> + Send + 'static {
+        let agent_id = agent_id.into();
+        let session_id = session_id.into();
+        self.spawn_hub(move |core| async move { ops::cancel_prompt(&core, &agent_id, &session_id).await })
+    }
+
+    /// Update an ACP session config option.
+    pub fn set_config_option(
+        &self,
+        agent_id: impl Into<String>,
+        session_id: impl Into<String>,
+        config_id: impl Into<String>,
+        value: Value,
+    ) -> impl Future<Output = Result<Value, HubError>> + Send + 'static {
+        let agent_id = agent_id.into();
+        let session_id = session_id.into();
+        let config_id = config_id.into();
+        self.spawn_hub(move |core| async move {
+            ops::set_config_option(&core, &agent_id, &session_id, config_id, value).await
+        })
+    }
+
+    /// Switch an ACP session's mode.
+    pub fn set_mode(
+        &self,
+        agent_id: impl Into<String>,
+        session_id: impl Into<String>,
+        mode_id: impl Into<String>,
+    ) -> impl Future<Output = Result<Value, HubError>> + Send + 'static {
+        let agent_id = agent_id.into();
+        let session_id = session_id.into();
+        let mode_id = mode_id.into();
+        self.spawn_hub(move |core| async move { ops::set_mode(&core, &agent_id, &session_id, mode_id).await })
+    }
+
+    /// Answer a pending permission request (`None` cancels it).
+    pub fn respond_permission(
+        &self,
+        key: impl Into<String>,
+        option_id: Option<String>,
+    ) -> impl Future<Output = Result<(), HubError>> + Send + 'static {
+        let key = key.into();
+        self.spawn_hub(move |core| async move { core.state::<Hub>().respond_permission(&key, option_id) })
+    }
+
+    /// Answer a pending form elicitation request.
+    pub fn respond_elicitation(
+        &self,
+        key: impl Into<String>,
+        action: impl Into<String>,
+        content: Option<Value>,
+    ) -> impl Future<Output = Result<(), HubError>> + Send + 'static {
+        let key = key.into();
+        let action = action.into();
+        self.spawn_hub(move |core| async move {
+            core.state::<Hub>().respond_elicitation(&key, &action, content)
+        })
+    }
+
+    /// Save a transcript under `<workspace>/.baton/native-sessions/`.
+    pub fn save_session(
+        &self,
+        workspace: impl Into<String>,
+        key: impl Into<String>,
+        data: Value,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let workspace = workspace.into();
+        let key = key.into();
+        let writing = self.disk.clone().try_read_owned();
+        self.spawn_str(move |core| async move {
+            let _writing = writing;
+            history::save_session(&core, workspace, key, data).await
+        })
+    }
+
+    /// Load transcripts from `<workspace>/.baton/native-sessions/`.
+    pub fn load_sessions(
+        &self,
+        workspaces: Vec<String>,
+    ) -> impl Future<Output = Result<Vec<Value>, String>> + Send + 'static {
+        self.spawn_str(move |core| async move { history::load_sessions(&core, workspaces).await })
+    }
+
+    /// Delete a transcript from `<workspace>/.baton/native-sessions/`.
+    pub fn delete_session(
+        &self,
+        workspace: impl Into<String>,
+        key: impl Into<String>,
+    ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let workspace = workspace.into();
+        let key = key.into();
+        let writing = self.disk.clone().try_read_owned();
+        self.spawn_str(move |core| async move {
+            let _writing = writing;
+            history::delete_session(&core, workspace, key).await
+        })
+    }
+
+    /// Before quitting: waits for the saves and deletions already started, then saves and deletes
+    /// these, blocking the caller for at most `timeout`. Nothing is deleted when a save failed.
+    /// False when something failed or time ran out.
+    pub fn flush_sessions(
+        &self,
+        saves: Vec<SessionSave>,
+        deletes: Vec<(String, String)>,
+        timeout: Duration,
+    ) -> bool {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (core, disk) = (self.core.clone(), self.disk.clone());
+        self.handle.spawn(async move {
+            let _all_done = disk.write_owned().await;
+            let mut ok = true;
+            for (workspace, key, data) in saves {
+                ok &= history::save_session(&core, workspace, key, data).await.is_ok();
+            }
+            for (workspace, key) in deletes.into_iter().filter(|_| ok).collect::<Vec<_>>() {
+                ok &= history::delete_session(&core, workspace, key).await.is_ok();
+            }
+            let _ = tx.send(ok);
+        });
+        rx.recv_timeout(timeout).unwrap_or(false)
+    }
+
+    /// Delete the agent's own record of a session, when the agent supports it.
+    pub fn delete_agent_session(
+        &self,
+        agent_id: impl Into<String>,
+        session_id: impl Into<String>,
+        cwd: impl Into<String>,
+        launch: Option<Launch>,
+    ) -> impl Future<Output = Result<bool, HubError>> + Send + 'static {
+        let agent_id = agent_id.into();
+        let session_id = session_id.into();
+        let cwd = cwd.into();
+        self.spawn_hub(move |core| async move {
+            ops::delete_agent_session(&core, &agent_id, &session_id, &cwd, launch).await
+        })
+    }
+
+    /// Stop terminals and agent child processes, then shut down the tokio runtime.
+    ///
+    /// Safe to call more than once and safe to call (or drop) from inside an
+    /// async runtime; waits are bounded.
+    pub fn shutdown(&self) {
+        let Some(rt) = self.runtime.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        let rt_id = rt.handle().id();
+        self.core.state::<Terminals>().kill_all();
+        let core = self.core.clone();
+        let event_tx = self.event_tx.clone();
+        let finish = move || {
+            rt.block_on(async {
+                let _ = tokio::time::timeout(STOP_AGENTS_TIMEOUT, core.state::<Hub>().stop_all()).await;
+            });
+            rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
+            event_tx.close();
+        };
+        run_shutdown(rt_id, finish);
+    }
+
+    fn spawn_hub<T, F, Fut>(&self, work: F) -> impl Future<Output = Result<T, HubError>> + Send + 'static
+    where
+        T: Send + 'static,
+        F: FnOnce(Core) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, HubError>> + Send + 'static,
+    {
+        let (tx, rx) = async_channel::bounded(1);
+        let core = self.core.clone();
+        self.handle.spawn(async move {
+            let _ = tx.try_send(work(core).await);
+        });
+        async move {
+            rx.recv().await.unwrap_or_else(|_| {
+                Err(HubError {
+                    message: SHUTDOWN_MESSAGE.into(),
+                    auth_required: false,
+                    auth_methods: Value::Null,
+                })
+            })
+        }
+    }
+
+    fn spawn_str<T, F, Fut>(&self, work: F) -> impl Future<Output = Result<T, String>> + Send + 'static
+    where
+        T: Send + 'static,
+        F: FnOnce(Core) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<T, String>> + Send + 'static,
+    {
+        let (tx, rx) = async_channel::bounded(1);
+        let core = self.core.clone();
+        self.handle.spawn(async move {
+            let _ = tx.try_send(work(core).await);
+        });
+        async move { rx.recv().await.unwrap_or_else(|_| Err(SHUTDOWN_MESSAGE.into())) }
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn default_dirs_from(home_override: Option<OsString>) -> io::Result<Dirs> {
+    if let Some(home) = home_override.filter(|s| !s.is_empty()) {
+        let root = PathBuf::from(home);
+        return Ok(Dirs {
+            config: root.join("config"),
+            data: root.join("data"),
+        });
+    }
+    let config = dirs::config_dir()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "설정 폴더를 찾을 수 없어요."))?
+        .join(NATIVE_IDENTIFIER);
+    let data = dirs::data_dir()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "데이터 폴더를 찾을 수 없어요."))?
+        .join(NATIVE_IDENTIFIER);
+    Ok(Dirs { config, data })
+}
+
+fn shutdown_runtime(rt: tokio::runtime::Runtime) {
+    let rt_id = rt.handle().id();
+    run_shutdown(rt_id, move || rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT));
+}
+
+fn run_shutdown(rt_id: tokio::runtime::Id, finish: impl FnOnce() + Send + 'static) {
+    match tokio::runtime::Handle::try_current() {
+        Err(_) => finish(),
+        Ok(current) => {
+            let same_runtime = current.id() == rt_id;
+            let handle = std::thread::Builder::new().name("baton-shutdown".into()).spawn(finish);
+            if !same_runtime
+                && let Ok(handle) = handle
+            {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::thread;
+
+    use serde_json::json;
+
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("baton-bridge-{name}-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        fn dirs(&self) -> Dirs {
+            Dirs {
+                config: self.0.join("config"),
+                data: self.0.join("data"),
+            }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn events_arrive_in_order_across_threads() {
+        let tmp = TempDir::new("events-order");
+        let (backend, rx) = Backend::start(tmp.dirs(), "0.1.0").unwrap();
+
+        for i in 0..20_u64 {
+            let core = backend.core().clone();
+            thread::spawn(move || {
+                core.emit("seq", json!({ "n": i })).unwrap();
+            })
+            .join()
+            .unwrap();
+        }
+
+        let got: Vec<u64> = futures_executor::block_on(async {
+            let mut out = Vec::new();
+            for _ in 0..20 {
+                let (name, payload) = rx.recv().await.unwrap();
+                assert_eq!(name, "seq");
+                out.push(payload["n"].as_u64().unwrap());
+            }
+            out
+        });
+        assert_eq!(got, (0..20).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn drain_and_recv_batch_return_all_queued() {
+        let tmp = TempDir::new("drain-batch");
+        let (backend, rx) = Backend::start(tmp.dirs(), "0.1.0").unwrap();
+
+        for i in 0..5_u64 {
+            backend.core().emit("item", json!(i)).unwrap();
+        }
+        let drained = rx.drain();
+        assert_eq!(drained.len(), 5);
+        for (idx, (name, payload)) in drained.into_iter().enumerate() {
+            assert_eq!(name, "item");
+            assert_eq!(payload, json!(idx as u64));
+        }
+        assert!(rx.drain().is_empty());
+
+        for i in 5..9_u64 {
+            backend.core().emit("item", json!(i)).unwrap();
+        }
+        let batch = futures_executor::block_on(rx.recv_batch()).unwrap();
+        let nums: Vec<u64> = batch.into_iter().map(|(_, p)| p.as_u64().unwrap()).collect();
+        assert_eq!(nums, vec![5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn command_error_comes_back() {
+        let tmp = TempDir::new("cmd-err");
+        let (backend, _rx) = Backend::start(tmp.dirs(), "0.1.0").unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let err = futures_executor::block_on(backend.new_session("unknown-agent", ws.display().to_string(), None))
+            .unwrap_err();
+        assert!(!err.message.is_empty());
+        assert!(err.message.contains("unknown-agent"));
+
+        let perm_err =
+            futures_executor::block_on(backend.respond_permission("no-such-key", None)).unwrap_err();
+        assert!(!perm_err.message.is_empty());
+    }
+
+    #[test]
+    fn dropping_command_future_does_not_cancel() {
+        let tmp = TempDir::new("drop-fut");
+        let (backend, _rx) = Backend::start(tmp.dirs(), "0.1.0").unwrap();
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_str = ws.display().to_string();
+
+        let fut = backend.save_session(
+            ws_str.clone(),
+            "claude:kept",
+            json!({ "key": "claude:kept", "ok": true }),
+        );
+        drop(fut);
+
+        let expected = ws.join(".baton").join(NATIVE_SESSIONS_DIR).join("claude_kept.json");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !expected.is_file() {
+            assert!(std::time::Instant::now() < deadline, "dropped save_session never wrote file");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        let loaded = futures_executor::block_on(backend.load_sessions(vec![ws_str])).unwrap();
+        assert_eq!(loaded, vec![json!({ "key": "claude:kept", "ok": true })]);
+    }
+
+    #[test]
+    fn history_isolated_to_native_sessions_without_legacy() {
+        let tmp = TempDir::new("history-iso");
+        let dirs = tmp.dirs();
+        let legacy_dir = dirs.data.join("sessions");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let ws = tmp.path().join("ws");
+        let desktop_dir = ws.join(".baton").join("sessions");
+        std::fs::create_dir_all(&desktop_dir).unwrap();
+        let ws_str = ws.display().to_string();
+
+        let legacy_file = legacy_dir.join("claude_legacy.json");
+        std::fs::write(&legacy_file, serde_json::to_vec(&json!({ "key": "claude:legacy", "cwd": ws_str })).unwrap())
+            .unwrap();
+        let desktop_file = desktop_dir.join("claude_k1.json");
+        std::fs::write(&desktop_file, serde_json::to_vec(&json!({ "key": "claude:k1", "origin": "desktop" })).unwrap())
+            .unwrap();
+
+        let (backend, _rx) = Backend::start(dirs, "0.1.0").unwrap();
+        let loaded_empty = futures_executor::block_on(backend.load_sessions(vec![ws_str.clone()])).unwrap();
+        assert!(loaded_empty.is_empty());
+        assert!(legacy_file.is_file());
+
+        futures_executor::block_on(backend.save_session(
+            ws_str.clone(),
+            "claude:k1",
+            json!({ "key": "claude:k1", "origin": "native" }),
+        ))
+        .unwrap();
+        let loaded = futures_executor::block_on(backend.load_sessions(vec![ws_str.clone()])).unwrap();
+        assert_eq!(loaded, vec![json!({ "key": "claude:k1", "origin": "native" })]);
+
+        futures_executor::block_on(backend.delete_session(ws_str, "claude:k1")).unwrap();
+        assert!(legacy_file.is_file());
+        let desktop_val: Value = serde_json::from_slice(&std::fs::read(&desktop_file).unwrap()).unwrap();
+        assert_eq!(desktop_val["origin"], "desktop");
+    }
+
+    #[test]
+    fn flush_runs_after_the_saves_already_started() {
+        let tmp = TempDir::new("flush");
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let ws = workspace.to_string_lossy().into_owned();
+        let (backend, _rx) = Backend::start(tmp.dirs(), "0.1.0").unwrap();
+        let save = |key: &str, n: i32| {
+            backend.save_session(ws.clone(), key.to_owned(), json!({ "key": key, "n": n }))
+        };
+        for n in 0..20 {
+            drop(save("a:1", n));
+        }
+        drop(save("a:2", 0));
+        let saves = vec![(ws.clone(), "a:1".to_owned(), json!({ "key": "a:1", "n": 99 }))];
+        let deletes = vec![(ws.clone(), "a:2".to_owned())];
+        assert!(backend.flush_sessions(saves, deletes, Duration::from_secs(5)));
+        let loaded = futures_executor::block_on(backend.load_sessions(vec![ws])).unwrap();
+        assert_eq!(loaded, vec![json!({ "key": "a:1", "n": 99 })]);
+    }
+
+    #[test]
+    fn shutdown_twice_and_drop_inside_tokio_runtime() {
+        let tmp = TempDir::new("shutdown");
+        let (backend, rx) = Backend::start(tmp.dirs(), "0.1.0").unwrap();
+        backend.shutdown();
+        backend.shutdown();
+        assert!(futures_executor::block_on(rx.recv()).is_none());
+        let err = match futures_executor::block_on(backend.list_agents()) {
+            Err(err) => err,
+            Ok(_) => panic!("expected shutdown error"),
+        };
+        assert_eq!(err.message, SHUTDOWN_MESSAGE);
+        drop(backend);
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let tmp2 = TempDir::new("shutdown-in-tokio");
+        let (backend2, _rx2) = Backend::start(tmp2.dirs(), "0.1.0").unwrap();
+        rt.block_on(async move {
+            drop(backend2);
+        });
+    }
+
+    #[test]
+    fn default_dirs_uses_native_id_and_env_override() {
+        let dirs = default_dirs_from(None).unwrap();
+        assert_eq!(dirs.config.file_name().and_then(|s| s.to_str()), Some(NATIVE_IDENTIFIER));
+        assert_eq!(dirs.data.file_name().and_then(|s| s.to_str()), Some(NATIVE_IDENTIFIER));
+        assert_ne!(dirs.config.file_name().and_then(|s| s.to_str()), Some("app.baton.desktop"));
+
+        let custom = default_dirs_from(Some(OsString::from("/tmp/custom-home"))).unwrap();
+        assert_eq!(custom.config, PathBuf::from("/tmp/custom-home/config"));
+        assert_eq!(custom.data, PathBuf::from("/tmp/custom-home/data"));
+
+        let empty = default_dirs_from(Some(OsString::new())).unwrap();
+        assert_eq!(empty.config.file_name().and_then(|s| s.to_str()), Some(NATIVE_IDENTIFIER));
+    }
+}

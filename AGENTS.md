@@ -22,7 +22,7 @@ Backend `src-tauri/` is a cargo workspace (`Cargo.lock` and `target` live there)
   - `examples/` — `acp_smoke`, `usage_probe` (terminal probes, built on core).
 - `baton-core` (lib `baton_core`, `src-tauri/crates/core/src/`) — the backend, shared with a future native front end.
   **It must not depend on tauri** (or a UI toolkit).
-  - `lib.rs` — `start(dirs, version, sink, handle) -> Core`: legacy migration, agents, profiles, MCP store, `Hub`, `Teams`,
+  - `lib.rs` — `start(dirs, version, sink, handle, options) -> Core`: `Options { migrate_legacy, sessions_dir }` (default `true`, `"sessions"`), optional legacy migration, agents, profiles, MCP store, `Hub`, `Teams`,
     `Orchestra`, `Terminals`, `BATON_DEBUG_LEAD`. A front end first calls `shell_env::inherit_login_shell_path`, and
     `Terminals::kill_all` on exit.
   - `context.rs` — `Core`, the cheap handle used where tauri's `AppHandle` would be: `emit` (to the `EventSink`),
@@ -45,7 +45,7 @@ Core modules:
 - `teams.rs` — team rosters the lead may delegate to (agent + profile + settings + role line; "auto" built in); `teams_export`/`teams_import_read` read and write `.baton-team.json` team files (format/version checks, 1 MB limit).
 - `profiles.rs` — named accounts per agent (own home dir via `profileEnv`); `login.rs` — terminal-based ACP auth.
 - `usage.rs` — plan limits read outside ACP (same `groups/buckets` shape for UI and `list_agents`).
-- `history.rs` — chat transcripts as JSON in `<workspace>/.baton/sessions/` (async commands, one lock); `legacy.rs` — migration from "Agent Hub".
+- `history.rs` — chat transcripts as JSON in `<workspace>/.baton/<options.sessions_dir>/` (async commands, one lock; skips `<data>/sessions` when `options.migrate_legacy` is `false`); `legacy.rs` — migration from "Agent Hub".
 - `guide.rs` — project-guide presence + staleness signals from git; per-workspace mode in `.baton/settings.json`; note
   injected into a lead's first prompt.
 - `attachments.rs` — attached files → ACP prompt content (image / embedded resource / resource_link).
@@ -88,9 +88,20 @@ Frontend `src/`:
 - `extensions/` — registry content: `index.json` + `<id>/extension.json` per extension (see `extensions/README.md`);
   `lang-*` grammar and `theme-*` color-theme extensions. `scripts/build-extension-index.mjs` regenerates the index with sha256.
 
-GPUI prototype: `native/` — a separate cargo workspace (binary `baton-native`, own `Cargo.lock`, no link to `src-tauri` or `src`) used to decide
-whether to move the UI to GPUI; not shipped. `transcript.rs` (parse + turn grouping, pure), `chat.rs` (virtualised chat + composer), `bench.rs`
-(`--bench`/`--bench-type`/`--bench-scroll`), `theme.rs` (tokens copied from `styles.css`), `main.rs`. Commands, numbers and dependency rules are in `native/README.md`.
+Native front end (in progress, not shipped): `native/` — GPUI app that will replace the Tauri UI; a separate cargo workspace (binary `baton-native`,
+own `Cargo.lock`, `baton-core` by path). Its data is apart from the shipping app's: identifier `app.baton.native`, chats in `.baton/native-sessions`,
+no legacy migration; set `BATON_NATIVE_HOME=<temp dir>` for every test run. Commands, numbers and dependency rules are in `native/README.md`.
+- `crates/bridge` (`baton-bridge`, no GPUI) — `Backend`: tokio runtime, events as a channel, async commands awaitable from any executor, `shutdown`.
+- `crates/model` (`baton-model`, no GPUI, no I/O) — Rust port of `store.ts`: `AppState::apply(Action) -> Changes` (what to redraw), `BackendEvent::parse`, saved
+  chat files compatible with the React app (unknown fields kept), `group_turns`.
+- `src/store.rs` — `Store`: owns `AppState`, the only caller of the backend (`store_api.rs` = `Api` trait, faked in `store_tests.rs`; `store_saver.rs` = when chats
+  are saved, copied in 1 ms steps; `store_ui.rs` = `ui.json`; `store_answer.rs` = texts of answered questions). Views read it and redraw on `StoreEvent::Changed`.
+- `src/chat_pane.rs` — one conversation (`chat_rows.rs` turns → rows, `chat_tool.rs` tool details), `pending.rs` (permission/question cards, `question_form.rs` =
+  port of `questionForm.ts`), `pickers.rs` (model/mode options, context usage).
+- `src/shell.rs` — window; `shell_frame.rs` (`Frame`: tabs + user actions), `shell_tabs.rs` (pure tab/history logic), `shell_title.rs`/`shell_rail.rs`/`shell_strip.rs`
+  (cached views that redraw only when what they show changes), `shell_menu.rs`, `shell_saved.rs` (`shell.json`), `shell_demo.rs` (`--demo`), `theme.rs` (tokens from `styles.css`).
+- `src/viewer.rs`/`bench.rs` — `--session <file>` read-only viewer and `--bench*`. `src/dev_script.rs` (feature `snapshot`) — drives the window from a script and saves PNGs.
+- `.github/workflows/native-test-build.yml` — manual Windows/Linux builds as artifacts.
 
 Packaging: `packaging/arch/` — `PKGBUILD.in` (Arch/CachyOS `baton-bin`, repackages the release `.deb`; the `arch-pkgbuild` job in
 `.github/workflows/release.yml` fills version/sha256 and uploads `PKGBUILD` to the release) and a Korean `README.md`.
@@ -113,6 +124,7 @@ New command checklist: plain fn in `baton-core` (takes `&Core` or the state it n
   - `npx tsc --noEmit -p .`
   - `npx vitest run`
   - `npm run build`
+  - `cd native && cargo test --locked --workspace && cargo clippy --locked --workspace --all-targets` (when `native/` or `baton-core` changed)
   - `cd src-tauri && cargo test --locked --workspace && cargo clippy --locked --workspace` (one pre-existing `single_match` clippy warning is expected)
 - `npm run extensions:index` after editing `extensions/` (regenerates `extensions/index.json` with sha256).
 - `npm run licenses` after dependency changes (regenerates `src/assets/licenses.json`). CI runs typecheck, tests, build, `cargo test --locked --workspace`.

@@ -190,6 +190,11 @@ impl AcpConnection {
         }
     }
 
+    /// Wait until the child process has exited (reaping it).
+    pub async fn wait_exit(&self) {
+        let _ = self.child.lock().await.wait().await;
+    }
+
     async fn write(&self, msg: &Value) -> std::io::Result<()> {
         let mut line = serde_json::to_vec(msg)?;
         line.push(b'\n');

@@ -1,0 +1,503 @@
+//! The left bar: folder menu, new conversation, and the folder's conversations as icons.
+
+use std::collections::{BTreeMap, HashSet};
+
+use baton_model::{AgentInfo, AppState, Session};
+use gpui::{prelude::*, *};
+use gpui_component::{
+    Icon,
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
+};
+use gpui_kit_assets::IconName;
+use serde_json::Value;
+
+use crate::{
+    shell_frame::Frame,
+    shell_menu::{agent_menu, confirm_delete, folder_menu, folder_waits, icon_button},
+    shell_tabs::{parent_key, waiting_keys},
+    theme::{Tokens, tokens},
+};
+
+pub const WIDTH: Pixels = px(48.);
+/// How many finished tasks a lead lists before "이전 작업 N개 더 보기".
+const RECENT_DONE: usize = 10;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    Run,
+    Wait,
+    Done,
+    Fail,
+    Idle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fold {
+    /// All finished tasks of a lead.
+    Done,
+    /// The finished tasks beyond the most recent ones.
+    Older,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Row {
+    Chat { key: String, tip: String, letters: String, lead: bool, active: bool, badge: Option<Tone> },
+    Task { key: String, tip: String, tone: Tone, active: bool, finished: bool },
+    /// `back_to_lead`: folding hides the conversation on screen, so its lead is shown instead.
+    Toggle { lead: String, fold: Fold, tip: String, open: bool, back_to_lead: bool },
+}
+
+/// Which folds the user opened, by lead.
+type Unfolded = HashSet<(String, Fold)>;
+
+impl std::hash::Hash for Fold {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (*self as u8).hash(state);
+    }
+}
+
+/// The start of each agent's name, long enough to tell the agents apart ("Cl", "Co", "A").
+fn agent_letters(agents: &[AgentInfo]) -> BTreeMap<String, String> {
+    let start = |name: &str, n: usize| {
+        let mut letters: String = name.chars().filter(|c| c.is_alphanumeric()).take(n).collect();
+        if let Some(first) = letters.chars().next() {
+            letters.replace_range(..first.len_utf8(), &first.to_uppercase().to_string());
+        }
+        letters
+    };
+    let letters = agents.iter().map(|agent| {
+        let shared = agents.iter().any(|other| other.id != agent.id && start(&other.name, 1) == start(&agent.name, 1));
+        (agent.id.clone(), start(&agent.name, if shared { 2 } else { 1 }))
+    });
+    letters.collect()
+}
+
+/// The lead's record of a task conversation.
+fn task_of<'a>(lead: &'a Session, child: &Session) -> Option<&'a Value> {
+    let id = child.extra.get("parent")?.get("taskId")?;
+    lead.extra.get("tasks")?.as_array()?.iter().find(|task| task.get("id") == Some(id))
+}
+
+struct TaskView {
+    tip: String,
+    tone: Tone,
+    in_play: bool,
+}
+
+/// Follows `taskTone`, `taskLabel` and `splitTasks` of the React app.
+fn task_view(lead: &Session, child: &Session, waiting: bool) -> TaskView {
+    let task = task_of(lead, child);
+    let text = |key: &str| task.and_then(|task| task.get(key)).and_then(Value::as_str).unwrap_or_default();
+    let count = |key: &str| task.and_then(|task| task.get(key)).and_then(Value::as_array).map_or(0, Vec::len);
+    let (status, merge) = (text("status"), text("mergeState"));
+    let running = task.is_some() && !matches!(status, "done" | "failed" | "cancelled");
+    let isolated = task.and_then(|task| task.get("isolated")).and_then(Value::as_bool).unwrap_or(false);
+    let reviewable =
+        isolated && count("changes") > 0 && (merge == "pending" || (merge == "conflict" && count("merged") > 0));
+    let tone = match status {
+        _ if waiting => Tone::Wait,
+        "running" | "starting" => Tone::Run,
+        _ if child.busy => Tone::Run,
+        "done" => Tone::Done,
+        "failed" => Tone::Fail,
+        _ => Tone::Idle,
+    };
+    let label = match status {
+        _ if waiting => "응답 대기",
+        _ if !running && merge == "pending" => "병합 대기",
+        "queued" => "대기열",
+        "starting" => "시작 중",
+        "waiting_lock" => "대기",
+        "running" => "실행 중",
+        "done" => "완료",
+        "failed" => "실패",
+        "cancelled" => "중단됨",
+        _ => "",
+    };
+    let tip = if label.is_empty() { child.title.clone() } else { format!("{} · {label}", child.title) };
+    TaskView { tip, tone, in_play: waiting || child.busy || running || reviewable }
+}
+
+/// The selected folder's conversations, newest first, each lead followed by its tasks.
+fn rows(state: &AppState, shown: Option<&str>, unfolded: &Unfolded) -> Vec<Row> {
+    let Some(folder) = state.workspace.as_deref() else { return Vec::new() };
+    let waiting = waiting_keys(state);
+    let letters = agent_letters(&state.agents);
+    let lead_of = |s: &Session| parent_key(s).and_then(|key| state.session(key)).is_some();
+    let mut chats: Vec<_> = state.sessions.iter().filter(|s| s.cwd == folder && !s.draft && !lead_of(s)).collect();
+    chats.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+
+    let mut rows = Vec::new();
+    for chat in chats {
+        let lead = chat.extra.get("lead").is_some_and(|lead| !lead.is_null());
+        rows.push(Row::Chat {
+            key: chat.key.clone(),
+            tip: if lead { format!("{} · 총괄", chat.title) } else { chat.title.clone() },
+            letters: letters.get(&chat.agent_id).cloned().unwrap_or_default(),
+            lead,
+            active: shown == Some(&chat.key),
+            badge: if waiting.contains(&chat.key) { Some(Tone::Wait) } else { chat.busy.then_some(Tone::Run) },
+        });
+
+        let mut tasks: Vec<_> = state.sessions.iter().filter(|s| parent_key(s) == Some(&chat.key)).collect();
+        tasks.sort_by_key(|s| s.created_at);
+        let tasks = tasks.into_iter().map(|s| (s, task_view(chat, s, waiting.contains(&s.key))));
+        let (active, finished): (Vec<_>, Vec<_>) = tasks.partition(|(_, view)| view.in_play);
+        let row = |(s, view): &(&Session, TaskView), finished| Row::Task {
+            key: s.key.clone(),
+            tip: view.tip.clone(),
+            tone: view.tone,
+            active: shown == Some(&s.key),
+            finished,
+        };
+        rows.extend(active.iter().map(|task| row(task, false)));
+        if finished.is_empty() {
+            continue;
+        }
+
+        let holds_shown = |tasks: &[(&Session, TaskView)]| tasks.iter().any(|(s, _)| shown == Some(&s.key));
+        let is_unfolded = |fold| unfolded.contains(&(chat.key.clone(), fold));
+        let back_to_lead = holds_shown(&finished);
+        let open = is_unfolded(Fold::Done) || back_to_lead;
+        let verb = if open { "접기" } else { "펼치기" };
+        let tip = format!("완료된 작업 {}개 {verb}", finished.len());
+        rows.push(Row::Toggle { lead: chat.key.clone(), fold: Fold::Done, tip, open, back_to_lead });
+        if !open {
+            continue;
+        }
+        let older = finished.len().saturating_sub(RECENT_DONE);
+        let back_to_lead = holds_shown(&finished[..older]);
+        let open = is_unfolded(Fold::Older) || back_to_lead;
+        rows.extend(finished[if open { 0 } else { older }..].iter().map(|task| row(task, true)));
+        if older > 0 {
+            let tip = if open { "이전 작업 접기".to_owned() } else { format!("이전 작업 {older}개 더 보기") };
+            rows.push(Row::Toggle { lead: chat.key.clone(), fold: Fold::Older, tip, open, back_to_lead });
+        }
+    }
+    rows
+}
+
+pub struct Rail {
+    frame: Entity<Frame>,
+    rows: Vec<Row>,
+    has_folder: bool,
+    /// A conversation in another folder waits for an answer.
+    others_wait: bool,
+    unfolded: Unfolded,
+    /// The row under the pointer, whose name is shown beside it.
+    hovered: Option<usize>,
+    #[cfg(test)]
+    pub renders: usize,
+    _subscription: Subscription,
+}
+
+impl Rail {
+    pub fn new(frame: Entity<Frame>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe(&frame, |this, _, cx| this.refresh(cx));
+        let mut this = Self {
+            frame,
+            rows: Vec::new(),
+            has_folder: false,
+            others_wait: false,
+            unfolded: Unfolded::new(),
+            hovered: None,
+            #[cfg(test)]
+            renders: 0,
+            _subscription: subscription,
+        };
+        this.refresh(cx);
+        this
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let frame = self.frame.read(cx);
+        let state = &frame.store.read(cx).state;
+        let rows = rows(state, frame.tabs.shown(state), &self.unfolded);
+        let has_folder = state.workspace.is_some();
+        let others = state.workspaces.iter().filter(|path| state.workspace.as_ref() != Some(path));
+        let others_wait = others.into_iter().any(|path| folder_waits(path, state));
+        if (&rows, has_folder, others_wait) != (&self.rows, self.has_folder, self.others_wait) {
+            if rows.len() != self.rows.len() {
+                self.hovered = None;
+            }
+            (self.rows, self.has_folder, self.others_wait) = (rows, has_folder, others_wait);
+            cx.notify();
+        }
+    }
+
+    fn toggle(&mut self, lead: &str, fold: Fold, open: bool, back_to_lead: bool, cx: &mut Context<Self>) {
+        let entry = (lead.to_owned(), fold);
+        if open {
+            self.unfolded.remove(&entry);
+            if back_to_lead {
+                self.frame.update(cx, |frame, cx| frame.open(lead, cx));
+            }
+        } else {
+            self.unfolded.insert(entry);
+        }
+        self.refresh(cx);
+    }
+
+    fn row(&self, at: usize, row: &Row, cx: &mut Context<Self>) -> AnyElement {
+        let t = tokens(cx);
+        let base = |height: f32, tip: &str| {
+            div()
+                .id(("row", at))
+                .aria_label(tip.to_owned())
+                .relative()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .w(px(30.))
+                .h(px(height))
+                .cursor_pointer()
+                .hover(|style| style.bg(t.hover))
+                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                    if *over || this.hovered == Some(at) {
+                        this.hovered = over.then_some(at);
+                        cx.notify();
+                    }
+                }))
+                // A menu or another conversation follows; the name would only be in the way.
+                .on_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                    this.hovered = None;
+                    cx.notify();
+                }))
+                .when(self.hovered == Some(at), |d| d.child(row_name(tip, t)))
+        };
+        let open = |key: &str| {
+            let (frame, key) = (self.frame.clone(), key.to_owned());
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| frame.update(cx, |frame, cx| frame.open(&key, cx))
+        };
+        match row {
+            Row::Chat { key, tip, letters, lead, active, badge } => {
+                let (frame, delete_key) = (self.frame.clone(), key.clone());
+                let selector = format!("chat-{key}");
+                base(28., tip)
+                    .debug_selector(move || selector)
+                    .rounded(px(8.))
+                    .when(*active, |d| d.bg(t.surface_3))
+                    .on_click(open(key))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(20.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(if *lead { t.brand } else { t.border })
+                            .bg(t.surface_2)
+                            .text_size(px(10.))
+                            .line_height(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(match (*lead, *active) {
+                                (true, _) => t.brand,
+                                (_, true) => t.text,
+                                _ => t.text_2,
+                            })
+                            .child(letters.clone()),
+                    )
+                    .children(badge.map(|tone| mark(tone, t).top(px(1.)).right(px(1.))))
+                    .context_menu(move |menu, _, _| {
+                        let (frame, key) = (frame.clone(), delete_key.clone());
+                        menu.item(PopupMenuItem::new("대화 삭제…").danger().on_click(move |_, window, cx| {
+                            confirm_delete(&frame, key.clone(), window, cx);
+                        }))
+                    })
+                    .occlude(true)
+                    .into_any_element()
+            }
+            Row::Task { key, tip, tone, active, finished } => base(18., tip)
+                .rounded(px(6.))
+                .when(*active, |d| d.bg(t.hover))
+                .on_click(open(key))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(13.))
+                        .rounded_full()
+                        .when(*finished, |d| d.opacity(0.45))
+                        .when(*tone == Tone::Run, |d| d.bg(t.accent_soft))
+                        .child(div().size(px(7.)).rounded_full().bg(tone_color(*tone, t))),
+                )
+                .into_any_element(),
+            Row::Toggle { lead, fold, tip, open, back_to_lead } => {
+                let icon = match (fold, open) {
+                    (Fold::Older, _) => IconName::Ellipsis,
+                    (Fold::Done, true) => IconName::ChevronUp,
+                    (Fold::Done, false) => IconName::ChevronDown,
+                };
+                let (lead, fold, open, back_to_lead) = (lead.clone(), *fold, *open, *back_to_lead);
+                base(16., tip)
+                    .rounded(px(6.))
+                    .text_color(t.muted)
+                    .aria_expanded(open)
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(&lead, fold, open, back_to_lead, cx)))
+                    .child(Icon::new(icon).size(px(13.)))
+                    .into_any_element()
+            }
+        }
+    }
+}
+
+fn tone_color(tone: Tone, t: Tokens) -> Rgba {
+    match tone {
+        Tone::Run => t.accent,
+        Tone::Wait => t.warn,
+        Tone::Done => t.ok,
+        Tone::Fail => t.danger,
+        Tone::Idle => t.muted,
+    }
+}
+
+/// The dot in a button's corner, set off by a ring in the bar's colour.
+fn mark(tone: Tone, t: Tokens) -> Div {
+    div().absolute().size(px(8.)).rounded_full().border_2().border_color(t.bg).bg(tone_color(tone, t))
+}
+
+/// The name of a row, right of it and above everything else: the bar scrolls and would clip it.
+fn row_name(text: &str, t: Tokens) -> impl IntoElement {
+    let name = div()
+        .max_w(px(320.))
+        .px(px(9.))
+        .py(px(5.))
+        .border_1()
+        .border_color(t.border)
+        .rounded(px(8.))
+        .bg(t.surface)
+        .shadow_md()
+        .text_size(px(12.5))
+        .line_height(relative(1.4))
+        .text_color(t.text)
+        .whitespace_nowrap()
+        .truncate()
+        .child(text.to_owned());
+    div().absolute().left(px(38.)).top_0().h_full().flex().items_center().child(deferred(name))
+}
+
+impl Render for Rail {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
+        let t = tokens(cx);
+        let (folders, new_chat, agents) = (self.frame.clone(), self.frame.clone(), self.frame.clone());
+        let folder_button = icon_button("folders", IconName::Folder, 18., 34., cx)
+            .relative()
+            .rounded(px(9.))
+            .cursor_pointer()
+            .named("폴더")
+            .when(self.others_wait, |d| d.child(mark(Tone::Wait, t).top(px(4.)).right(px(4.))))
+            .dropdown_menu(move |menu, window, cx| folder_menu(&folders, menu.min_w(px(220.)), window, cx));
+        let new_button = icon_button("new-chat", IconName::SquarePen, 18., 34., cx)
+            .rounded(px(9.))
+            .cursor_pointer()
+            .named("새 대화 (오른쪽 클릭: 에이전트 고르기)")
+            .on_click(move |_, _, cx| new_chat.update(cx, |frame, cx| frame.new_chat(None, cx)))
+            .context_menu(move |menu, _, cx| agent_menu(&agents, menu, cx))
+            .occlude(true);
+        let rows: Vec<_> = self.rows.iter().enumerate().map(|(at, row)| self.row(at, row, cx)).collect();
+        let column = || div().flex().flex_col().items_center();
+        column()
+            .size_full()
+            .pt(px(2.))
+            .pb(px(6.))
+            .child(column().flex_none().gap(px(4.)).child(folder_button).child(new_button))
+            .when(self.has_folder, |d| {
+                d.child(div().flex_none().w(px(24.)).h(px(1.)).my(px(6.)).bg(t.border)).child(
+                    column()
+                        .id("chats")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .pt(px(4.))
+                        .pb(px(2.))
+                        .gap(px(2.))
+                        .overflow_y_scroll()
+                        .children(rows),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell_demo::{agent, sample, session};
+    use serde_json::json;
+    use std::prelude::v1::test;
+
+    fn names(rows: &[Row]) -> Vec<String> {
+        let name = |row: &Row| match row {
+            Row::Chat { key, .. } => key.clone(),
+            Row::Task { key, .. } => format!("  {key}"),
+            Row::Toggle { open, .. } => format!("  {}", if *open { "-" } else { "+" }),
+        };
+        rows.iter().map(name).collect()
+    }
+
+    #[test]
+    fn newest_first_with_tasks_below_their_lead() {
+        let state = sample();
+        let shown = rows(&state, Some("codex:2"), &Unfolded::new());
+        assert_eq!(
+            names(&shown)[..7],
+            ["claude:1", "  antigravity:t2", "  codex:t1", "  +", "codex:2", "antigravity:3", "claude:4"]
+        );
+        let badges = shown.iter().filter_map(|row| match row {
+            Row::Chat { badge: Some(tone), active, .. } => Some((*tone, *active)),
+            _ => None,
+        });
+        assert_eq!(badges.collect::<Vec<_>>(), [(Tone::Run, false), (Tone::Run, true), (Tone::Wait, false)]);
+        assert!(matches!(&shown[1], Row::Task { tip, tone: Tone::Done, .. } if tip == "색 토큰 옮기기 · 병합 대기"));
+        assert!(matches!(&shown[2], Row::Task { tip, tone: Tone::Run, .. } if tip == "제목 표시줄 만들기 · 실행 중"));
+    }
+
+    #[test]
+    fn drafts_and_other_folders_are_left_out_and_lone_tasks_stand_alone() {
+        let mut state = AppState::new();
+        state.workspace = Some("/a".into());
+        let mut lone = session("c:task", "/a", 5);
+        lone.extra.insert("parent".into(), json!({ "key": "c:gone" }));
+        let draft = Session { draft: true, ..session("c:draft", "/a", 9) };
+        state.sessions = vec![session("c:1", "/a", 1), lone, draft, session("c:2", "/b", 8)];
+        assert_eq!(names(&rows(&state, None, &Unfolded::new())), ["c:task", "c:1"]);
+        state.workspace = None;
+        assert!(rows(&state, None, &Unfolded::new()).is_empty());
+    }
+
+    #[test]
+    fn finished_tasks_fold_and_the_shown_one_stays_visible() {
+        let mut state = AppState::new();
+        state.workspace = Some("/a".into());
+        state.sessions = vec![session("c:lead", "/a", 100)];
+        for i in 0..12 {
+            let mut task = session(&format!("c:{i}"), "/tmp", i);
+            task.extra.insert("parent".into(), json!({ "key": "c:lead" }));
+            state.sessions.push(task);
+        }
+        let count = |shown: Option<&str>, unfolded: &[Fold]| {
+            let unfolded = unfolded.iter().map(|fold| ("c:lead".to_owned(), *fold)).collect();
+            let rows = rows(&state, shown, &unfolded);
+            let tasks = rows.iter().filter(|row| matches!(row, Row::Task { .. })).count();
+            (tasks, rows.len() - tasks - 1)
+        };
+        assert_eq!(count(None, &[]), (0, 1));
+        assert_eq!(count(None, &[Fold::Done]), (10, 2));
+        assert_eq!(count(None, &[Fold::Done, Fold::Older]), (12, 2));
+        assert_eq!(count(Some("c:11"), &[]), (10, 2));
+        assert_eq!(count(Some("c:0"), &[]), (12, 2));
+    }
+
+    #[test]
+    fn agents_with_the_same_initial_get_two_letters() {
+        let agents = [agent("claude", "Claude Code", true), agent("codex", "codex", true), agent("dsh", "deepSeek", true)];
+        let letters = agent_letters(&agents);
+        assert_eq!((letters["claude"].as_str(), letters["codex"].as_str(), letters["dsh"].as_str()), ("Cl", "Co", "D"));
+    }
+}

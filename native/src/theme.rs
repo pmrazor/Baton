@@ -1,21 +1,36 @@
 //! Baton's colour tokens (`src/styles.css`) applied to the gpui-component theme.
 
 use gpui::{App, Hsla, Rgba, Window, px, rgb, rgba};
-use gpui_component::Theme;
+use gpui_component::{ActiveTheme as _, Theme};
 
-struct Tokens {
-    bg: Rgba,
-    sidebar: Rgba,
-    surface: Rgba,
-    surface_2: Rgba,
-    hover: Rgba,
-    border: Rgba,
-    text: Rgba,
-    muted: Rgba,
-    accent: Rgba,
-    selection: Rgba,
-    danger: Rgba,
-    code_bg: Rgba,
+/// The tokens as they are in the CSS; `apply` maps the ones gpui-component has a name for.
+#[derive(Clone, Copy)]
+pub struct Tokens {
+    pub bg: Rgba,
+    pub sidebar: Rgba,
+    pub surface: Rgba,
+    pub surface_2: Rgba,
+    pub surface_3: Rgba,
+    pub hover: Rgba,
+    pub border: Rgba,
+    pub text: Rgba,
+    pub text_2: Rgba,
+    pub muted: Rgba,
+    pub accent: Rgba,
+    pub accent_soft: Rgba,
+    pub accent_hover: Rgba,
+    pub on_accent: Rgba,
+    pub brand: Rgba,
+    pub selection: Rgba,
+    pub danger: Rgba,
+    pub ok: Rgba,
+    pub warn: Rgba,
+    pub code_bg: Rgba,
+}
+
+/// The tokens of the theme in use.
+pub fn tokens(cx: &App) -> Tokens {
+    if cx.theme().is_dark() { dark() } else { light() }
 }
 
 fn light() -> Tokens {
@@ -24,13 +39,21 @@ fn light() -> Tokens {
         sidebar: rgb(0xf6f6f5),
         surface: rgb(0xffffff),
         surface_2: rgb(0xf1f1f0),
+        surface_3: rgb(0xe9e9e7),
         hover: rgba(0x0000000d),
         border: rgb(0xe4e4e2),
         text: rgb(0x1d1d1f),
+        text_2: rgb(0x3c3c40),
         muted: rgb(0x86868b),
         accent: rgb(0x2f6fed),
+        accent_soft: rgba(0x2f6fed1a),
+        accent_hover: rgb(0x2962d1),
+        on_accent: rgb(0xffffff),
+        brand: rgb(0x5a48d0),
         selection: rgba(0x2f6fed33),
         danger: rgb(0xd93f3a),
+        ok: rgb(0x2e9b5a),
+        warn: rgb(0xc98a12),
         code_bg: rgb(0xf4f4f3),
     }
 }
@@ -41,13 +64,21 @@ fn dark() -> Tokens {
         sidebar: rgb(0x232323),
         surface: rgb(0x262626),
         surface_2: rgb(0x2c2c2c),
+        surface_3: rgb(0x363636),
         hover: rgba(0xffffff0f),
         border: rgb(0x333333),
         text: rgb(0xececec),
+        text_2: rgb(0xcfcfcf),
         muted: rgb(0x8e8e8e),
         accent: rgb(0x4f8cff),
+        accent_soft: rgba(0x4f8cff24),
+        accent_hover: rgb(0x467be0),
+        on_accent: rgb(0xffffff),
+        brand: rgb(0x8f80f5),
         selection: rgba(0x4f8cff44),
         danger: rgb(0xf0625d),
+        ok: rgb(0x4cc27f),
+        warn: rgb(0xe0a83a),
         code_bg: rgb(0x212121),
     }
 }
@@ -83,7 +114,16 @@ pub fn apply(window: &mut Window, cx: &mut App) {
         theme.ring = c(t.accent);
         theme.selection = c(t.selection);
         theme.danger = c(t.danger);
+        theme.primary = c(t.accent);
+        theme.primary_hover = c(t.accent_hover);
+        theme.primary_active = c(t.accent_hover);
+        theme.primary_foreground = c(t.on_accent);
+        theme.button_primary = c(t.accent);
+        theme.button_primary_hover = c(t.accent_hover);
+        theme.button_primary_active = c(t.accent_hover);
+        theme.button_primary_foreground = c(t.on_accent);
         theme.table_head = c(t.surface_2);
+        theme.table_head_foreground = c(t.text_2);
         // The gutter paints this colour from the syntax theme rather than from the UI theme.
         std::sync::Arc::make_mut(&mut theme.highlight_theme).style.editor_background = Some(c(t.bg));
     });

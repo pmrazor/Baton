@@ -32,7 +32,7 @@ pub mod worktree;
 
 use std::sync::Arc;
 
-pub use context::{Core, Dirs, EventSink};
+pub use context::{Core, Dirs, EventSink, Options};
 
 use hub::Hub;
 use orchestra::Orchestra;
@@ -51,9 +51,12 @@ pub fn start(
     version: &str,
     sink: Arc<dyn EventSink>,
     handle: tokio::runtime::Handle,
+    options: Options,
 ) -> std::io::Result<Core> {
-    legacy::migrate(&dirs.config, &dirs.data);
-    let core = Core::new(dirs, version, sink, handle);
+    if options.migrate_legacy {
+        legacy::migrate(&dirs.config, &dirs.data);
+    }
+    let core = Core::new(dirs, version, sink, handle, options);
     let dir = core.config_dir();
     let defs = agents::load_or_init(dir).unwrap_or_else(|e| {
         eprintln!("agents.json 로드 실패, 기본값 사용: {e}");
@@ -93,7 +96,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let dirs = Dirs { config: root.join("config"), data: root.join("data") };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let core = start(dirs, "9.8.7", Arc::<Recorder>::default(), rt.handle().clone()).unwrap();
+        let core = start(dirs, "9.8.7", Arc::<Recorder>::default(), rt.handle().clone(), Options::default()).unwrap();
 
         assert!(core.config_dir().join("agents.json").is_file());
         assert!(core.try_state::<Hub>().is_some());
@@ -115,6 +118,46 @@ mod tests {
             serde_json::from_slice(&response.bytes().await.unwrap()).unwrap()
         });
         assert_eq!(answer["result"]["serverInfo"]["version"], "9.8.7");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn start_with_migrate_legacy_false_skips_agenthub_copy() {
+        let root = std::env::temp_dir().join(format!("baton-start-no-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let legacy_dir = root.join("app.agenthub.desktop");
+        std::fs::create_dir_all(legacy_dir.join("sessions")).unwrap();
+        std::fs::write(legacy_dir.join("agents.json"), r#"[{"id":"legacy-marker"}]"#).unwrap();
+        std::fs::write(legacy_dir.join("sessions/old.json"), r#"{"key":"claude:old"}"#).unwrap();
+
+        let app_dir = root.join("app.baton.native");
+        let dirs = Dirs { config: app_dir.clone(), data: app_dir.clone() };
+        let options = Options { migrate_legacy: false, sessions_dir: "native-sessions" };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let core = start(dirs, "0.1.0", Arc::<Recorder>::default(), rt.handle().clone(), options).unwrap();
+
+        assert_eq!(core.options(), options);
+        assert!(!app_dir.join("sessions").exists());
+        let agents_text = std::fs::read_to_string(app_dir.join("agents.json")).unwrap();
+        assert!(!agents_text.contains("legacy-marker"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn start_with_default_options_migrates_agenthub() {
+        let root = std::env::temp_dir().join(format!("baton-start-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let legacy_dir = root.join("app.agenthub.desktop");
+        std::fs::create_dir_all(legacy_dir.join("sessions")).unwrap();
+        std::fs::write(legacy_dir.join("sessions/old.json"), r#"{"key":"claude:old"}"#).unwrap();
+
+        let app_dir = root.join("app.baton.desktop");
+        let dirs = Dirs { config: app_dir.clone(), data: app_dir.clone() };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let core = start(dirs, "0.1.0", Arc::<Recorder>::default(), rt.handle().clone(), Options::default()).unwrap();
+
+        assert_eq!(core.options(), Options::default());
+        assert!(app_dir.join("sessions/old.json").is_file());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

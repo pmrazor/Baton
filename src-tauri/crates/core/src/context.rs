@@ -29,6 +29,22 @@ pub struct Dirs {
     pub data: PathBuf,
 }
 
+/// Behaviour switches passed to [`crate::start`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options {
+    /// Copy old "Agent Hub" data on start and move `<data>/sessions` into
+    /// workspaces when loading history.
+    pub migrate_legacy: bool,
+    /// Subfolder under `<workspace>/.baton/` where chat transcripts live.
+    pub sessions_dir: &'static str,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { migrate_legacy: true, sessions_dir: "sessions" }
+    }
+}
+
 /// Cheap to clone; every clone is the same context.
 ///
 /// The crate's `async` functions use tokio directly, so drive them on this
@@ -43,14 +59,28 @@ struct Inner {
     version: String,
     sink: Arc<dyn EventSink>,
     handle: Handle,
+    options: Options,
     state: RwLock<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
 }
 
 impl Core {
     /// A context with no state yet. `version` is the hosting app's.
-    pub fn new(dirs: Dirs, version: impl Into<String>, sink: Arc<dyn EventSink>, handle: Handle) -> Self {
+    pub fn new(
+        dirs: Dirs,
+        version: impl Into<String>,
+        sink: Arc<dyn EventSink>,
+        handle: Handle,
+        options: Options,
+    ) -> Self {
         Self {
-            inner: Arc::new(Inner { dirs, version: version.into(), sink, handle, state: Default::default() }),
+            inner: Arc::new(Inner {
+                dirs,
+                version: version.into(),
+                sink,
+                handle,
+                options,
+                state: Default::default(),
+            }),
         }
     }
 
@@ -65,6 +95,11 @@ impl Core {
     /// The hosting app's version.
     pub fn version(&self) -> &str {
         &self.inner.version
+    }
+
+    /// Behaviour switches the backend was started with.
+    pub fn options(&self) -> Options {
+        self.inner.options
     }
 
     /// Send an event to the front end. Fails only if `payload` can't be JSON.
@@ -134,7 +169,7 @@ pub(crate) mod tests {
 
     fn core(sink: Arc<Recorder>, handle: Handle) -> Core {
         let dirs = Dirs { config: "config".into(), data: "data".into() };
-        Core::new(dirs, "1.2.3", sink, handle)
+        Core::new(dirs, "1.2.3", sink, handle, Options::default())
     }
 
     fn runtime() -> tokio::runtime::Runtime {

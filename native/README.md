@@ -1,18 +1,25 @@
-# baton-native — GPUI 시제품
+# baton-native — Baton의 GPUI 앱 (개발 중)
 
-Baton 화면을 GPUI로 옮길지 정하려고 만든 작은 시제품이에요. 왼쪽은 대화, 오른쪽은 코드 편집기예요. 제품이 아니고, 에이전트와 연결돼 있지 않으며, 파일을 저장하지 않아요. `src-tauri`·`src`와는 완전히 분리된 cargo 워크스페이스예요.
+Baton 화면을 GPUI로 옮기는 앱이에요. 백엔드는 Tauri 앱과 같은 `baton-core`를 써요. 아직 배포하지 않아요. 지금은 1단계(실제 대화)까지 돼요.
+
+Tauri 앱의 데이터는 건드리지 않아요. 설정은 `app.baton.native` 폴더에, 대화는 `<작업 폴더>/.baton/native-sessions/`에 따로 저장해요.
 
 ## 실행
 
 ```sh
 cd native
 export CARGO_TARGET_DIR=/tmp/baton-native-target
-cargo run --release -- --session <대화.json> --file <소스 파일>
+cargo run --release                                                          # 앱
+BATON_NATIVE_HOME=$(mktemp -d) cargo run --release                           # 시험용: 설정까지 임시 폴더에
+BATON_NATIVE_HOME=$(mktemp -d) cargo run --release -- --demo                 # 에이전트 없이 예시 데이터로
+cargo run --release -- --session <대화.json> --file <소스 파일>              # 저장된 대화를 읽기 전용으로
 cargo run --release -- --session <대화.json> --file <소스 파일> --bench        # 스트리밍 측정
 cargo run --release -- --session <대화.json> --file <소스 파일> --bench-type   # 스트리밍 + 편집기 입력 측정
 cargo run --release -- --session <대화.json> --file <소스 파일> --bench-scroll # 스트리밍 + 대화 스크롤 측정
-cargo test --locked && cargo clippy --locked --all-targets
+cargo test --locked --workspace && cargo clippy --locked --workspace --all-targets
 ```
+
+`--features snapshot`으로 빌드하고 `BATON_NATIVE_SCRIPT=<대본 파일>`을 주면 창을 대본대로 조작하고 그림으로 저장해요(macOS, 단계 목록은 `src/dev_script.rs`).
 
 대화 파일은 `<작업 폴더>/.baton/sessions/*.json`이에요. 측정은 10초쯤 걸리고 스스로 끝나요. 그동안 창이 앞에 보여야 해요(비활성 창은 GPUI가 약 30fps로 낮춰요. 결과 줄의 `active`로 확인해요).
 
@@ -24,7 +31,7 @@ cargo test --locked && cargo clippy --locked --all-targets
 - 모든 의존성은 2026-12-09 이전에 나온 버전이에요. 잠금 파일은 이렇게 만들었어요:
   `RUSTC_BOOTSTRAP=1 cargo generate-lockfile -Zunstable-options --publish-time 2026-12-09T00:00:00Z`
 
-## 측정 결과
+## 측정 결과 (1단계 이전 시제품)
 
 2026-12-23, M1 Pro 16GB, 120Hz 외장 화면 2대, `--release`, 약 7MB 대화, 다른 앱도 켜 둔 상태. 같은 날 다시 잰 `0.8.0`을 비교로 넣었어요.
 
@@ -79,15 +86,14 @@ cargo test --locked && cargo clippy --locked --all-targets
 
 ## 되는 것
 
-- 대화: 턴 묶기, 접히는 "작업 과정", 마크다운(표·목록·링크·코드 강조), 가상 목록, 맨 아래 따라가기와 위로 올리면 멈추기, 글 선택.
-- 입력창: 여러 줄, Enter 보내기, Shift+Enter 줄바꿈, 보내면 가짜 답변이 흘러나와요.
-- 편집기: 줄 번호, 구문 강조, 접기, 실행 취소/다시 실행. 찾기 창(⌘F)은 열리고 입력도 되지만, 결과 사이를 오가는 것까지는 확인하지 못했어요.
-- 시스템 라이트/다크를 따라가요.
+- 실제 에이전트와 대화: 새 대화, 이어 붙이기, 스트리밍, 중단, 작업 중에 보낸 메시지 대기열, 권한·질문 카드, 모델·모드 선택, 자동 저장. Claude로 확인했고 다른 에이전트는 아직이에요.
+- 대화 화면: 접히는 "작업 과정", 도구 내용 펼치기, 마크다운(표·목록·링크·코드 강조), 가상 목록, 맨 아래 따라가기, 글 선택.
+- 창: 제목 줄, 왼쪽 바, 폴더별 대화 탭, 뒤로/앞으로, 라이트/다크.
 
 ## 안 되거나 모자란 것
 
+- 아직 없음: 로그인, 파일 첨부, 터미널, 에이전트 모드, 파일 트리·편집기·Git, 설정, Tauri 앱의 대화 불러오기.
 - 한글 입력은 macOS 두벌식만 확인했어요. 앱 안에서 만든 키 이벤트를 실제 입력기에 보내 조합, 조합 중 지우기, 조합 중 Enter를 봤어요(편집기는 0.13.0에서, 입력창은 0.8.0에서). 편집기에서는 조합 중 Enter를 눌러도 글자가 남고 줄바꿈이 한 번만 들어가요. 사람이 직접 빠르게 치는 것, 한자 변환, 다른 입력기, Windows·Linux는 확인하지 못했어요.
 - 대화 스크롤 막대는 아직 그리지 않은 줄의 높이를 몰라서, 위로 올리면 크기와 위치가 바뀌어요.
 - 컴포넌트에 한국어 번역이 없어서 찾기 창과 오른쪽 클릭 메뉴가 영어예요.
-- 도구 내용 펼치기, 첨부, 권한·질문 카드, 저장은 없어요.
-- Windows와 Linux에서는 빌드도 실행도 해 보지 않았어요.
+- Windows와 Linux에서는 빌드도 실행도 해 보지 않았어요. GitHub Actions의 `Native Test Build`를 직접 실행하면 시험용 파일이 나와요.

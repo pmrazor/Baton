@@ -930,6 +930,7 @@ pub(crate) mod tests {
         std::fs::write(edited.path.join("a.txt"), "one\ntask edit\n").unwrap();
         std::fs::write(edited.path.join("new.txt"), "from task\n").unwrap();
         let untouched = create(&repo, &old_run, "old1-2").unwrap();
+        old_lock.unlock().unwrap();
         drop(old_lock);
         // Another window that is still running.
         let (live_run, _live_lock) = claim_run_dir(&wts, "live").unwrap();
@@ -979,6 +980,8 @@ pub(crate) mod tests {
         let (run, lock) = claim_run_dir(&wts, "r1").unwrap();
         let sb = create(&repo, &run, "r1-1").unwrap();
         std::fs::write(sb.path.join("a.txt"), "edit\n").unwrap();
+        // Not just dropped: a child another test is spawning may briefly hold a copy of the file.
+        lock.unlock().unwrap();
         drop(lock);
         std::fs::remove_dir_all(&repo).unwrap();
 
