@@ -438,3 +438,11 @@ export interface MigrateSummary {
   backupDir: string;
   notes: string[];
 }
+
+/** An entry of "최근 폴더 열기". */
+export interface RecentFolderItem {
+  path: string;
+  label: string;
+  /** False while the folder can't be found. */
+  enabled: boolean;
+}

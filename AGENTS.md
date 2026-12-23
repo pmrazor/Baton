@@ -17,7 +17,7 @@ Backend `src-tauri/` is a cargo workspace (`Cargo.lock` and `target` live there)
     (`appimage` / `package` (deb/rpm/pacman) / `bundle` (macOS/Windows) for the updater); `commands/attachments.rs` owns the
     asset-protocol preview scope and opening files.
   - `external_links.rs` — creates the main window (config has `create: false`, also in `tauri.windows.conf.json`) with navigation/new-window guards: app content loads, web/mailto/tel links open in the system browser, everything else is blocked.
-  - `app_menu.rs` — macOS-only (`#[cfg(target_os = "macos")]`) menu bar built from `tauri::menu::Menu::default`; prepends "새 대화" and "폴더 열기…" (`Cmd+O`) + separator to the `File` submenu and emits `app-menu` with frontend command ids (`chat.new`, `workspace.add`).
+  - `app_menu.rs` — macOS-only (`#[cfg(target_os = "macos")]`) menu bar built from `tauri::menu::Menu::default`; prepends "새 대화", "폴더 열기…" (`Cmd+O`), the "최근 폴더 열기" submenu + separator to the `File` submenu and emits `app-menu` with frontend command ids (`chat.new`, `workspace.add`, `workspace.recent:<path>`, `workspace.clearRecent`). The submenu is kept in managed state; command `set_recent_folders` (`commands/window.rs`) replaces its items.
   - `traffic_lights.rs` — macOS-only: places the traffic lights per UI mode (simple: `trafficLightPosition` from the config, pro: `PRO`) and again whenever AppKit lays the title bar out; the window is built without a position because tao/wry would keep re-applying it. Command `set_pro_title_bar` (`commands/window.rs`), called from `App.tsx`.
   - `examples/` — `acp_smoke`, `usage_probe` (terminal probes, built on core).
 - `baton-core` (lib `baton_core`, `src-tauri/crates/core/src/`) — the backend, shared with a future native front end.
@@ -72,11 +72,11 @@ Frontend `src/`:
 - `mcp/` — shared MCP servers UI: `api.ts` (invoke wrappers), `helpers.ts` (validation, JSON/TOML import, checks).
 - `commands/` — command center helpers: `registry.ts` (command registry + recent ordering), `fuzzy.ts` (fuzzy scoring/ranking), `conversationSearch.ts` (past conversation content search).
 - `openExternal.ts` — `openExternal(url)`: http/https check + system browser, logs failures.
-- Small modules: `composerBus.ts` (attach/insert into composer), `notify.ts` (desktop notifications, coalescing queue),
+- Small modules: `recentFolders.ts` ("최근 폴더 열기": list, labels, `baton.recentFolders`), `composerBus.ts` (attach/insert into composer), `notify.ts` (desktop notifications, coalescing queue),
   `concurrency.ts` (other conversations working in the same folder), `handoff.ts` (lead handoff memo), `usage.ts` (quota extraction per agent
   family), `codeNav.ts`, `chatNav.ts`, `platform.ts`, `update.ts` (updater; `updateMode`: package installs only notify and link the release); `styles.css` (tokens) and `scrollbars.css`.
 - `components/` — `ChatView`, `Composer`, `Messages`, `Turn`, `TaskCard`, `Sidebar`, `SettingsModal`, `TeamsPanel`,
-  `UsagePanel`, `QuestionCard` (agent questions; pure schema/answer helpers in `questionForm.ts`; a withdrawn async Codex question stays as a "late" card answered by a chat message), `ExtensionsPanel`, `AppearancePanel` (Settings → 화면 UI mode & theme pickers), `McpPanel`, `MigratePanel` (Settings → 대화 이전, orphan list + `RELOAD_SESSIONS_EVENT`), `MigrateBanner` (chat banner offering the move), `NotificationsPanel`, `GuideBanner`, `TerminalView` (+`terminalLinks.ts`, link modifier/URL helpers), `ProLayout`
+  `UsagePanel`, `QuestionCard` (agent questions; pure schema/answer helpers in `questionForm.ts`; a withdrawn async Codex question stays as a "late" card answered by a chat message), `ExtensionsPanel`, `AppearancePanel` (Settings → 화면 UI mode & theme pickers), `McpPanel`, `MigratePanel` (Settings → 대화 이전, orphan list + `RELOAD_SESSIONS_EVENT`), `MigrateBanner` (chat banner offering the move), `NotificationsPanel`, `GuideBanner`, `TerminalView` (+`terminalLinks.ts`, link modifier/URL helpers), `MenuBar` (+`menuBarItems.ts`: the Windows Pro title bar menu), `ProLayout`
   (+`proLayoutState.ts`, +`proHistory.ts`: VS Code-style rounded cards, activity bar with views + current folder's conversations, unified pinned chat tabs +
   portaled `CodeEditor` file tabs, resizable bottom panel, right chat dock, back/forward tab history), `PermissionCard`, `ContextMenu`, `Popover`, banners…
   - `CommandCenter.tsx` — title-bar quick open (files + conversations), command palette (`>`), and go-to-line (`:`).

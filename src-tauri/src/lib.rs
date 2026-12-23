@@ -57,6 +57,7 @@ pub fn run() {
             commands::migrate::migrate_apply,
             commands::guide::set_guide_mode,
             commands::window::set_pro_title_bar,
+            commands::window::set_recent_folders,
             commands::agents::list_agents,
             commands::agents::app_install_kind,
             commands::agents::agents_config_path,

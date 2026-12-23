@@ -1746,6 +1746,11 @@ button {
   font-size: 11.5px;
   color: var(--muted);
 }
+.context-menu-arrow {
+  flex: none;
+  margin-left: auto;
+  color: var(--muted);
+}
 .segmented {
   display: flex;
   gap: 2px;
@@ -2938,6 +2943,54 @@ body {
 /* Same space on both sides, so the window controls don't push the group off centre. */
 .windows .pro-title-bar {
   padding-left: 150px;
+}
+/* The menu bar also uses that padding, from 8px off the window's edge. A margin
+   leaves the columns, and so the centred group, where they are. */
+.windows .pro-title-left {
+  margin-left: -142px;
+}
+.pro-menu {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  min-width: 0;
+  height: 100%;
+}
+.pro-menubar {
+  display: flex;
+  flex: none;
+  gap: 1px;
+}
+.pro-menu-btn {
+  flex: none;
+  height: 26px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.pro-menu-btn.icon {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  padding: 0;
+}
+.pro-menu-btn:hover,
+.pro-menu-btn[aria-expanded="true"] {
+  background: var(--hover);
+  color: var(--text);
+}
+.pro-menu-btn:focus-visible {
+  background: var(--hover);
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+/* Ends inside the window, so a long menu never covers its own button. */
+.context-menu.menubar-menu {
+  max-height: calc(100vh - 44px);
 }
 body:has(.pro-mode) .window-controls {
   height: 38px;

@@ -13,6 +13,7 @@ import {
   buildEditorTabMenuSections,
   buildTreeMenuSections,
   clampMenuPosition,
+  submenuPosition,
   codeFenceFor,
   commitDiffTabId,
   dedentCode,
@@ -581,6 +582,11 @@ describe("copy naming, paste target, rename selection, and menu helpers", () => 
     expect(clampMenuPosition(100, 100, 200, 300, 1200, 800)).toEqual({ left: 100, top: 100 });
     expect(clampMenuPosition(1150, 750, 200, 300, 1200, 800)).toEqual({ left: 992, top: 492 });
     expect(clampMenuPosition(-10, -5, 200, 300, 1200, 800)).toEqual({ left: 8, top: 8 });
+    // A submenu sits right of its menu, or flips left / up when there is no room.
+    const menu = { left: 100, right: 300 };
+    expect(submenuPosition(menu, { top: 100, bottom: 130 }, 200, 300, 1200, 800)).toEqual({ left: 298, top: 94 });
+    const edge = { left: 900, right: 1100 };
+    expect(submenuPosition(edge, { top: 700, bottom: 730 }, 200, 300, 1200, 800)).toEqual({ left: 702, top: 436 });
   });
 
   it("builds file, folder, and empty-space menu items with OS labels and shortcuts", () => {

@@ -20,7 +20,7 @@ import {
   lineNumbers,
   rectangularSelection,
 } from "@codemirror/view";
-import { defaultKeymap, history, historyKeymap, indentWithTab, selectAll } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap, indentWithTab, selectAll, redo, undo } from "@codemirror/commands";
 import {
   bracketMatching,
   HighlightStyle,
@@ -765,7 +765,8 @@ export async function editorPaste(view: EditorView): Promise<void> {
     const text = await navigator.clipboard.readText();
     if (text) {
       view.dispatch({
-        ...view.state.replaceSelection(text),
+        // A Windows clipboard has CRLF: use the document's own line break.
+        ...view.state.replaceSelection(text.split(/\r\n?|\n/).join(view.state.lineBreak)),
         scrollIntoView: true,
         userEvent: "input.paste",
       });
@@ -773,6 +774,21 @@ export async function editorPaste(view: EditorView): Promise<void> {
   } catch {
     // Ignore clipboard read denials or non-text clipboard contents.
   }
+  view.focus();
+}
+
+/** The editor around `el`, for actions started outside it (menu bar). */
+export function editorFromDom(el: HTMLElement): EditorView | null {
+  return EditorView.findFromDOM(el);
+}
+
+export function editorUndo(view: EditorView): void {
+  undo(view);
+  view.focus();
+}
+
+export function editorRedo(view: EditorView): void {
+  redo(view);
   view.focus();
 }
 

@@ -132,6 +132,10 @@ export default function CommandCenter({
     () => detectPlatform(typeof navigator !== "undefined" ? navigator.userAgent : "") === "mac",
     [],
   );
+  const isWindows = useMemo(
+    () => detectPlatform(typeof navigator !== "undefined" ? navigator.userAgent : "") === "windows",
+    [],
+  );
   const codeRoot = root !== undefined ? root : (session?.cwd ?? state.workspace);
 
   const [open, setOpen] = useState(false);
@@ -198,6 +202,44 @@ export default function CommandCenter({
       run: () => openWith("#"),
     });
   }, [isMac, openWith]);
+
+  // The Windows Pro menu bar opens the palette's modes through these.
+  useEffect(() => {
+    if (!center || !isWindows) return;
+    const disposers = [
+      registerCommand({
+        id: "center.commands",
+        title: "명령 팔레트",
+        category: "보기",
+        keywords: ["command", "palette"],
+        shortcut: "Ctrl+Shift+P",
+        run: () => openWith(">"),
+      }),
+      registerCommand({
+        id: "center.files",
+        title: "파일로 이동…",
+        category: "이동",
+        keywords: ["file", "quick open"],
+        shortcut: "Ctrl+P",
+        run: () => openWith(""),
+      }),
+      registerCommand({
+        id: "center.line",
+        title: "줄로 이동…",
+        category: "이동",
+        keywords: ["line", "goto"],
+        when: () => {
+          if (!codeRoot) return false;
+          const view = getRootEditorView(codeRoot);
+          return view.tabs.some((t) => t.id === view.active && t.kind === "file");
+        },
+        run: () => openWith(":"),
+      }),
+    ];
+    return () => {
+      for (const dispose of disposers) dispose();
+    };
+  }, [center, isWindows, codeRoot, openWith]);
 
   // Refresh open palette if commands change while open.
   useEffect(() => {

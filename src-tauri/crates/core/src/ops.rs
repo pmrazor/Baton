@@ -347,6 +347,15 @@ pub async fn delete_agent_session(
     core.state::<Hub>().delete_agent_session(agent_id, session_id, cwd, &launch.unwrap_or_default()).await
 }
 
+/// An entry of "최근 폴더 열기", as the front end lists it.
+#[derive(serde::Deserialize)]
+pub struct RecentFolder {
+    pub path: String,
+    pub label: String,
+    /// False while the folder can't be found.
+    pub enabled: bool,
+}
+
 /// Which of these folders no longer exist (deleted, renamed, drive unplugged).
 pub fn missing_paths(paths: Vec<String>) -> Vec<String> {
     paths.into_iter().filter(|p| !Path::new(p).is_dir()).collect()

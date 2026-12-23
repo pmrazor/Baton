@@ -3,6 +3,8 @@ import { relaunch } from "@tauri-apps/plugin-process";
 import { api, type InstallKind } from "./api";
 import { openExternal } from "./openExternal";
 
+export const REPO_URL = "https://github.com/pmrazor/Baton";
+
 /** Where package installs (deb/rpm/pacman) get the new version. */
 export const RELEASES_URL = "https://github.com/pmrazor/Baton/releases/latest";
 

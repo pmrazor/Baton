@@ -155,6 +155,24 @@ export function requestToggleBlame(): void {
   }
 }
 
+let saver: (() => void) | null = null;
+
+/** The shown editor offers to save its active tab, for menu and palette commands. */
+export function registerSaver(save: () => void): () => void {
+  saver = save;
+  return () => {
+    if (saver === save) saver = null;
+  };
+}
+
+export function hasSaver(): boolean {
+  return saver !== null;
+}
+
+export function requestSave(): void {
+  saver?.();
+}
+
 /** Record a workspace root so `openAbsolutePath` can match files inside it. */
 export function registerRoot(root: string): void {
   if (root) knownRoots.add(root);
@@ -469,6 +487,7 @@ export function clearReveal(root: string, seq: number): void {
 
 /** Clear all module state (intended for unit tests). */
 export function resetEditorStore(): void {
+  saver = null;
   roots.clear();
   knownRoots.clear();
   subscribers.clear();

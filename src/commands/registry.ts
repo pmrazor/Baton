@@ -55,6 +55,11 @@ export function registerCommand(cmd: Command): () => void {
   };
 }
 
+/** The registered command with this id, whether or not it is available. */
+export function getCommand(id: string): Command | undefined {
+  return commands.get(id);
+}
+
 /** List currently available commands (passing `when`), ordered with recently-used first. */
 export function listCommands(): Command[] {
   const available = Array.from(commands.values()).filter((cmd) => !cmd.when || cmd.when());

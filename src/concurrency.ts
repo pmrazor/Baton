@@ -1,9 +1,9 @@
 import { isTaskActive, type Session } from "./types";
 
 /** Normalize a folder path for comparison: no trailing separators; case-insensitive for Windows paths. */
-function folderKey(path: string): string {
+export function folderKey(path: string): string {
   const trimmed = path.replace(/[\\/]+$/, "");
-  return /^[A-Za-z]:[\\/]/.test(path) ? trimmed.replace(/\\/g, "/").toLowerCase() : trimmed;
+  return /^([A-Za-z]:[\\/]|\\\\)/.test(path) ? trimmed.replace(/\\/g, "/").toLowerCase() : trimmed;
 }
 
 /** Answering now, or a lead whose tasks are still running. Results waiting

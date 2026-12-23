@@ -26,6 +26,8 @@ const STATUS_LABEL: Record<AgentStatus, string> = {
 interface Props {
   state: State;
   initialTab?: SettingsTab;
+  /** Start an update check when the 정보 tab shows. */
+  checkUpdate?: boolean;
   uiMode: UiMode;
   onUiMode: (mode: UiMode) => void;
   onAgentsChanged: (agents: AgentInfo[]) => void;
@@ -51,6 +53,7 @@ const SETTINGS_TABS: [SettingsTab, string][] = [
 export default function SettingsModal({
   state,
   initialTab,
+  checkUpdate,
   uiMode,
   onUiMode,
   onAgentsChanged,
@@ -107,7 +110,7 @@ export default function SettingsModal({
 
         {tab === "migrate" && <MigratePanel />}
 
-        {tab === "about" && <AboutPanel />}
+        {tab === "about" && <AboutPanel autoCheck={checkUpdate} />}
 
         {tab === "agents" && (
           <>

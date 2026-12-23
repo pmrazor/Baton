@@ -438,6 +438,27 @@ export function clampMenuPosition(
   };
 }
 
+/** Where a submenu goes: right of its parent menu and level with its item,
+ *  flipped to the left or upwards when there is no room. */
+export function submenuPosition(
+  menu: { left: number; right: number },
+  item: { top: number; bottom: number },
+  width: number,
+  height: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  margin = 8,
+): { left: number; top: number } {
+  // The submenu overlaps the border a little; its padding and border line up its first item.
+  const overlap = 2;
+  const inset = 6;
+  let left = menu.right - overlap;
+  if (left + width > viewportWidth - margin) left = menu.left - width + overlap;
+  let top = item.top - inset;
+  if (top + height > viewportHeight - margin) top = item.bottom + inset - height;
+  return clampMenuPosition(left, top, width, height, viewportWidth, viewportHeight, margin);
+}
+
 export type Platform = "mac" | "windows" | "linux";
 
 export function detectPlatform(

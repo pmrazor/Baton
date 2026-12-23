@@ -4,7 +4,16 @@ import { api, onAppMenu, subscribe, toHubError } from "./api";
 import { initialState, reducer, type Action, type AgentUpdate, type State } from "./store";
 import { createUpdateQueue } from "./updateQueue";
 import { SessionSaver } from "./sessionSaver";
-import { listedSessions, useReused, useStableCallback, type ListedSession } from "./stable";
+import { listedSessions, reuseArray, useReused, useStableCallback, type ListedSession } from "./stable";
+import {
+  CLEAR_RECENT_MENU_ID,
+  RECENT_MENU_PREFIX,
+  readRecent,
+  recentItems,
+  recordRecent,
+  sameFolder,
+  writeRecent,
+} from "./recentFolders";
 import {
   attachmentOf,
   AUTO_TEAM,
@@ -50,7 +59,9 @@ import SettingsModal, { type SettingsTab } from "./components/SettingsModal";
 import ImportModal, { type Imported } from "./components/ImportModal";
 import UpdateBanner from "./components/UpdateBanner";
 import WindowControls from "./components/WindowControls";
-import { findUpdate } from "./update";
+import { findUpdate, REPO_URL } from "./update";
+import { openExternal } from "./openExternal";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import "./extensions/languages";
 import "./extensions/themes";
 import { loadInstalledExtensions } from "./extensions/registry";
@@ -62,7 +73,15 @@ import { quotasFromUsageReport } from "./usage";
 import FileTree from "./components/code/FileTree";
 import GitPanel from "./components/git/GitPanel";
 import SearchPanel from "./components/search/SearchPanel";
-import { getRootEditorView, openCommitDiff, openDiff, openFile, requestToggleBlame } from "./components/code/editorStore";
+import {
+  getRootEditorView,
+  hasSaver,
+  openCommitDiff,
+  openDiff,
+  openFile,
+  requestSave,
+  requestToggleBlame,
+} from "./components/code/editorStore";
 import {
   LEAD_LIMIT_NOTICE,
   noticeTitle,
@@ -220,6 +239,7 @@ export default function App() {
     clampChatPanelWidth(read<number>(STORE.proChatWidth, CHAT_PANEL_WIDTH.default)),
   );
   const [settingsTab, setSettingsTab] = useState<SettingsTab | null>(null);
+  const [checkUpdate, setCheckUpdate] = useState(false);
   const [importCwd, setImportCwd] = useState<string | null>(null);
   const [update, setUpdate] = useState<Update | null>(null);
 
@@ -261,7 +281,9 @@ export default function App() {
     let unlisten: (() => void) | null = null;
     let disposed = false;
     onAppMenu((id) => {
-      runCommand(id);
+      if (id === CLEAR_RECENT_MENU_ID) clearRecent();
+      else if (id.startsWith(RECENT_MENU_PREFIX)) void openRecent(id.slice(RECENT_MENU_PREFIX.length));
+      else runCommand(id);
     })
       .then((off) => (disposed ? off() : (unlisten = off)))
       .catch(() => {});
@@ -384,18 +406,23 @@ export default function App() {
     return () => window.removeEventListener(RELOAD_SESSIONS_EVENT, onReload);
   }, []);
 
+  /** Adds a folder and makes it current. */
+  const loadWorkspace = useCallback(async (dir: string) => {
+    dispatch({ type: "workspaceAdd", path: dir });
+    // Bring in the history this folder already carries in its .baton.
+    const raw = await api.loadSessions([dir]).catch(() => [] as unknown[]);
+    const sessions = raw.map(fromSaved).filter((s): s is Session => s !== null);
+    sessions.forEach((s) => saver.loaded(s));
+    if (sessions.length) dispatch({ type: "restore", sessions, activeKey: null });
+  }, []);
+
   const addWorkspace = useCallback(async () => {
     if (addingWorkspace.current) return;
     addingWorkspace.current = true;
     try {
       const dir = await open({ directory: true, multiple: false, title: "워크스페이스 폴더 선택" });
       if (typeof dir !== "string") return;
-      dispatch({ type: "workspaceAdd", path: dir });
-      // Bring in the history this folder already carries in its .baton.
-      const raw = await api.loadSessions([dir]).catch(() => [] as unknown[]);
-      const sessions = raw.map(fromSaved).filter((s): s is Session => s !== null);
-      sessions.forEach((s) => saver.loaded(s));
-      if (sessions.length) dispatch({ type: "restore", sessions, activeKey: null });
+      await loadWorkspace(dir);
     } finally {
       addingWorkspace.current = false;
     }
@@ -948,10 +975,61 @@ export default function App() {
   const newChatIn = useStableCallback((ws?: string) => void newChat(ws));
   const selectWorkspace = useCallback((path: string) => dispatch({ type: "workspaceSelect", path }), []);
   const removeWorkspace = useCallback((path: string) => dispatch({ type: "workspaceRemove", path }), []);
+
+  // "최근 폴더 열기": every folder that becomes current is remembered.
+  const [recent, setRecent] = useState(readRecent);
+  const [goneRecent, setGoneRecent] = useState<string[]>([]);
+  useEffect(() => {
+    setRecent((list) => recordRecent(list, state.workspaces, state.workspace));
+  }, [state.workspace]);
+  useEffect(() => {
+    if (recent) writeRecent(recent);
+  }, [recent]);
+  useEffect(() => {
+    if (!recent) return;
+    let disposed = false;
+    const check = () => {
+      api
+        .missingPaths(recent)
+        .then((gone) => {
+          if (!disposed) setGoneRecent((prev) => reuseArray(prev, gone));
+        })
+        .catch(() => {});
+    };
+    check();
+    window.addEventListener("focus", check);
+    return () => {
+      disposed = true;
+      window.removeEventListener("focus", check);
+    };
+  }, [recent]);
+  const recentFolders = useMemo(
+    () => recentItems(recent ?? [], state.workspace, goneRecent),
+    [recent, state.workspace, goneRecent],
+  );
+  useEffect(() => void api.setRecentFolders(recentFolders).catch(() => {}), [recentFolders]);
+  const clearRecent = useCallback(() => setRecent([]), []);
+  const openRecent = useStableCallback(async (path: string) => {
+    const added = state.workspaces.find((w) => sameFolder(w, path));
+    if (added) return selectWorkspace(added);
+    if (addingWorkspace.current) return;
+    addingWorkspace.current = true;
+    try {
+      // It may have disappeared since the last check.
+      const gone = await api.missingPaths([path]);
+      if (gone.length) setGoneRecent((prev) => [...prev, ...gone]);
+      else await loadWorkspace(path);
+    } finally {
+      addingWorkspace.current = false;
+    }
+  });
   const activate = useCallback((key: string) => dispatch({ type: "activate", key }), []);
   const activateOrNull = useCallback((key: string | null) => dispatch({ type: "activate", key }), []);
   const openSettings = useCallback(() => setSettingsTab("accounts"), []);
-  const closeSettings = useCallback(() => setSettingsTab(null), []);
+  const closeSettings = useCallback(() => {
+    setSettingsTab(null);
+    setCheckUpdate(false);
+  }, []);
   const closeImport = useCallback(() => setImportCwd(null), []);
   const toggleRail = useCallback(() => setRail((r) => !r), []);
 
@@ -1066,7 +1144,47 @@ export default function App() {
       requestProAction({ type: "openView", view });
     };
 
+    // Added for the menu bar, so only where there is one.
+    const hasMenuBar = () => isWindows && uiMode === "pro";
+
     const disposers = [
+      registerCommand({
+        id: "editor.save",
+        title: "저장",
+        category: "편집기",
+        keywords: ["save", "file"],
+        shortcut: "Ctrl+S",
+        when: () => hasMenuBar() && hasSaver(),
+        run: requestSave,
+      }),
+      registerCommand({
+        id: "window.close",
+        title: "창 닫기",
+        category: "화면",
+        keywords: ["close", "window", "quit"],
+        shortcut: "Alt+F4",
+        when: hasMenuBar,
+        run: () => void getCurrentWindow().close(),
+      }),
+      registerCommand({
+        id: "help.checkUpdate",
+        title: "업데이트 확인",
+        category: "도움말",
+        keywords: ["update", "version"],
+        when: hasMenuBar,
+        run: () => {
+          setCheckUpdate(true);
+          setSettingsTab("about");
+        },
+      }),
+      registerCommand({
+        id: "help.github",
+        title: "GitHub 페이지",
+        category: "도움말",
+        keywords: ["github", "repository", "help"],
+        when: hasMenuBar,
+        run: () => void openExternal(REPO_URL),
+      }),
       registerCommand({
         id: "chat.new",
         title: "새 대화",
@@ -1375,6 +1493,9 @@ export default function App() {
           onCloseSession={deleteSession}
           onImport={setImportCwd}
           onOpenSettings={openSettings}
+          recentFolders={recentFolders}
+          onOpenFolder={openRecent}
+          onClearRecentFolders={clearRecent}
           chat={{ ...chatProps, showTitle: false }}
           fileTree={fileTree}
           searchPanel={searchPanel}
@@ -1431,6 +1552,7 @@ export default function App() {
         <SettingsModal
           state={state}
           initialTab={settingsTab}
+          checkUpdate={checkUpdate}
           uiMode={uiMode}
           onUiMode={changeUiMode}
           onAgentsChanged={(agents) => dispatch({ type: "agents", agents })}

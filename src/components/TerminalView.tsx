@@ -205,6 +205,12 @@ async function start(e: Entry) {
   }
 }
 
+/** The xterm around `el`, for actions started outside it (menu bar). */
+export function terminalFor(el: Element): Terminal | null {
+  for (const e of entries.values()) if (e.el.contains(el)) return e.term;
+  return null;
+}
+
 /** A new tab's terminal; its xterm opens and its shell starts when first shown. */
 function addEntry(f: Folder, cwd: string, n: number): Entry {
   const id = terminalId(cwd, n);

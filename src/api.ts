@@ -16,6 +16,7 @@ import type {
   PermissionRequest,
   ElicitationRequest,
   Profile,
+  RecentFolderItem,
   SessionModes,
   TaskChanges,
   TaskInfo,
@@ -214,6 +215,8 @@ export type InstallKind = "appimage" | "package" | "bundle";
 export const api = {
   /** macOS: moves the traffic lights to fit the pro or simple title bar. */
   setProTitleBar: (pro: boolean) => invoke<void>("set_pro_title_bar", { pro }),
+  /** Fills the macOS File menu's "최근 폴더 열기"; does nothing elsewhere. */
+  setRecentFolders: (folders: RecentFolderItem[]) => invoke<void>("set_recent_folders", { folders }),
   /** How Baton was installed; "package" (deb/rpm/pacman) can't self-update. */
   appInstallKind: () => invoke<InstallKind>("app_install_kind"),
   listAgents: () => invoke<AgentInfo[]>("list_agents"),

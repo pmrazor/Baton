@@ -35,6 +35,7 @@ import type { State } from "../store";
 import { installedAgents, sessionKey, type PermissionRequest, type Session, type Team } from "../types";
 import { ActivityView, ChatBanners, ConversationView, LogsView, NO_LINES, TerminalPane, type ChatViewProps } from "./ChatView";
 import CommandCenter from "./CommandCenter";
+import MenuBar, { type MenuBarProps } from "./MenuBar";
 import { ChatEditorRootContext } from "./Messages";
 import { ProChatsView, RailChats, RailTooltip, baseName, useRailTip } from "./Sidebar";
 import CodeEditor from "./code/CodeEditor";
@@ -99,6 +100,7 @@ const VIEW_ICONS: Record<ProActivityViewId, ComponentType<{ size?: number }>> = 
 
 const HIDDEN_STYLE = { display: "none" } as const;
 const EMPTY_KEYS: string[] = [];
+const IS_WINDOWS = detectPlatform(typeof navigator !== "undefined" ? navigator.userAgent : "") === "windows";
 
 function readStored<T>(key: string, fallback: T): T {
   try {
@@ -134,6 +136,10 @@ export interface ProLayoutProps {
   onCloseSession: (key: string) => void;
   onImport: (path: string) => void;
   onOpenSettings: () => void;
+  /** For the Windows menu bar; all three keep their reference while unchanged. */
+  recentFolders: MenuBarProps["recentFolders"];
+  onOpenFolder: MenuBarProps["onOpenFolder"];
+  onClearRecentFolders: MenuBarProps["onClearRecentFolders"];
   chat: ChatViewProps;
   fileTree: ReactNode;
   searchPanel: ReactNode;
@@ -592,6 +598,9 @@ export default function ProLayout(p: ProLayoutProps) {
           workspace={workspace}
           canBack={canBack}
           canForward={canForward}
+          recentFolders={p.recentFolders}
+          onOpenFolder={p.onOpenFolder}
+          onClearRecentFolders={p.onClearRecentFolders}
           onBack={handleBack}
           onForward={handleForward}
           sidebarOpen={sidebarOpen}
@@ -850,6 +859,9 @@ function ProTitleBar(p: {
   workspace: string | null;
   canBack: boolean;
   canForward: boolean;
+  recentFolders: MenuBarProps["recentFolders"];
+  onOpenFolder: MenuBarProps["onOpenFolder"];
+  onClearRecentFolders: MenuBarProps["onClearRecentFolders"];
   onBack: () => void;
   onForward: () => void;
   sidebarOpen: boolean;
@@ -868,7 +880,17 @@ function ProTitleBar(p: {
 
   return (
     <header className="title-bar full pro-title-bar" data-tauri-drag-region>
-      <div className="pro-title-left" data-tauri-drag-region />
+      <div className="pro-title-left" data-tauri-drag-region>
+        {IS_WINDOWS && (
+          <MenuBar
+            canBack={p.canBack}
+            canForward={p.canForward}
+            recentFolders={p.recentFolders}
+            onOpenFolder={p.onOpenFolder}
+            onClearRecentFolders={p.onClearRecentFolders}
+          />
+        )}
+      </div>
       <div className="pro-title-center" data-tauri-drag-region>
         <div className="pro-nav-btns">
           <button

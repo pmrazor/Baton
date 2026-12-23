@@ -64,7 +64,11 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
     let navigation_app = app.clone();
     let navigation_dev_url = dev_url.clone();
     let new_window_app = app.clone();
-    let window = WebviewWindowBuilder::from_config(app, &config)?
+    let window = WebviewWindowBuilder::from_config(app, &config)?;
+    // "붙여넣기" in the menu bar and editor reads the clipboard; WebView2 would ask each time.
+    #[cfg(windows)]
+    let window = window.enable_clipboard_access();
+    let window = window
         .on_navigation(move |url| match classify(url, navigation_dev_url.as_ref()) {
             LinkTarget::App => true,
             LinkTarget::External => {

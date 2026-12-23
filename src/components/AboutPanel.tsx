@@ -8,6 +8,7 @@ import {
   formatVersion,
   installUpdate,
   openReleasesPage,
+  REPO_URL,
   type UpdateMode,
 } from "../update";
 
@@ -24,7 +25,7 @@ type CheckState =
   | { kind: "installing"; percent: number | null }
   | { kind: "error"; message: string };
 
-export default function AboutPanel() {
+export default function AboutPanel({ autoCheck = false }: { autoCheck?: boolean }) {
   const [version, setVersion] = useState("");
   const [state, setState] = useState<CheckState>({ kind: "idle" });
   const [licenses, setLicenses] = useState<Licenses | null>(null);
@@ -43,6 +44,11 @@ export default function AboutPanel() {
       .then((update) => setState(update ? { kind: "found", update } : { kind: "latest" }))
       .catch((e) => setState({ kind: "error", message: String(e) }));
   };
+
+  // "업데이트 확인" from the menu bar or palette opens this panel already checking.
+  useEffect(() => {
+    if (autoCheck) runCheck();
+  }, [autoCheck]);
 
   const byLicense = new Map<string, Licenses["packages"]>();
   for (const p of licenses?.packages ?? []) {
@@ -97,7 +103,7 @@ export default function AboutPanel() {
           </span>
         </div>
       </div>
-      <button className="link-btn" onClick={() => openExternal("https://github.com/pmrazor/Baton")}>
+      <button className="link-btn" onClick={() => openExternal(REPO_URL)}>
         github.com/pmrazor/Baton
       </button>
 

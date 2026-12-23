@@ -44,6 +44,7 @@ import {
   openDiff,
   openFile,
   registerRoot,
+  registerSaver,
   revealInTree,
   setTabState,
   useEditorRoot,
@@ -590,6 +591,15 @@ function CodeEditor({ root, tabBarHost, editorActive = true, onActivate }: CodeE
     },
     [reloadDiffTab, reloadTabFromDisk, rerender],
   );
+
+  // Lets the menu bar and palette save the shown tab (staged diffs are read-only).
+  const savableKind =
+    editorActive && activeTab && !(activeTab.kind === "diff" && activeTab.staged) ? activeTab.kind : null;
+  const savableId = activeTab?.id;
+  useEffect(() => {
+    if (!savableKind || !savableId) return;
+    return registerSaver(() => void (savableKind === "diff" ? saveDiffTab : saveTab)(root, savableId));
+  }, [savableKind, savableId, root, saveTab, saveDiffTab]);
 
   const sendViewSelectionToChat = useCallback(
     async (tabRoot: string, relPath: string, view: CmEngineModule.EditorView) => {

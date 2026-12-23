@@ -118,7 +118,8 @@ pub async fn set_mode(
     ops::set_mode(&core, &agent_id, &session_id, mode_id).await
 }
 
+/// Off the main thread: an unreachable network drive can take seconds to answer.
 #[tauri::command]
-pub fn missing_paths(paths: Vec<String>) -> Vec<String> {
-    ops::missing_paths(paths)
+pub async fn missing_paths(paths: Vec<String>) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || ops::missing_paths(paths)).await.map_err(|e| e.to_string())
 }
