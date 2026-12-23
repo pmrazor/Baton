@@ -1,11 +1,11 @@
-//! The hub owns running agent processes and bridges them to the webview.
+//! The hub owns running agent processes and bridges them to the front end.
 //!
 //! A *runtime* is one agent process. Most agents need one process for
 //! everything; agents with `processPerWorkspace` or launch options get one per
 //! (workspace, launch values) combination. Each runtime hosts many ACP
 //! sessions, and the hub remembers which runtime a session lives in.
 //!
-//! Agent → client traffic is turned into Tauri events:
+//! Agent → client traffic is turned into front-end events:
 //!   - `acp-update`      every `session/update` notification
 //!   - `acp-permission`  a `session/request_permission` waiting for the user
 //!   - `acp-elicitation` an `elicitation/create` question waiting for the user
@@ -22,11 +22,11 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 use crate::acp::{self, AcpConnection, Incoming, RpcError, SpawnSpec};
 use crate::agents::{AgentDef, LaunchOption};
+use crate::context::Core;
 use crate::profiles::{Profiles, DEFAULT_PROFILE, PROFILE_KEY};
 
 /// ACP's `authRequired` error code.
@@ -121,7 +121,7 @@ fn elicitation_result(action: &str, content: Option<Value>) -> Result<Value, &'s
 }
 
 pub struct Hub {
-    app: AppHandle,
+    app: Core,
     defs: Vec<AgentDef>,
     profiles: Arc<Profiles>,
     mcp: Arc<crate::mcp::McpStore>,
@@ -209,7 +209,7 @@ pub struct InstallInfo {
 }
 
 impl Hub {
-    pub fn new(app: AppHandle, defs: Vec<AgentDef>, profiles: Arc<Profiles>, mcp: Arc<crate::mcp::McpStore>, options_file: std::path::PathBuf) -> Self {
+    pub fn new(app: Core, defs: Vec<AgentDef>, profiles: Arc<Profiles>, mcp: Arc<crate::mcp::McpStore>, options_file: std::path::PathBuf) -> Self {
         let options = std::fs::read(&options_file)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -408,7 +408,7 @@ impl Hub {
                 // Questions for the user. `url` mode is deliberately not offered.
                 "elicitation": { "form": {} }
             },
-            "clientInfo": { "name": "baton", "version": env!("CARGO_PKG_VERSION") }
+            "clientInfo": { "name": "baton", "version": self.app.version() }
         });
         let init = match tokio::time::timeout(INIT_TIMEOUT, conn.request("initialize", params)).await {
             Ok(Ok(init)) => init,
@@ -710,9 +710,9 @@ impl Hub {
         let app = self.app.clone();
         let agent_id = agent_id.to_string();
         tokio::spawn(async move {
-            use tauri::Manager;
+            let version = app.version().to_string();
             let read = tokio::task::spawn_blocking(move || {
-                if codex { crate::usage::read_codex_app_server(cmd) } else { crate::usage::read_print(cmd) }
+                if codex { crate::usage::read_codex_app_server(cmd, &version) } else { crate::usage::read_print(cmd) }
             })
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
@@ -783,7 +783,6 @@ impl Hub {
 
     /// Remember a lead's tool call (its title, name and input) by id.
     fn note_lead_tool_call(&self, agent_id: &str, session_id: &str, update: &Value) {
-        use tauri::Manager;
         if !matches!(update.get("sessionUpdate").and_then(Value::as_str), Some("tool_call" | "tool_call_update")) {
             return;
         }
@@ -813,7 +812,6 @@ impl Hub {
 
     /// The option to pick by ourselves for a lead asking to run a Baton tool.
     fn auto_approval(&self, agent_id: &str, session_id: &str, params: &Value) -> Option<String> {
-        use tauri::Manager;
         if !self.app.state::<crate::orchestra::Orchestra>().is_lead(agent_id, session_id) {
             return None;
         }
@@ -1019,15 +1017,13 @@ impl Hub {
 }
 
 async fn pump_incoming(
-    app: AppHandle,
+    app: Core,
     agent_id: String,
     profile_id: String,
     runtime_key: String,
     conn: Arc<AcpConnection>,
     mut incoming: mpsc::UnboundedReceiver<Incoming>,
 ) {
-    use tauri::Manager;
-
     while let Some(msg) = incoming.recv().await {
         match msg {
             Incoming::Notification { method, params } if method == "session/update" => {

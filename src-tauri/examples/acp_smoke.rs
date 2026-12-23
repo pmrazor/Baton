@@ -7,8 +7,8 @@
 
 use std::collections::HashMap;
 
-use baton_lib::acp::{AcpConnection, Incoming, RpcError, SpawnSpec, PROTOCOL_VERSION};
-use baton_lib::agents::default_agents;
+use baton_core::acp::{AcpConnection, Incoming, RpcError, SpawnSpec, PROTOCOL_VERSION};
+use baton_core::agents::default_agents;
 use serde_json::{json, Value};
 
 #[tokio::main(flavor = "current_thread")]

@@ -128,7 +128,6 @@ pub fn blame(root: &str, path: &str) -> Result<Vec<BlameHunk>, FsError> {
     }
 }
 
-#[tauri::command]
 pub async fn git_blame(root: String, path: String) -> Result<Vec<BlameHunk>, FsError> {
     tokio::task::spawn_blocking(move || blame(&root, &path))
         .await

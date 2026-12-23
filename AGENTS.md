@@ -8,10 +8,30 @@ them one workspace UI: chat, file tree + CodeMirror editor, git panel, search, t
 file-writing task runs in its own git worktree and is merged back by Baton.
 
 ## Layout
-Backend `src-tauri/src/` (crate `baton_lib`; `main.rs` only calls into `lib.rs`):
-- `lib.rs` — app setup, Tauri state, ALL `#[tauri::command]` wrappers for hub/orchestra/teams/profiles, and the
-  `generate_handler![…]` list (every new command must be registered there; module commands like `files::fs_read` too).
-  `app_install_kind` reports `appimage` / `package` (deb/rpm/pacman) / `bundle` (macOS/Windows) for the updater.
+Backend `src-tauri/` is a cargo workspace (`Cargo.lock` and `target` live there) of two crates:
+- `baton` (lib `baton_lib`, `src-tauri/src/`) — the Tauri front end, and only it: everything that touches tauri or its plugins.
+  - `lib.rs` — `run()`: plugins, `setup` (calls `baton_core::start`, manages the `Core`), `TauriSink` (backend events →
+    `app.emit`), exit handler, and the `generate_handler![…]` list (every command must be registered there). `main.rs` only calls into it.
+  - `commands/` — all `#[tauri::command]` wrappers, one file per area (`agents`, `chat`, `tasks`, `teams`, `accounts`, `mcp`,
+    `files`, `git`, …). No logic: they pass their arguments to core. `commands/agents.rs` also has `app_install_kind`
+    (`appimage` / `package` (deb/rpm/pacman) / `bundle` (macOS/Windows) for the updater); `commands/attachments.rs` owns the
+    asset-protocol preview scope and opening files.
+  - `external_links.rs` — creates the main window (config has `create: false`, also in `tauri.windows.conf.json`) with navigation/new-window guards: app content loads, web/mailto/tel links open in the system browser, everything else is blocked.
+  - `app_menu.rs` — macOS-only (`#[cfg(target_os = "macos")]`) menu bar built from `tauri::menu::Menu::default`; prepends "새 대화" and "폴더 열기…" (`Cmd+O`) + separator to the `File` submenu and emits `app-menu` with frontend command ids (`chat.new`, `workspace.add`).
+  - `traffic_lights.rs` — macOS-only: places the traffic lights per UI mode (simple: `trafficLightPosition` from the config, pro: `PRO`) and again whenever AppKit lays the title bar out; the window is built without a position because tao/wry would keep re-applying it. Command `set_pro_title_bar` (`commands/window.rs`), called from `App.tsx`.
+  - `examples/` — `acp_smoke`, `usage_probe` (terminal probes, built on core).
+- `baton-core` (lib `baton_core`, `src-tauri/crates/core/src/`) — the backend, shared with a future native front end.
+  **It must not depend on tauri** (or a UI toolkit).
+  - `lib.rs` — `start(dirs, version, sink, handle) -> Core`: legacy migration, agents, profiles, MCP store, `Hub`, `Teams`,
+    `Orchestra`, `Terminals`, `BATON_DEBUG_LEAD`. A front end first calls `shell_env::inherit_login_shell_path`, and
+    `Terminals::kill_all` on exit.
+  - `context.rs` — `Core`, the cheap handle used where tauri's `AppHandle` would be: `emit` (to the `EventSink`),
+    `manage`/`state`/`try_state`, `config_dir`/`data_dir`, `version` (the app's; never `env!("CARGO_PKG_VERSION")` in core),
+    `spawn`/`spawn_blocking` on the app's tokio runtime. Code reachable from outside the runtime (tauri's `setup` and sync
+    commands run on the main thread) must use these, not `tokio::spawn`; core's async fns expect to run on that runtime.
+  - `ops.rs` — user actions spanning modules or validating input (sessions, leads, merges, teams files, accounts, logins).
+
+Core modules:
 - `hub.rs` — owns agent processes ("runtimes") and ACP sessions; turns agent traffic into events; usage/limits plumbing. Form questions (`elicitation/create`; `url` mode not declared) are held until `respond_elicitation`, session cancel, process exit or the agent's `$/cancel_request` (which also covers permission prompts).
 - `acp.rs` — ACP JSON-RPC 2.0 transport over a child's stdin/stdout (requests, responses, agent-initiated calls).
 - `mcp.rs` — shared MCP servers (`mcp.json`) merged into every ACP session's `mcpServers`; connection check over stdio/http;
@@ -32,7 +52,6 @@ Backend `src-tauri/src/` (crate `baton_lib`; `main.rs` only calls into `lib.rs`)
 - `extensions.rs` — downloadable data-only extensions: registry fetch over https/local path, sha256-checked install into
   app data, `state.json`.
 - `migrate.rs` — "대화 이전하기": rewrites an old project path to the new one in `.baton/sessions`, Claude `projects/*` (+`.claude.json`) and Codex sessions (only `cwd` keys), backups first to `<app data>/migrate-backups/<ms>/`; verifies Claude's folder-name encoding at runtime; commands `migrate_scan/migrate_orphans/migrate_apply`.
-- `external_links.rs` — creates the main window (config has `create: false`, also in `tauri.windows.conf.json`) with navigation/new-window guards: app content loads, web/mailto/tel links open in the system browser, everything else is blocked.
 - `atomic.rs` — `write_atomic_bytes`: power-loss-safe replace (unique tmp, fsync, rename, fsync parent dir); use it for every config/state write instead of `fs::write`.
 - `files.rs` — sandboxed workspace fs (list/read/atomic write/stat/rename/trash); defines `FsError`; rejects `..`/escaping symlinks.
 - `git.rs` — Source-control commands (status, stage, commit, branches, push/pull, log); `gitdiff.rs` — original/modified
@@ -46,7 +65,7 @@ Frontend `src/`:
 - `updateQueue.ts` — batches `acp-update` events into one `updates` action per frame (timer fallback while the window is hidden); App's `dispatch` flushes it before any other action, so order is kept.
 - `sessionSaver.ts` — `SessionSaver`: when transcripts are saved (busy: at most every 5 s, idle/turn end: ~800 ms), one disk operation at a time per conversation; delete through `remove`, reload moved chats inside `whilePaused`.
 - `stable.ts` — reference-stability helpers: `useStableCallback`, `useReused`, `reuseArray`, `pickStable`, and the session fields the sidebar (`ListedSession`) and composer (`ComposerSession`) may read.
-- `api.ts` — ALL `invoke` wrappers (one function per command) and event subscriptions (`subscribe`, `subscribeTerminals`).
+- `api.ts` — ALL `invoke` wrappers (one function per command) and event subscriptions (`subscribe`, `subscribeTerminals`, `onAppMenu`).
 - `types.ts` — shapes shared with Rust (keep in sync with serde structs, which use camelCase).
 - `extensions/` — downloadable data-only extensions: `api.ts` (contract), `registry.ts` (contribution kinds),
   `languages.ts` (legacy/simple-mode grammars), `themes.ts` ("themes" kind: theme index, `isSafeColor`/`themeCssText`, applies the active theme as one `<style id="baton-theme">` + `baton.themeCache`, `onThemeChanged`), `catalog.ts` (registry cache/filtering).
@@ -57,8 +76,9 @@ Frontend `src/`:
   `concurrency.ts` (other conversations working in the same folder), `handoff.ts` (lead handoff memo), `usage.ts` (quota extraction per agent
   family), `codeNav.ts`, `chatNav.ts`, `platform.ts`, `update.ts` (updater; `updateMode`: package installs only notify and link the release); `styles.css` (tokens) and `scrollbars.css`.
 - `components/` — `ChatView`, `Composer`, `Messages`, `Turn`, `TaskCard`, `Sidebar`, `SettingsModal`, `TeamsPanel`,
-  `UsagePanel`, `QuestionCard` (agent questions; pure schema/answer helpers in `questionForm.ts`; a withdrawn async Codex question stays as a "late" card answered by a chat message), `ExtensionsPanel`, `AppearancePanel` (Settings → 화면 theme pickers), `McpPanel`, `MigratePanel` (Settings → 대화 이전, orphan list + `RELOAD_SESSIONS_EVENT`), `MigrateBanner` (chat banner offering the move), `NotificationsPanel`, `GuideBanner`, `TerminalView` (+`terminalLinks.ts`, link modifier/URL helpers), `ProLayout`
-  (+`proLayoutState.ts`), `PermissionCard`, `ContextMenu`, `Popover`, banners…
+  `UsagePanel`, `QuestionCard` (agent questions; pure schema/answer helpers in `questionForm.ts`; a withdrawn async Codex question stays as a "late" card answered by a chat message), `ExtensionsPanel`, `AppearancePanel` (Settings → 화면 UI mode & theme pickers), `McpPanel`, `MigratePanel` (Settings → 대화 이전, orphan list + `RELOAD_SESSIONS_EVENT`), `MigrateBanner` (chat banner offering the move), `NotificationsPanel`, `GuideBanner`, `TerminalView` (+`terminalLinks.ts`, link modifier/URL helpers), `ProLayout`
+  (+`proLayoutState.ts`, +`proHistory.ts`: VS Code-style rounded cards, activity bar with views + current folder's conversations, unified pinned chat tabs +
+  portaled `CodeEditor` file tabs, resizable bottom panel, right chat dock, back/forward tab history), `PermissionCard`, `ContextMenu`, `Popover`, banners…
   - `CommandCenter.tsx` — title-bar quick open (files + conversations), command palette (`>`), and go-to-line (`:`).
   - `teamTransfer.ts` — pure helpers for team export/import: file names, import warnings (`importIssues`), fixes, overwrite/copy planning.
 - `components/code/` — CodeMirror 6 editor: `CodeEditor.tsx`, `FileTree.tsx`, `editorStore.ts` (open tabs per root),
@@ -68,19 +88,24 @@ Frontend `src/`:
 - `extensions/` — registry content: `index.json` + `<id>/extension.json` per extension (see `extensions/README.md`);
   `lang-*` grammar and `theme-*` color-theme extensions. `scripts/build-extension-index.mjs` regenerates the index with sha256.
 
+GPUI prototype: `native/` — a separate cargo workspace (binary `baton-native`, own `Cargo.lock`, no link to `src-tauri` or `src`) used to decide
+whether to move the UI to GPUI; not shipped. `transcript.rs` (parse + turn grouping, pure), `chat.rs` (virtualised chat + composer), `bench.rs`
+(`--bench`/`--bench-type`/`--bench-scroll`), `theme.rs` (tokens copied from `styles.css`), `main.rs`. Commands, numbers and dependency rules are in `native/README.md`.
+
 Packaging: `packaging/arch/` — `PKGBUILD.in` (Arch/CachyOS `baton-bin`, repackages the release `.deb`; the `arch-pkgbuild` job in
 `.github/workflows/release.yml` fills version/sha256 and uploads `PKGBUILD` to the release) and a Korean `README.md`.
 Bundle targets (`src-tauri/tauri.conf.json`): app, dmg, nsis, deb, rpm, appimage.
 
 ## How a request flows
-1. UI action → `api.ts` wrapper → `invoke("cmd", args)` → command in `lib.rs` (or `files::`/`git::`/… module) → hub/module logic.
-2. Async results come back as Tauri events (`app.emit`): `acp-update`, `acp-permission`, `acp-elicitation`, `acp-elicitation-closed`, `agent-status`, `agent-log`,
+1. UI action → `api.ts` wrapper → `invoke("cmd", args)` → wrapper in `src-tauri/src/commands/` → `baton_core` (`ops::` or a module) → hub/module logic.
+2. Async results come back as events (`Core::emit` → `TauriSink` → Tauri events): `acp-update`, `acp-permission`, `acp-elicitation`, `acp-elicitation-closed`, `agent-status`, `agent-log`,
    `agent-auth`, `account-usage`, `task-update`, `task-session`, `task-brief`, `inbox-delivered`, `terminal-output`,
-   `terminal-exit` → `listen` in `api.ts` (`subscribe`) → handlers in `App.tsx` (`acp-update` via `updateQueue.ts`) → `store.ts` reducer.
+   `terminal-exit` → `listen` in `api.ts` (`subscribe`) → handlers in `App.tsx` (`acp-update` via `updateQueue.ts`) → `store.ts` reducer. On macOS, native menu bar actions in `app_menu.rs` emit `app-menu` (`chat.new`/`workspace.add`) → `onAppMenu` → `runCommand`.
 3. Agent mode: lead calls an MCP tool (`delegate` …) → `orchestra.rs` tool handler → task created as a hub session →
    `run_turn` (acquires workspace write lock if the task writes, creates a worktree) → events stream to the UI →
    `wait`/`get_result` return the answer → `merge_task` (or `discard_task`) merges worktree changes into the workspace.
-New command checklist: Rust fn + register in `generate_handler!` → wrapper in `api.ts` → types in `types.ts` → tests.
+New command checklist: plain fn in `baton-core` (takes `&Core` or the state it needs) → `#[tauri::command]` wrapper in
+`src-tauri/src/commands/` → register in `generate_handler!` (`lib.rs`) → wrapper in `api.ts` → types in `types.ts` → tests.
 
 ## Commands
 - Dev: `npm run tauri dev` (runs vite via `beforeDevCommand`). Frontend only: `npm run dev`.
@@ -88,9 +113,9 @@ New command checklist: Rust fn + register in `generate_handler!` → wrapper in 
   - `npx tsc --noEmit -p .`
   - `npx vitest run`
   - `npm run build`
-  - `cd src-tauri && cargo test --locked && cargo clippy --locked` (one pre-existing `single_match` clippy warning is expected)
+  - `cd src-tauri && cargo test --locked --workspace && cargo clippy --locked --workspace` (one pre-existing `single_match` clippy warning is expected)
 - `npm run extensions:index` after editing `extensions/` (regenerates `extensions/index.json` with sha256).
-- `npm run licenses` after dependency changes (regenerates `src/assets/licenses.json`). CI runs typecheck, tests, build, `cargo test --locked`.
+- `npm run licenses` after dependency changes (regenerates `src/assets/licenses.json`). CI runs typecheck, tests, build, `cargo test --locked --workspace`.
 
 ## Conventions
 - Open links only via `openExternal` (`src/openExternal.ts`), never `openUrl`/`window.open` directly.

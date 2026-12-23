@@ -1,4 +1,4 @@
-import type { ProViewId } from "./components/proLayoutState";
+import type { ProPanelTab, ProViewId } from "./components/proLayoutState";
 
 /** Lets deep components (chat messages, command palette) ask the app shell to show the code editor. */
 type Listener = () => void;
@@ -16,27 +16,37 @@ export function requestOpenCode(): void {
   for (const fn of [...listeners]) fn();
 }
 
-type ProViewListener = (id: ProViewId, mode: "toggle" | "open") => void;
+export type ProAction =
+  | { type: "openCode" }
+  | { type: "openChat"; key?: string }
+  | { type: "openView"; view: ProViewId }
+  | { type: "toggleSidebar" }
+  | { type: "openPanel"; tab: ProPanelTab }
+  | { type: "togglePanel" }
+  | { type: "navBack" }
+  | { type: "navForward" };
 
-const proViewListeners = new Set<ProViewListener>();
-let pendingProView: ProViewId | null = null;
+type ProActionListener = (action: ProAction) => void;
 
-export function onProViewRequest(fn: ProViewListener): () => void {
-  proViewListeners.add(fn);
-  if (pendingProView) {
-    const view = pendingProView;
-    pendingProView = null;
-    fn(view, "open");
+const proActionListeners = new Set<ProActionListener>();
+let pendingActions: ProAction[] = [];
+
+export function onProAction(fn: ProActionListener): () => void {
+  proActionListeners.add(fn);
+  if (pendingActions.length > 0) {
+    const queued = pendingActions;
+    pendingActions = [];
+    for (const action of queued) fn(action);
   }
   return () => {
-    proViewListeners.delete(fn);
+    proActionListeners.delete(fn);
   };
 }
 
-export function requestToggleProView(id: ProViewId): void {
-  if (proViewListeners.size === 0) {
-    pendingProView = id;
+export function requestProAction(action: ProAction): void {
+  if (proActionListeners.size === 0) {
+    pendingActions.push(action);
     return;
   }
-  for (const fn of [...proViewListeners]) fn(id, "toggle");
+  for (const fn of [...proActionListeners]) fn(action);
 }

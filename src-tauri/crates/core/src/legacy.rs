@@ -4,17 +4,11 @@
 
 use std::path::Path;
 
-use tauri::{AppHandle, Manager};
-
 const LEGACY_IDENTIFIER: &str = "app.agenthub.desktop";
 
-pub fn migrate(app: &AppHandle) {
-    if let Ok(dir) = app.path().app_config_dir() {
-        copy_if_missing(&dir, "agents.json");
-    }
-    if let Ok(dir) = app.path().app_data_dir() {
-        copy_if_missing(&dir, "sessions");
-    }
+pub fn migrate(config_dir: &Path, data_dir: &Path) {
+    copy_if_missing(config_dir, "agents.json");
+    copy_if_missing(data_dir, "sessions");
 }
 
 /// Copy `<legacy dir>/<name>` to `<new dir>/<name>` unless the target exists.

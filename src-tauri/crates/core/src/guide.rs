@@ -244,12 +244,10 @@ cheapest member), include fixing exactly these points in {file}; don't rewrite t
     ))
 }
 
-#[tauri::command]
 pub async fn guide_status(folder: String) -> Result<GuideStatus, String> {
     tokio::task::spawn_blocking(move || status(&folder)).await.map_err(|e| e.to_string())
 }
 
-#[tauri::command]
 pub async fn set_guide_mode(folder: String, mode: String) -> Result<(), String> {
     if !MODES.contains(&mode.as_str()) {
         return Err("프로젝트 가이드 설정은 ask, auto, off 중 하나여야 해요.".to_string());

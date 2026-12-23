@@ -112,14 +112,27 @@ interface CommandCenterProps {
   state: State;
   session: Session | null;
   onOpenSession?: (key: string) => void;
+  /** Override the idle label shown inside the trigger button. */
+  idleLabel?: string;
+  /** Center the trigger box and align the popup centered below it (Pro title bar). */
+  center?: boolean;
+  /** Override the workspace root used for file lookup and go-to-line. */
+  root?: string | null;
 }
 
-export default function CommandCenter({ state, session, onOpenSession }: CommandCenterProps) {
+export default function CommandCenter({
+  state,
+  session,
+  onOpenSession,
+  idleLabel,
+  center = false,
+  root,
+}: CommandCenterProps) {
   const isMac = useMemo(
     () => detectPlatform(typeof navigator !== "undefined" ? navigator.userAgent : "") === "mac",
     [],
   );
-  const codeRoot = session?.cwd ?? state.workspace;
+  const codeRoot = root !== undefined ? root : (session?.cwd ?? state.workspace);
 
   const [open, setOpen] = useState(false);
   const [input, setInput] = useState("");
@@ -228,18 +241,20 @@ export default function CommandCenter({ state, session, onOpenSession }: Command
       });
   }, [open, codeRoot]);
 
-  // Position popup right-aligned under the trigger button, clamped to viewport.
+  // Position popup under the trigger button (centered in Pro mode, right-aligned otherwise), clamped to viewport.
   const updateAnchor = useCallback(() => {
     const el = triggerRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
     const popupWidth = Math.min(560, window.innerWidth - 16);
-    const rawRight = Math.max(8, window.innerWidth - rect.right);
     const maxRight = Math.max(8, window.innerWidth - popupWidth - 8);
+    const rawRight = center
+      ? Math.round(window.innerWidth - (rect.left + rect.right - popupWidth) / 2 - popupWidth)
+      : Math.max(8, window.innerWidth - rect.right);
     const top = rect.bottom + 6;
     const maxHeight = Math.max(180, Math.min(Math.round(window.innerHeight * 0.6), window.innerHeight - top - 12));
-    setAnchor({ top, right: Math.min(rawRight, maxRight), maxHeight });
-  }, []);
+    setAnchor({ top, right: Math.min(maxRight, Math.max(8, rawRight)), maxHeight });
+  }, [center]);
 
   useLayoutEffect(() => {
     if (!open) return;
@@ -308,8 +323,8 @@ export default function CommandCenter({ state, session, onOpenSession }: Command
   }, [open, codeRoot]);
 
   const conversations = useMemo(
-    () => state.sessions.filter((s) => !s.draft).sort((a, b) => b.updatedAt - a.updatedAt),
-    [state.sessions],
+    () => (open ? state.sessions.filter((s) => !s.draft).sort((a, b) => b.updatedAt - a.updatedAt) : []),
+    [open, state.sessions],
   );
 
   const fileRows = useMemo<PaletteRow[]>(() => {
@@ -630,6 +645,7 @@ export default function CommandCenter({ state, session, onOpenSession }: Command
   };
 
   const placeholder = isMac ? "검색 · ⌘P" : "검색 · Ctrl+P";
+  const triggerLabel = idleLabel ?? placeholder;
   const fileCount = fileRows.length;
   const sessionCount = sessionRows.length;
 
@@ -638,14 +654,14 @@ export default function CommandCenter({ state, session, onOpenSession }: Command
       <button
         ref={triggerRef}
         type="button"
-        className={`cmd-trigger${open ? " open" : ""}`}
+        className={`cmd-trigger${center ? " pro-cmd-trigger" : ""}${open ? " open" : ""}`}
         aria-label="명령 센터 열기"
         aria-expanded={open}
         aria-haspopup="dialog"
         onClick={() => (open ? close() : openWith(""))}
       >
         <Search size={13} className="cmd-trigger-icon" />
-        <span className="cmd-trigger-label">{placeholder}</span>
+        <span className="cmd-trigger-label">{triggerLabel}</span>
       </button>
 
       {open &&

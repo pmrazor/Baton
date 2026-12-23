@@ -52,4 +52,4 @@ jobs:
 
       - name: Backend tests
         working-directory: src-tauri
-        run: cargo test --locked
+        run: cargo test --locked --workspace

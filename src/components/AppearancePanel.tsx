@@ -8,6 +8,12 @@ import {
   setThemeSetting,
   type ThemeEntry,
 } from "../extensions/themes";
+import type { UiMode } from "./proLayoutState";
+
+const UI_MODES: readonly { id: UiMode; label: string; description: string }[] = [
+  { id: "simple", label: "심플", description: "대화에 집중한 화면" },
+  { id: "pro", label: "프로", description: "파일, 검색, 깃, 편집기가 함께 있는 화면" },
+];
 
 function Swatches({ entry }: { entry: ThemeEntry }) {
   const c = entry.theme.colors;
@@ -72,12 +78,30 @@ function Picker({ scheme, label }: { scheme: "light" | "dark"; label: string }) 
   );
 }
 
-/** Settings -> 화면: pick a color theme for light and dark system appearance. */
-export default function AppearancePanel() {
+/** Settings -> 화면: pick the UI mode and color themes for light and dark system appearance. */
+export default function AppearancePanel({ uiMode, onUiMode }: { uiMode: UiMode; onUiMode: (mode: UiMode) => void }) {
   const [count, setCount] = useState(getThemes().length);
   useEffect(() => onExtensionsChanged(() => setCount(getThemes().length)), []);
   return (
     <div className="appearance-panel">
+      <section className="appearance-section">
+        <h3>화면 모드</h3>
+        <div className="ui-mode-options" role="radiogroup" aria-label="화면 모드">
+          {UI_MODES.map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              role="radio"
+              aria-checked={uiMode === m.id}
+              className={`ui-mode-option${uiMode === m.id ? " selected" : ""}`}
+              onClick={() => onUiMode(m.id)}
+            >
+              <span className="ui-mode-option-title">{m.label}</span>
+              <span className="muted small">{m.description}</span>
+            </button>
+          ))}
+        </div>
+      </section>
       {count === 0 && <p className="muted small">설정 → 확장에서 테마를 설치할 수 있어요</p>}
       <Picker scheme="light" label="밝은 화면일 때" />
       <Picker scheme="dark" label="어두운 화면일 때" />

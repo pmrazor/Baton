@@ -236,11 +236,11 @@ fn rpc_notification(method: &str) -> Value {
     json!({ "jsonrpc": "2.0", "method": method })
 }
 
-fn initialize_params() -> Value {
+fn initialize_params(version: &str) -> Value {
     json!({
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": {},
-        "clientInfo": { "name": "Baton", "version": env!("CARGO_PKG_VERSION") },
+        "clientInfo": { "name": "Baton", "version": version },
     })
 }
 
@@ -334,8 +334,8 @@ trait Rpc {
     async fn notify(&mut self, method: &str) -> Result<(), String>;
 }
 
-async fn handshake<R: Rpc>(rpc: &mut R) -> Result<Handshake, String> {
-    let init = rpc.call("initialize", initialize_params()).await?;
+async fn handshake<R: Rpc>(rpc: &mut R, version: &str) -> Result<Handshake, String> {
+    let init = rpc.call("initialize", initialize_params(version)).await?;
     rpc.notify("notifications/initialized").await?;
     let info = init.get("serverInfo");
     let text = |k: &str| info.and_then(|i| i.get(k)).and_then(Value::as_str).map(str::to_owned);
@@ -410,7 +410,7 @@ fn with_stderr(msg: &str, tail: &Mutex<VecDeque<String>>) -> String {
     }
 }
 
-async fn check_stdio(command: &str, args: &[String], env: &[McpEnvVar]) -> Result<Handshake, String> {
+async fn check_stdio(command: &str, args: &[String], env: &[McpEnvVar], version: &str) -> Result<Handshake, String> {
     let mut cmd = crate::acp::platform_command(command, args);
     if let Some(path) = crate::shell_env::refreshed_path() {
         cmd.env("PATH", path);
@@ -438,7 +438,7 @@ async fn check_stdio(command: &str, args: &[String], env: &[McpEnvVar]) -> Resul
     });
 
     let mut rpc = StdioRpc::new(BufReader::new(stdout), stdin);
-    let outcome = tokio::time::timeout(CHECK_TIMEOUT, handshake(&mut rpc)).await;
+    let outcome = tokio::time::timeout(CHECK_TIMEOUT, handshake(&mut rpc, version)).await;
     drop(rpc);
     let _ = child.kill().await;
     match outcome {
@@ -533,27 +533,27 @@ impl Rpc for HttpRpc {
     }
 }
 
-async fn check_http(url: &str, headers: &[McpEnvVar]) -> Result<Handshake, String> {
+async fn check_http(url: &str, headers: &[McpEnvVar], version: &str) -> Result<Handshake, String> {
     let mut rpc = HttpRpc::new(url, headers)?;
-    match tokio::time::timeout(CHECK_TIMEOUT, handshake(&mut rpc)).await {
+    match tokio::time::timeout(CHECK_TIMEOUT, handshake(&mut rpc, version)).await {
         Ok(r) => r,
         Err(_) => Err("응답이 없어요 (20초)".into()),
     }
 }
 
 /// Start/contact the server and list its tools. Never errors: failures are in the result.
-pub async fn check(server: &McpServerConfig) -> McpCheckResult {
+pub async fn check(server: &McpServerConfig, version: &str) -> McpCheckResult {
     let started = Instant::now();
     let outcome = match &server.transport {
         McpTransport::Stdio { command, args, env } => {
             if command.trim().is_empty() {
                 Err("실행 명령을 입력해 주세요.".to_string())
             } else {
-                check_stdio(command.trim(), args, env).await
+                check_stdio(command.trim(), args, env, version).await
             }
         }
         McpTransport::Http { url, headers } => match validate_url(url) {
-            Ok(()) => check_http(url, headers).await,
+            Ok(()) => check_http(url, headers, version).await,
             Err(e) => Err(e),
         },
     };
@@ -690,7 +690,6 @@ pub fn parse_toml(text: &str) -> Result<Value, String> {
     serde_json::to_value(table).map_err(|e| e.to_string())
 }
 
-#[tauri::command]
 pub fn mcp_parse_toml(text: String) -> Result<Value, String> {
     parse_toml(&text)
 }
@@ -893,7 +892,7 @@ mod tests {
         });
 
         let mut rpc = StdioRpc::new(BufReader::new(cr), cw);
-        let h = handshake(&mut rpc).await.unwrap();
+        let h = handshake(&mut rpc, "0").await.unwrap();
         assert_eq!(h.server_name.as_deref(), Some("fake"));
         assert_eq!(h.server_version.as_deref(), Some("1.2"));
         assert_eq!(h.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["one", "two"]);
@@ -908,12 +907,12 @@ mod tests {
         drop(server);
         let (cr, cw) = split(client);
         let mut rpc = StdioRpc::new(BufReader::new(cr), cw);
-        assert!(handshake(&mut rpc).await.is_err());
+        assert!(handshake(&mut rpc, "0").await.is_err());
     }
 
     #[tokio::test]
     async fn missing_command_reports_start_failure() {
-        let r = check(&stdio_cmd("baton-definitely-not-a-command-xyz")).await;
+        let r = check(&stdio_cmd("baton-definitely-not-a-command-xyz"), "0").await;
         assert!(!r.ok);
         assert!(r.error.is_some());
     }

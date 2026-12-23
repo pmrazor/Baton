@@ -17,8 +17,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::Value;
-use tauri::{AppHandle, Manager, State};
-
+use crate::context::Core;
 use crate::files::FsError;
 use crate::profiles::Profiles;
 
@@ -341,8 +340,7 @@ pub struct Roots {
 }
 
 impl Roots {
-    fn detect(app: &AppHandle, profiles: &Profiles) -> Result<Self, FsError> {
-        let data = app.path().app_data_dir().map_err(|e| FsError::io(e.to_string()))?;
+    fn detect(data: &Path, profiles: &Profiles) -> Self {
         let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
         let mut claude = Vec::new();
         let mut codex = Vec::new();
@@ -358,7 +356,7 @@ impl Roots {
                 _ => {}
             }
         }
-        Ok(Self { claude, codex, worktrees: data.join("worktrees"), backups: data.join("migrate-backups") })
+        Self { claude, codex, worktrees: data.join("worktrees"), backups: data.join("migrate-backups") }
     }
 }
 
@@ -711,27 +709,27 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, FsError> + Se
     tokio::task::spawn_blocking(f).await.map_err(|e| FsError::io(format!("작업이 중단됐어요: {e}")))?
 }
 
-#[tauri::command]
-pub async fn migrate_scan(app: AppHandle, profiles: State<'_, Arc<Profiles>>, workspace: String) -> Result<ScanResult, FsError> {
-    let roots = Roots::detect(&app, &profiles)?;
+fn detect_roots(core: &Core) -> Roots {
+    Roots::detect(core.data_dir(), &core.state::<Arc<Profiles>>())
+}
+
+pub async fn migrate_scan(core: &Core, workspace: String) -> Result<ScanResult, FsError> {
+    let roots = detect_roots(core);
     blocking(move || Ok(scan(&roots, &workspace))).await
 }
 
-#[tauri::command]
-pub async fn migrate_orphans(app: AppHandle, profiles: State<'_, Arc<Profiles>>) -> Result<Vec<Orphan>, FsError> {
-    let roots = Roots::detect(&app, &profiles)?;
+pub async fn migrate_orphans(core: &Core) -> Result<Vec<Orphan>, FsError> {
+    let roots = detect_roots(core);
     blocking(move || Ok(orphans(&roots))).await
 }
 
-#[tauri::command]
 pub async fn migrate_apply(
-    app: AppHandle,
-    profiles: State<'_, Arc<Profiles>>,
+    core: &Core,
     old_path: String,
     new_path: String,
     workspace: Option<String>,
 ) -> Result<Summary, FsError> {
-    let roots = Roots::detect(&app, &profiles)?;
+    let roots = detect_roots(core);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     blocking(move || apply(&roots, &old_path, &new_path, workspace.as_deref(), now)).await
 }

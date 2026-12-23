@@ -825,6 +825,18 @@ export function navigateDiffChunk(key: string, dir: 1 | -1): void {
   targetView.focus();
 }
 
+/** Re-measure a mounted diff session after its container becomes visible again. */
+export function requestDiffMeasure(key: string): void {
+  const session = diffSessions.get(key);
+  if (!session) return;
+  if (session.handle.kind === "split") {
+    session.handle.mergeView.a.requestMeasure();
+    session.handle.mergeView.b.requestMeasure();
+  } else {
+    session.handle.editorView.requestMeasure();
+  }
+}
+
 /** Return the currently focused (or primary) `EditorView` of a mounted diff session. */
 export function getActiveDiffEditorView(key: string): EditorView | null {
   const session = diffSessions.get(key);

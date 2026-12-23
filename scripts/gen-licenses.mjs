@@ -19,7 +19,8 @@ function cargoPackages() {
     }),
   );
   return meta.packages
-    .filter((p) => p.name !== "baton")
+    // Our own crates are not third-party.
+    .filter((p) => !meta.workspace_members.includes(p.id))
     .map((p) => ({
       name: p.name,
       version: p.version,

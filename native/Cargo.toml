@@ -1,0 +1,34 @@
+[package]
+name = "baton-native"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "GPUI prototype of the Baton chat and editor, for the UI migration decision"
+
+# Its own workspace: nothing here is shared with src-tauri.
+[workspace]
+
+# Exact versions, all published on or before 2026-12-09 (see README.md for how the lock file was made).
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
+gpui-component = { version = "=0.13.0", features = [
+    "tree-sitter-bash",
+    "tree-sitter-css",
+    "tree-sitter-diff",
+    "tree-sitter-html",
+    "tree-sitter-javascript",
+    "tree-sitter-markdown",
+    "tree-sitter-python",
+    "tree-sitter-rust",
+    "tree-sitter-toml",
+    "tree-sitter-tsx",
+    "tree-sitter-typescript",
+    "tree-sitter-yaml",
+] }
+gpui-kit-assets = "=0.13.0"
+libc = "=0.2.191"
+serde_json = "=1.0.157"
+
+[dev-dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.16", features = ["test-support"] }

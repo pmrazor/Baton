@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ChevronDown,
   ChevronUp,
@@ -53,6 +54,12 @@ import "./code.css";
 
 export interface CodeEditorProps {
   root: string;
+  /** Optional portal host element for rendering the file tab strip inside the unified Pro tab strip. */
+  tabBarHost?: HTMLElement | null;
+  /** False while a chat tab is shown instead of the editor (keeps CodeEditor mounted). */
+  editorActive?: boolean;
+  /** Called when a user clicks a file tab so the shell can switch focus to the editor. */
+  onActivate?: () => void;
 }
 
 type CmEngine = typeof CmEngineModule;
@@ -183,7 +190,7 @@ interface EditorAreaMenuState {
 
 export default memo(CodeEditor);
 
-function CodeEditor({ root }: CodeEditorProps) {
+function CodeEditor({ root, tabBarHost, editorActive = true, onActivate }: CodeEditorProps) {
   const { tabs, active, jump } = useEditorRoot(root);
   const [, bump] = useState(0);
   const rerender = useCallback(() => bump((n) => n + 1), []);
@@ -220,12 +227,13 @@ function CodeEditor({ root }: CodeEditorProps) {
     setEditorMenu(null);
   }, [active, diffMode]);
 
-  // Keep the active tab scrolled into view.
+  // Keep the active tab scrolled into view while the editor is shown.
   useEffect(() => {
+    if (!editorActive) return;
     stripRef.current
       ?.querySelector(".code-tab.active")
       ?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [active, tabs.length]);
+  }, [active, tabs.length, editorActive, tabBarHost]);
 
   const diffCallbacksRef = useRef<CmDiffEngineModule.DiffCallbacks>({
     onDirtyChange: () => undefined,
@@ -871,13 +879,26 @@ function CodeEditor({ root }: CodeEditorProps) {
 
   // Handle jump-to-line requests on an already-mounted normal tab.
   useEffect(() => {
-    if (!jump || !isNormalReady || jump.path !== active) return;
+    if (!editorActive || !jump || !isNormalReady || jump.path !== active) return;
     const view = cmViewRef.current;
     const engine = engineRef.current;
     if (!view || !engine || activeKeyRef.current !== activeKey) return;
+    view.requestMeasure();
     engine.jumpToLine(view, jump.line);
     clearJump(root, jump.seq);
-  }, [root, active, activeKey, isNormalReady, jump]);
+  }, [root, active, activeKey, isNormalReady, jump, editorActive]);
+
+  // Re-measure CodeMirror / MergeView when the editor becomes visible after being hidden.
+  useEffect(() => {
+    if (!editorActive) return;
+    const measure = () => {
+      cmViewRef.current?.requestMeasure();
+      if (activeKey) diffEngineRef.current?.requestDiffMeasure(activeKey);
+    };
+    measure();
+    const raf = requestAnimationFrame(measure);
+    return () => cancelAnimationFrame(raf);
+  }, [editorActive, activeKey, isNormalReady, isDiffReady]);
 
   // Destroy the EditorView and detach any mounted DiffSession cleanly on unmount while keeping sessions cached.
   useEffect(() => {
@@ -990,7 +1011,7 @@ function CodeEditor({ root }: CodeEditorProps) {
   const activeTabIsDiff = activeTab?.kind === "diff" && !activeTab.commitHash;
   const activeTabDirty = activeTab?.dirty ?? false;
   useEffect(() => {
-    if (!activeTabIsDiff || !activeTabId || activeTabDirty) return;
+    if (!editorActive || !activeTabIsDiff || !activeTabId || activeTabDirty) return;
     let polling = false;
     let disposed = false;
 
@@ -1027,12 +1048,12 @@ function CodeEditor({ root }: CodeEditorProps) {
       window.removeEventListener("focus", onVisibility);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [root, activeTabId, activeTabIsDiff, activeTabDirty, reloadDiffTab]);
+  }, [root, activeTabId, activeTabIsDiff, activeTabDirty, editorActive, reloadDiffTab]);
 
   // Fetch and keep git base text synced for the active normal file tab's change gutter.
   const activeNormalPath = !isDiffTab && isNormalReady ? (activeTab?.path ?? null) : null;
   useEffect(() => {
-    if (!activeTabId || !activeNormalPath) return;
+    if (!editorActive || !activeTabId || !activeNormalPath) return;
     let polling = false;
     let disposed = false;
     let repoDetected = true;
@@ -1063,7 +1084,7 @@ function CodeEditor({ root }: CodeEditorProps) {
       window.removeEventListener("focus", onFocusOrVisible);
       document.removeEventListener("visibilitychange", onFocusOrVisible);
     };
-  }, [root, activeTabId, activeNormalPath, refreshGitBase]);
+  }, [root, activeTabId, activeNormalPath, editorActive, refreshGitBase]);
 
   const handleCloseTab = async (tabId: string) => {
     const tab = getRootEditorView(root).tabs.find((t) => t.id === tabId);
@@ -1250,6 +1271,7 @@ function CodeEditor({ root }: CodeEditorProps) {
   };
 
   const handleKeyDown = (ev: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!editorActive) return;
     if ((ev.metaKey || ev.ctrlKey) && !ev.altKey && ev.key.toLowerCase() === "s") {
       if (activeTab) {
         ev.preventDefault();
@@ -1343,8 +1365,8 @@ function CodeEditor({ root }: CodeEditorProps) {
         ? "삭제됨 · 읽기 전용"
         : "작업 트리";
 
-  return (
-    <div className="code-editor" onKeyDown={handleKeyDown}>
+  const tabStrip =
+    tabs.length > 0 ? (
       <div
         className="code-tabs"
         ref={stripRef}
@@ -1357,7 +1379,7 @@ function CodeEditor({ root }: CodeEditorProps) {
         }}
       >
         {tabs.map((tab) => {
-          const isActive = tab.id === active;
+          const isActive = editorActive && tab.id === active;
           const label =
             tab.kind === "diff"
               ? diffTabLabel(tab.path, !!tab.staged, tab.commitHash)
@@ -1386,7 +1408,10 @@ function CodeEditor({ root }: CodeEditorProps) {
                 className="code-tab-label"
                 role="tab"
                 aria-selected={isActive}
-                onClick={() => activateTab(root, tab.id)}
+                onClick={() => {
+                  activateTab(root, tab.id);
+                  onActivate?.();
+                }}
               >
                 <span className="code-tab-name">{label}</span>
                 {showDeletedBadge && <span className="code-tab-deleted">(삭제됨)</span>}
@@ -1405,6 +1430,11 @@ function CodeEditor({ root }: CodeEditorProps) {
           );
         })}
       </div>
+    ) : null;
+
+  return (
+    <div className="code-editor" onKeyDown={handleKeyDown}>
+      {tabBarHost !== undefined ? (tabBarHost && tabStrip ? createPortal(tabStrip, tabBarHost) : null) : tabStrip}
 
       {activeTab && isDiffTab && (
         <div className="code-diff-toolbar" role="toolbar" aria-label="비교 도구">

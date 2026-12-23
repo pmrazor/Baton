@@ -47,7 +47,8 @@ fn open_externally(app: &AppHandle, url: &Url) {
 /// Builds the main window from its `tauri.conf.json` entry (`create: false`), so
 /// the navigation and new-window guards can be attached.
 pub fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
-    let config = app
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut config = app
         .config()
         .app
         .windows
@@ -55,12 +56,15 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
         .find(|w| w.label == WINDOW_LABEL)
         .cloned()
         .ok_or(tauri::Error::WindowNotFound)?;
+    // Placed by `traffic_lights` instead, so it can change with the UI mode.
+    #[cfg(target_os = "macos")]
+    let traffic_lights = config.traffic_light_position.take();
     let dev_url = if tauri::is_dev() { app.config().build.dev_url.clone() } else { None };
 
     let navigation_app = app.clone();
     let navigation_dev_url = dev_url.clone();
     let new_window_app = app.clone();
-    WebviewWindowBuilder::from_config(app, &config)?
+    let window = WebviewWindowBuilder::from_config(app, &config)?
         .on_navigation(move |url| match classify(url, navigation_dev_url.as_ref()) {
             LinkTarget::App => true,
             LinkTarget::External => {
@@ -76,6 +80,12 @@ pub fn create_main_window(app: &AppHandle) -> tauri::Result<()> {
             NewWindowResponse::Deny
         })
         .build()?;
+    #[cfg(target_os = "macos")]
+    if let Some(position) = traffic_lights {
+        crate::traffic_lights::install(&window, (position.x, position.y))?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = window;
     Ok(())
 }
 

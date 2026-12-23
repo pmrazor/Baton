@@ -12,6 +12,7 @@ import { adapterStatusText, ADAPTER_UPDATED_TEXT } from "./adapterUpdate";
 import McpPanel from "./McpPanel";
 import NotificationsPanel from "./NotificationsPanel";
 import type { State } from "../store";
+import type { UiMode } from "./proLayoutState";
 import { accountKey, DEFAULT_PROFILE, type AdapterCheck, type AgentCliInfo, type AgentInfo, type AgentStatus } from "../types";
 
 const STATUS_LABEL: Record<AgentStatus, string> = {
@@ -25,6 +26,8 @@ const STATUS_LABEL: Record<AgentStatus, string> = {
 interface Props {
   state: State;
   initialTab?: SettingsTab;
+  uiMode: UiMode;
+  onUiMode: (mode: UiMode) => void;
   onAgentsChanged: (agents: AgentInfo[]) => void;
   onProfilesChanged: () => void;
   onTeamsChanged: () => void;
@@ -48,6 +51,8 @@ const SETTINGS_TABS: [SettingsTab, string][] = [
 export default function SettingsModal({
   state,
   initialTab,
+  uiMode,
+  onUiMode,
   onAgentsChanged,
   onProfilesChanged,
   onTeamsChanged,
@@ -96,7 +101,7 @@ export default function SettingsModal({
 
         {tab === "extensions" && <ExtensionsPanel />}
 
-        {tab === "appearance" && <AppearancePanel />}
+        {tab === "appearance" && <AppearancePanel uiMode={uiMode} onUiMode={onUiMode} />}
 
         {tab === "notifications" && <NotificationsPanel />}
 

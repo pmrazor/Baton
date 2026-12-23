@@ -7,6 +7,7 @@ import {
   readRecentCommandIds,
   registerCommand,
   resetCommandRegistry,
+  runCommand,
 } from "./registry";
 
 function createMemoryStorage(): Storage {
@@ -87,6 +88,35 @@ describe("command registry", () => {
     expect(() => executeCommand(listCommands()[0])).not.toThrow();
     expect(run).toHaveBeenCalledOnce();
     expect(readRecentCommandIds()).toEqual([]);
+  });
+
+  it("runCommand executes a registered command and records it as recent", () => {
+    const run = vi.fn();
+    registerCommand({ id: "chat.new", title: "새 대화", run });
+
+    expect(runCommand("chat.new")).toBe(true);
+    expect(run).toHaveBeenCalledOnce();
+    expect(readRecentCommandIds()).toEqual(["chat.new"]);
+  });
+
+  it("runCommand returns false for an unknown id", () => {
+    expect(() => expect(runCommand("missing.cmd")).toBe(false)).not.toThrow();
+    expect(readRecentCommandIds()).toEqual([]);
+  });
+
+  it("runCommand respects when predicate", () => {
+    let allowed = false;
+    const run = vi.fn();
+    registerCommand({ id: "guarded", title: "조건부", when: () => allowed, run });
+
+    expect(runCommand("guarded")).toBe(false);
+    expect(run).not.toHaveBeenCalled();
+    expect(readRecentCommandIds()).toEqual([]);
+
+    allowed = true;
+    expect(runCommand("guarded")).toBe(true);
+    expect(run).toHaveBeenCalledOnce();
+    expect(readRecentCommandIds()).toEqual(["guarded"]);
   });
 });
 

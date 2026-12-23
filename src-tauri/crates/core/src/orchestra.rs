@@ -24,9 +24,9 @@ use axum::routing::post;
 use axum::{Json, Router};
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Semaphore;
 
+use crate::context::Core;
 use crate::hub::{Hub, Launch};
 use crate::profiles::{Profiles, DEFAULT_PROFILE, PROFILE_KEY};
 use crate::teams::{pick_fallback, Member, Team, Teams};
@@ -298,7 +298,7 @@ impl Inbox {
 }
 
 pub struct Orchestra {
-    app: AppHandle,
+    app: Core,
     port: u16,
     leads: Mutex<HashMap<String, Lead>>,
     tasks: Mutex<HashMap<String, Task>>,
@@ -320,12 +320,12 @@ pub struct Orchestra {
 
 impl Orchestra {
     /// Bind the MCP endpoint and start serving it.
-    pub fn start(app: AppHandle) -> std::io::Result<Self> {
+    pub fn start(app: Core) -> std::io::Result<Self> {
         let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
         listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let router = Router::new().route("/mcp", post(handle_mcp).get(method_not_allowed)).with_state(app.clone());
-        tauri::async_runtime::spawn(async move {
+        app.spawn(async move {
             match tokio::net::TcpListener::from_std(listener) {
                 Ok(listener) => {
                     if let Err(e) = axum::serve(listener, router).await {
@@ -336,18 +336,14 @@ impl Orchestra {
             }
         });
         let ticker_app = app.clone();
-        tauri::async_runtime::spawn(async move {
+        app.spawn(async move {
             loop {
                 tokio::time::sleep(STALL_CHECK_EVERY).await;
                 ticker_app.state::<Orchestra>().check_stalls();
                 ticker_app.state::<Orchestra>().check_progress().await;
             }
         });
-        let root = app
-            .path()
-            .app_data_dir()
-            .map(|d| d.join("worktrees"))
-            .unwrap_or_else(|_| std::env::temp_dir().join("baton-worktrees"));
+        let root = app.data_dir().join("worktrees");
         let run_id = random_token()[..4].to_string();
         let (worktrees_dir, run_lock) = match worktree::claim_run_dir(&root, &run_id) {
             Ok((dir, lock)) => (dir, Some(lock)),
@@ -998,7 +994,7 @@ impl Orchestra {
             },
         );
         self.emit_task(&id);
-        tauri::async_runtime::spawn(run_turn(self.app.clone(), token.to_string(), id.clone(), task_text.to_string(), writes, true));
+        self.app.spawn(run_turn(self.app.clone(), token.to_string(), id.clone(), task_text.to_string(), writes, true));
         Ok(json!({ "task_id": id, "status": "queued" }))
     }
 
@@ -1031,7 +1027,7 @@ impl Orchestra {
             task.attachments = attachments;
         }
         self.set_status(id, "queued");
-        tauri::async_runtime::spawn(run_turn(self.app.clone(), token.to_string(), id.to_string(), message.to_string(), writes, false));
+        self.app.spawn(run_turn(self.app.clone(), token.to_string(), id.to_string(), message.to_string(), writes, false));
         Ok(json!({ "task_id": id, "status": "queued" }))
     }
 
@@ -1571,7 +1567,7 @@ fn record_discard(task: &mut Task) {
 /// One turn of a task: start its session if needed, honour the parallel and
 /// write limits, prompt, and record the final answer. If the member hits its
 /// plan limit on the task's first turn, the task moves to a fallback member.
-async fn run_turn(app: AppHandle, token: String, task_id: String, message: String, writes: bool, first: bool) {
+async fn run_turn(app: Core, token: String, task_id: String, message: String, writes: bool, first: bool) {
     let orch = app.state::<Orchestra>();
     let hub = app.state::<Hub>();
     let Some(lead) = orch.lead(&token) else {
@@ -1842,7 +1838,7 @@ async fn run_turn(app: AppHandle, token: String, task_id: String, message: Strin
 /// Start `member`'s session for a task in `cwd`, link it to the task, and
 /// tell the UI (`task-session`) so the task's chat appears with its brief.
 async fn start_session(
-    app: &AppHandle,
+    app: &Core,
     task_id: &str,
     member: &Member,
     cwd: &str,
@@ -1885,7 +1881,7 @@ async fn start_session(
 /// Link a continued task to its predecessor's still-open session: route the
 /// session's updates to the new task and tell the UI (`continued: true`).
 fn continue_session(
-    app: &AppHandle,
+    app: &Core,
     task_id: &str,
     member: &Member,
     cwd: &str,
@@ -1904,7 +1900,7 @@ fn continue_session(
 
 #[allow(clippy::too_many_arguments)]
 fn emit_task_session(
-    app: &AppHandle,
+    app: &Core,
     info: &TaskInfo,
     member: &Member,
     session_id: &str,
@@ -2386,7 +2382,7 @@ async fn method_not_allowed() -> StatusCode {
 }
 
 /// MCP over streamable HTTP, answering every request with plain JSON.
-async fn handle_mcp(State(app): State<AppHandle>, headers: HeaderMap, Json(msg): Json<Value>) -> Response {
+async fn handle_mcp(State(app): State<Core>, headers: HeaderMap, Json(msg): Json<Value>) -> Response {
     let token = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -2411,7 +2407,7 @@ async fn handle_mcp(State(app): State<AppHandle>, headers: HeaderMap, Json(msg):
         "initialize" => Ok(json!({
             "protocolVersion": params.get("protocolVersion").cloned().unwrap_or(json!("2025-06-18")),
             "capabilities": { "tools": {} },
-            "serverInfo": { "name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION") },
+            "serverInfo": { "name": SERVER_NAME, "version": app.version() },
             "instructions": INSTRUCTIONS,
         })),
         "ping" => Ok(json!({})),

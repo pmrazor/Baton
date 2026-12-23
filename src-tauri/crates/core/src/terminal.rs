@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
 use serde_json::json;
-use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::context::Core;
 
 /// How long output is held to batch it with what follows.
 const BATCH: Duration = Duration::from_millis(8);
@@ -62,7 +63,7 @@ pub struct Terminals {
 impl Terminals {
     /// Start a shell for `id`. Does nothing (returns false) if one is running,
     /// so a reloaded webview reattaches to it.
-    fn open(&self, app: &AppHandle, id: String, cwd: &str, cols: u16, rows: u16) -> Result<bool, String> {
+    fn open(&self, app: &Core, id: String, cwd: &str, cols: u16, rows: u16) -> Result<bool, String> {
         if !Path::new(cwd).is_dir() {
             return Err(format!("폴더를 찾을 수 없어요: {cwd}"));
         }
@@ -332,32 +333,29 @@ fn incomplete_tail(bytes: &[u8]) -> usize {
     0
 }
 
-#[tauri::command]
-pub async fn terminal_open(app: AppHandle, id: String, cwd: String, cols: u16, rows: u16) -> Result<bool, String> {
+pub async fn terminal_open(core: &Core, id: String, cwd: String, cols: u16, rows: u16) -> Result<bool, String> {
+    let app = core.clone();
     tokio::task::spawn_blocking(move || app.state::<Terminals>().open(&app, id, &cwd, cols, rows))
         .await
         .map_err(|e| e.to_string())?
 }
 
 /// Only queues the input for the terminal's writer thread.
-#[tauri::command]
-pub fn terminal_write(terminals: State<'_, Terminals>, id: String, data: String) -> Result<(), String> {
-    terminals.write(&id, data)
+pub fn terminal_write(core: &Core, id: String, data: String) -> Result<(), String> {
+    core.state::<Terminals>().write(&id, data)
 }
 
-#[tauri::command]
-pub fn terminal_resize(terminals: State<'_, Terminals>, id: String, cols: u16, rows: u16) -> Result<(), String> {
-    terminals.resize(&id, cols, rows)
+pub fn terminal_resize(core: &Core, id: String, cols: u16, rows: u16) -> Result<(), String> {
+    core.state::<Terminals>().resize(&id, cols, rows)
 }
 
-#[tauri::command]
-pub fn terminal_list(terminals: State<'_, Terminals>) -> Vec<TerminalInfo> {
-    terminals.list()
+pub fn terminal_list(core: &Core) -> Vec<TerminalInfo> {
+    core.state::<Terminals>().list()
 }
 
 /// Off the main thread: closing a Windows pseudoconsole can wait on its output.
-#[tauri::command]
-pub async fn terminal_close(app: AppHandle, id: String) -> Result<(), String> {
+pub async fn terminal_close(core: &Core, id: String) -> Result<(), String> {
+    let app = core.clone();
     tokio::task::spawn_blocking(move || app.state::<Terminals>().close(&id)).await.map_err(|e| e.to_string())
 }
 

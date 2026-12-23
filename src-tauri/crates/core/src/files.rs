@@ -632,21 +632,18 @@ pub fn trash_entry(root: &str, path: &str) -> Result<(), FsError> {
     trash::delete(&target).map_err(|e| FsError::io(format!("휴지통으로 옮기지 못했어요: {e}")))
 }
 
-#[tauri::command]
 pub async fn fs_list(root: String, dir: String) -> Result<Vec<FsEntry>, FsError> {
     tokio::task::spawn_blocking(move || list_dir(&root, &dir))
         .await
         .map_err(|e| FsError::io(format!("작업 실행에 실패했어요: {e}")))?
 }
 
-#[tauri::command]
 pub async fn fs_read(root: String, path: String) -> Result<FileContent, FsError> {
     tokio::task::spawn_blocking(move || read_file(&root, &path))
         .await
         .map_err(|e| FsError::io(format!("작업 실행에 실패했어요: {e}")))?
 }
 
-#[tauri::command]
 pub async fn fs_write(
     root: String,
     path: String,
@@ -658,42 +655,36 @@ pub async fn fs_write(
         .map_err(|e| FsError::io(format!("작업 실행에 실패했어요: {e}")))?
 }
 
-#[tauri::command]
 pub async fn fs_stat(root: String, paths: Vec<String>) -> Result<Vec<Option<u64>>, FsError> {
     tokio::task::spawn_blocking(move || stat_files(&root, &paths))
         .await
         .map_err(|e| FsError::io(format!("작업 실행에 실패했어요: {e}")))?
 }
 
-#[tauri::command]
 pub async fn fs_create_file(root: String, path: String) -> Result<(), FsError> {
     tokio::task::spawn_blocking(move || create_file(&root, &path))
         .await
         .map_err(|e| FsError::io(format!("작업 실행에 실패했어요: {e}")))?
 }
 
-#[tauri::command]
 pub async fn fs_create_dir(root: String, path: String) -> Result<(), FsError> {
     tokio::task::spawn_blocking(move || create_dir(&root, &path))
         .await
         .map_err(|e| FsError::io(format!("작업 실행에 실패했어요: {e}")))?
 }
 
-#[tauri::command]
 pub async fn fs_rename(root: String, from: String, to: String) -> Result<(), FsError> {
     tokio::task::spawn_blocking(move || rename_entry(&root, &from, &to))
         .await
         .map_err(|e| FsError::io(format!("작업 실행에 실패했어요: {e}")))?
 }
 
-#[tauri::command]
 pub async fn fs_copy(root: String, from: String, to_dir: String) -> Result<String, FsError> {
     tokio::task::spawn_blocking(move || copy_entry(&root, &from, &to_dir))
         .await
         .map_err(|e| FsError::io(format!("작업 실행에 실패했어요: {e}")))?
 }
 
-#[tauri::command]
 pub async fn fs_trash(root: String, path: String) -> Result<(), FsError> {
     tokio::task::spawn_blocking(move || trash_entry(&root, &path))
         .await

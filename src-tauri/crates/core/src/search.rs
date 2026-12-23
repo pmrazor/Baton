@@ -320,7 +320,6 @@ pub(crate) fn search(
     Ok(result)
 }
 
-#[tauri::command]
 pub async fn search_text(root: String, query: String, opts: SearchOptions) -> Result<SearchResult, FsError> {
     let seq = SEARCH_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
     tokio::task::spawn_blocking(move || {
@@ -369,7 +368,6 @@ pub(crate) fn list_files_in(root: &str, limit: Option<usize>) -> Result<Vec<Stri
     Ok(files)
 }
 
-#[tauri::command]
 pub async fn list_files(root: String, limit: Option<usize>) -> Result<Vec<String>, FsError> {
     tokio::task::spawn_blocking(move || list_files_in(&root, limit))
         .await

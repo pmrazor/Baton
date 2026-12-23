@@ -703,72 +703,58 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
     tokio::task::spawn_blocking(f).await.map_err(|e| format!("작업 실행에 실패했어요: {e}"))?
 }
 
-#[tauri::command]
 pub async fn git_status(root: String) -> Result<GitStatus, String> {
     blocking(move || status(&root)).await
 }
 
-#[tauri::command]
 pub async fn git_stage(root: String, paths: Vec<String>) -> Result<(), String> {
     blocking(move || stage(&root, &paths)).await
 }
 
-#[tauri::command]
 pub async fn git_unstage(root: String, paths: Vec<String>) -> Result<(), String> {
     blocking(move || unstage(&root, &paths)).await
 }
 
-#[tauri::command]
 pub async fn git_discard(root: String, paths: Vec<String>) -> Result<(), String> {
     blocking(move || discard(&root, &paths)).await
 }
 
-#[tauri::command]
 pub async fn git_commit(root: String, message: String, amend: bool) -> Result<String, String> {
     blocking(move || commit(&root, &message, amend)).await
 }
 
-#[tauri::command]
 pub async fn git_branches(root: String) -> Result<Vec<Branch>, String> {
     blocking(move || branches(&root)).await
 }
 
-#[tauri::command]
 pub async fn git_checkout(root: String, branch: String, create: bool) -> Result<(), String> {
     blocking(move || checkout(&root, &branch, create)).await
 }
 
-#[tauri::command]
 pub async fn git_fetch(root: String) -> Result<(), String> {
     blocking(move || fetch(&root)).await
 }
 
-#[tauri::command]
 pub async fn git_pull(root: String) -> Result<(), String> {
     blocking(move || pull(&root)).await
 }
 
-#[tauri::command]
 pub async fn git_push(root: String) -> Result<(), String> {
     blocking(move || push(&root)).await
 }
 
-#[tauri::command]
 pub async fn git_init(root: String) -> Result<(), String> {
     blocking(move || init(&root)).await
 }
 
-#[tauri::command]
 pub async fn git_log(root: String, skip: Option<u32>, limit: Option<u32>) -> Result<Vec<Commit>, String> {
     blocking(move || log(&root, skip.unwrap_or(0), limit.unwrap_or(DEFAULT_LOG_LIMIT))).await
 }
 
-#[tauri::command]
 pub async fn git_commit_files(root: String, hash: String) -> Result<Vec<CommitFile>, String> {
     blocking(move || commit_files(&root, &hash)).await
 }
 
-#[tauri::command]
 pub async fn git_diff_commit_texts(
     root: String,
     hash: String,
@@ -778,12 +764,10 @@ pub async fn git_diff_commit_texts(
     blocking(move || diff_commit_texts(&root, &hash, &path, orig_path.as_deref())).await
 }
 
-#[tauri::command]
 pub async fn git_branch_at(root: String, name: String, hash: String) -> Result<(), String> {
     blocking(move || branch_at(&root, &name, &hash)).await
 }
 
-#[tauri::command]
 pub async fn git_refs_stamp(root: String) -> Result<String, String> {
     blocking(move || refs_stamp(&root)).await
 }

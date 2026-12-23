@@ -91,14 +91,6 @@ const TABS: readonly TabEntry[] = [
   ["logs", "로그"],
 ];
 
-export const PRO_TABS: readonly TabEntry[] = [
-  ["chat", "대화"],
-  ["code", "코드"],
-  ["terminal", "터미널"],
-  ["activity", "활동"],
-  ["logs", "로그"],
-];
-
 interface BarProps {
   state: State;
   session: Session | null;
@@ -142,17 +134,15 @@ export function TabBar(p: {
   cwd: string | null;
   tab: Tab;
   onTab: (tab: Tab) => void;
-  tabs?: readonly TabEntry[];
-  right?: ReactNode;
 }) {
-  const { session, cwd, tab, onTab, tabs = TABS, right } = p;
+  const { session, cwd, tab, onTab } = p;
   const started = !!session && !session.draft;
   // Code and terminal only need a folder, so they work for a draft too (and then
   // 대화 must stay clickable to get back).
   const enabled = (id: Tab) => (id === "code" || id === "terminal" || id === "chat" ? started || !!cwd : started);
   return (
     <nav className="tab-bar">
-      {tabs.map(([id, label]) => (
+      {TABS.map(([id, label]) => (
         <button
           key={id}
           className={tab === id ? "active" : ""}
@@ -162,7 +152,6 @@ export function TabBar(p: {
           {label}
         </button>
       ))}
-      {right && <div className="tab-bar-right">{right}</div>}
     </nav>
   );
 }
@@ -458,6 +447,8 @@ export function ConversationView(p: ChatViewProps & { agentName: (id: string) =>
     if (!thread || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(pinToBottom);
     observer.observe(thread);
+    // The view itself shrinks when a panel opens below it.
+    if (listRef.current) observer.observe(listRef.current);
     return () => observer.disconnect();
   }, []);
 
@@ -557,15 +548,17 @@ export function ConversationView(p: ChatViewProps & { agentName: (id: string) =>
 export function ActivityView({ session }: { session: Session }) {
   const tools = session.items.filter((i): i is Extract<ChatItem, { kind: "tool" }> => i.kind === "tool");
   return (
-    <div className="scroll">
-      <div className="thread">
-        {tools.length === 0 ? (
-          <p className="muted center">아직 실행된 도구가 없어요.</p>
-        ) : (
-          tools.map((t) => <ToolRow key={t.id} item={t} />)
-        )}
+    <ChatRootContext.Provider value={session.cwd}>
+      <div className="scroll">
+        <div className="thread">
+          {tools.length === 0 ? (
+            <p className="muted center">아직 실행된 도구가 없어요.</p>
+          ) : (
+            tools.map((t) => <ToolRow key={t.id} item={t} />)
+          )}
+        </div>
       </div>
-    </div>
+    </ChatRootContext.Provider>
   );
 }
 

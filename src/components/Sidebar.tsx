@@ -1,9 +1,8 @@
-import { Fragment, memo, useContext, useEffect, useState, type ComponentType, type MouseEvent } from "react";
+import { Fragment, memo, useCallback, useContext, useEffect, useMemo, useState, type MouseEvent } from "react";
 import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
-  Columns2,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -21,23 +20,9 @@ import {
 } from "lucide-react";
 import { isTaskActive, sessionKey, type AgentInfo, type PermissionRequest, type Team } from "../types";
 import type { ListedSession } from "../stable";
-import type { ProViewId, UiMode } from "./proLayoutState";
 import { canReviewChanges, taskLabel, taskTone, TeamsContext } from "./taskLabels";
+import ContextMenu, { type ContextMenuSection } from "./ContextMenu";
 import logo from "../assets/logo.png";
-
-export interface ProRailViewItem {
-  id: ProViewId;
-  label: string;
-  icon: ComponentType<{ size?: number }>;
-}
-
-export interface ProRailConfig {
-  views: readonly ProRailViewItem[];
-  activeView: ProViewId | null;
-  onToggleView: (id: ProViewId) => void;
-  onToggleSubSidebar: () => void;
-  onSwitchSimple: () => void;
-}
 
 export interface RailProps {
   workspaces: string[];
@@ -55,7 +40,6 @@ export interface RailProps {
   onActivate: (key: string) => void;
   onToggleRail?: () => void;
   onOpenSettings: () => void;
-  pro?: ProRailConfig;
 }
 
 interface Props extends RailProps {
@@ -66,8 +50,6 @@ interface Props extends RailProps {
   /** Icon-only rail instead of the full sidebar. */
   rail: boolean;
   onToggleRail: () => void;
-  uiMode: UiMode;
-  onUiMode: (mode: UiMode) => void;
 }
 
 export const baseName = (p: string) => p.split(/[\\/]/).filter(Boolean).at(-1) ?? p;
@@ -115,15 +97,6 @@ function Sidebar(p: Props) {
         </button>
       </div>
 
-      <div className="ui-mode-toggle" role="group" aria-label="화면 모드">
-        <button type="button" aria-pressed={p.uiMode === "simple"} onClick={() => p.onUiMode("simple")}>
-          심플
-        </button>
-        <button type="button" aria-pressed={p.uiMode === "pro"} onClick={() => p.onUiMode("pro")}>
-          프로
-        </button>
-      </div>
-
       <div className="section-head">
         <span>워크스페이스</span>
         <button className="icon-btn" title="폴더 추가" onClick={p.onAddWorkspace}>
@@ -144,6 +117,7 @@ function Sidebar(p: Props) {
             .sort((a, b) => b.updatedAt - a.updatedAt);
           const childrenOf = (lead: ListedSession) =>
             p.sessions.filter((s) => s.parent?.key === lead.key).sort((a, b) => a.createdAt - b.createdAt);
+          void childrenOf;
           const isOpen = !collapsed[ws];
           const selected = ws === p.workspace;
           return (
@@ -186,92 +160,21 @@ function Sidebar(p: Props) {
                 </button>
               </div>
 
-              {isOpen &&
-                sessions.map((s) => (
-                  <Fragment key={s.key}>
-                  <div className={`session-row ${s.key === p.activeKey ? "active" : ""}`}>
-                    <button className="session-main" onClick={() => p.onActivate(s.key)}>
-                      <span className="ellipsis">{s.title}</span>
-                      {s.lead && <span className="lead-tag">총괄</span>}
-                      <span className="session-meta">
-                        {waiting.has(s.key) ? (
-                          <Lock size={12} className="waiting" aria-label="응답 대기" />
-                        ) : s.busy ? (
-                          <span className="spinner" aria-label="응답 중" />
-                        ) : (
-                          <span className="time">{relativeTime(s.updatedAt)}</span>
-                        )}
-                      </span>
-                    </button>
-                    <button className="icon-btn sm close" title="대화 삭제" onClick={() => p.onCloseSession(s.key)}>
-                      <X size={13} />
-                    </button>
-                  </div>
-                  {(() => {
-                    const { active, finished } = splitTasks(s, childrenOf(s), waiting);
-                    const row = (c: ListedSession, done: boolean) => (
-                      <div
-                        key={c.key}
-                        className={`session-row child ${done ? "done" : ""} ${c.key === p.activeKey ? "active" : ""}`}
-                      >
-                        <button
-                          className="session-main"
-                          title={taskLabel(s, c, waiting, teams)}
-                          onClick={() => p.onActivate(c.key)}
-                        >
-                          <span className={`dot task-dot ${taskTone(s, c, waiting)}`} />
-                          <span className="ellipsis">{c.title}</span>
-                        </button>
-                      </div>
-                    );
-                    // Keep the open chat visible even if its group is folded.
-                    const open = showDone[s.key] || finished.some((c) => c.key === p.activeKey);
-                    const recent = recentFinished(finished, !!showAllDone[s.key], p.activeKey);
-                    return (
-                      <>
-                        {active.map((c) => row(c, false))}
-                        {finished.length > 0 && (
-                          <div className="session-row child done-toggle">
-                            <button
-                              className="session-main"
-                              onClick={() => {
-                                // Folding away the task being viewed goes back to its lead.
-                                if (open && finished.some((c) => c.key === p.activeKey)) p.onActivate(s.key);
-                                setShowDone((o) => ({ ...o, [s.key]: !open }));
-                              }}
-                            >
-                              {open ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                              <span className="ellipsis">완료된 작업 {finished.length}개</span>
-                            </button>
-                          </div>
-                        )}
-                        {open && recent.shown.map((c) => row(c, true))}
-                        {open && finished.length > RECENT_DONE_LIMIT && (
-                          <div className="session-row child done-toggle">
-                            <button
-                              className="session-main"
-                              onClick={() => {
-                                if (recent.expanded) {
-                                  // Folding away an older task being viewed goes back to its lead.
-                                  if (recent.activeOlder) p.onActivate(s.key);
-                                  setShowAllDone((o) => ({ ...o, [s.key]: false }));
-                                } else {
-                                  setShowAllDone((o) => ({ ...o, [s.key]: true }));
-                                }
-                              }}
-                            >
-                              <MoreHorizontal size={13} />
-                              <span className="ellipsis">
-                                {recent.expanded ? "이전 작업 접기" : `이전 작업 ${recent.hidden}개 더 보기`}
-                              </span>
-                            </button>
-                          </div>
-                        )}
-                      </>
-                    );
-                  })()}
-                  </Fragment>
-                ))}
+              {isOpen && (
+                <WorkspaceSessionRows
+                  sessions={sessions}
+                  allSessions={p.sessions}
+                  teams={teams}
+                  activeKey={p.activeKey}
+                  waiting={waiting}
+                  showDone={showDone}
+                  showAllDone={showAllDone}
+                  setShowDone={setShowDone}
+                  setShowAllDone={setShowAllDone}
+                  onActivate={p.onActivate}
+                  onCloseSession={p.onCloseSession}
+                />
+              )}
             </div>
           );
         })}
@@ -284,6 +187,163 @@ function Sidebar(p: Props) {
     </aside>
   );
 }
+
+function WorkspaceSessionRows(p: {
+  sessions: ListedSession[];
+  allSessions: ListedSession[];
+  teams: Team[];
+  activeKey: string | null;
+  waiting: Set<string>;
+  showDone: Record<string, boolean>;
+  showAllDone: Record<string, boolean>;
+  setShowDone: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
+  setShowAllDone: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
+  onActivate: (key: string) => void;
+  onCloseSession: (key: string) => void;
+}) {
+  const childrenOf = (lead: ListedSession) =>
+    p.allSessions.filter((s) => s.parent?.key === lead.key).sort((a, b) => a.createdAt - b.createdAt);
+
+  return (
+    <>
+      {p.sessions.map((s) => (
+        <Fragment key={s.key}>
+          <div className={`session-row ${s.key === p.activeKey ? "active" : ""}`}>
+            <button className="session-main" onClick={() => p.onActivate(s.key)}>
+              <span className="ellipsis">{s.title}</span>
+              {s.lead && <span className="lead-tag">총괄</span>}
+              <span className="session-meta">
+                {p.waiting.has(s.key) ? (
+                  <Lock size={12} className="waiting" aria-label="응답 대기" />
+                ) : s.busy ? (
+                  <span className="spinner" aria-label="응답 중" />
+                ) : (
+                  <span className="time">{relativeTime(s.updatedAt)}</span>
+                )}
+              </span>
+            </button>
+            <button className="icon-btn sm close" title="대화 삭제" onClick={() => p.onCloseSession(s.key)}>
+              <X size={13} />
+            </button>
+          </div>
+          {(() => {
+            const { active, finished } = splitTasks(s, childrenOf(s), p.waiting);
+            const row = (c: ListedSession, done: boolean) => (
+              <div
+                key={c.key}
+                className={`session-row child ${done ? "done" : ""} ${c.key === p.activeKey ? "active" : ""}`}
+              >
+                <button
+                  className="session-main"
+                  title={taskLabel(s, c, p.waiting, p.teams)}
+                  onClick={() => p.onActivate(c.key)}
+                >
+                  <span className={`dot task-dot ${taskTone(s, c, p.waiting)}`} />
+                  <span className="ellipsis">{c.title}</span>
+                </button>
+              </div>
+            );
+            // Keep the open chat visible even if its group is folded.
+            const open = p.showDone[s.key] || finished.some((c) => c.key === p.activeKey);
+            const recent = recentFinished(finished, !!p.showAllDone[s.key], p.activeKey);
+            return (
+              <>
+                {active.map((c) => row(c, false))}
+                {finished.length > 0 && (
+                  <div className="session-row child done-toggle">
+                    <button
+                      className="session-main"
+                      onClick={() => {
+                        // Folding away the task being viewed goes back to its lead.
+                        if (open && finished.some((c) => c.key === p.activeKey)) p.onActivate(s.key);
+                        p.setShowDone((o) => ({ ...o, [s.key]: !open }));
+                      }}
+                    >
+                      {open ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                      <span className="ellipsis">완료된 작업 {finished.length}개</span>
+                    </button>
+                  </div>
+                )}
+                {open && recent.shown.map((c) => row(c, true))}
+                {open && finished.length > RECENT_DONE_LIMIT && (
+                  <div className="session-row child done-toggle">
+                    <button
+                      className="session-main"
+                      onClick={() => {
+                        if (recent.expanded) {
+                          // Folding away an older task being viewed goes back to its lead.
+                          if (recent.activeOlder) p.onActivate(s.key);
+                          p.setShowAllDone((o) => ({ ...o, [s.key]: false }));
+                        } else {
+                          p.setShowAllDone((o) => ({ ...o, [s.key]: true }));
+                        }
+                      }}
+                    >
+                      <MoreHorizontal size={13} />
+                      <span className="ellipsis">
+                        {recent.expanded ? "이전 작업 접기" : `이전 작업 ${recent.hidden}개 더 보기`}
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </>
+            );
+          })()}
+        </Fragment>
+      ))}
+    </>
+  );
+}
+
+/** Conversation list for the Pro mode "대화" side bar view, reusing Simple mode's rows. */
+export const ProChatsView = memo(function ProChatsView(p: {
+  workspace: string;
+  sessions: ListedSession[];
+  teams?: Team[];
+  activeKey: string | null;
+  permissions: Pick<PermissionRequest, "agentId" | "sessionId">[];
+  onActivate: (key: string) => void;
+  onCloseSession: (key: string) => void;
+  onNewChat: (workspace?: string) => void;
+}) {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => tick((n) => n + 1), TIME_REFRESH_MS);
+    return () => clearInterval(timer);
+  }, []);
+  const contextTeams = useContext(TeamsContext);
+  const teams = p.teams ?? contextTeams;
+  const [showDone, setShowDone] = useState<Record<string, boolean>>({});
+  const [showAllDone, setShowAllDone] = useState<Record<string, boolean>>({});
+  const waiting = new Set(p.permissions.map((r) => sessionKey(r.agentId, r.sessionId)));
+  const sessions = p.sessions
+    .filter((s) => s.cwd === p.workspace && !s.draft && !(s.parent && p.sessions.some((l) => l.key === s.parent!.key)))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+
+  return (
+    <div className="pro-chats-list">
+      {sessions.length === 0 ? (
+        <button type="button" className="empty-hint" onClick={() => p.onNewChat(p.workspace)}>
+          새 대화를 시작해 보세요
+        </button>
+      ) : (
+        <WorkspaceSessionRows
+          sessions={sessions}
+          allSessions={p.sessions}
+          teams={teams}
+          activeKey={p.activeKey}
+          waiting={waiting}
+          showDone={showDone}
+          showAllDone={showAllDone}
+          setShowDone={setShowDone}
+          setShowAllDone={setShowAllDone}
+          onActivate={p.onActivate}
+          onCloseSession={p.onCloseSession}
+        />
+      )}
+    </div>
+  );
+});
 
 /**
  * Split a lead's task chats: still in play (running, queued, asking
@@ -318,83 +378,211 @@ export function recentFinished<T extends { key: string }>(
   return { shown: finished.slice(cut), hidden: cut, expanded: false, activeOlder: false };
 }
 
-type Tip = { text: string; x: number; y: number };
+export type RailTip = { text: string; x: number; y: number };
 
-export const Rail = memo(function Rail(p: RailProps) {
+export type RailTipFor = (text: string) => {
+  "aria-label": string;
+  onMouseEnter: (e: MouseEvent<HTMLElement>) => void;
+  onMouseLeave: () => void;
+};
+
+/** Tooltip state for scrollable icon rails, drawn fixed beside the hovered item. */
+export function useRailTip() {
+  const [tip, setTip] = useState<RailTip | null>(null);
+  const clearTip = useCallback(() => setTip(null), []);
+  const tipFor = useCallback<RailTipFor>(
+    (text) => ({
+      "aria-label": text,
+      onMouseEnter: (e: MouseEvent<HTMLElement>) => {
+        const r = e.currentTarget.getBoundingClientRect();
+        setTip({ text, x: r.right + 8, y: r.top + r.height / 2 });
+      },
+      onMouseLeave: () => setTip(null),
+    }),
+    [],
+  );
+  return { tip, tipFor, clearTip };
+}
+
+export function RailTooltip({ tip }: { tip: RailTip | null }) {
+  if (!tip) return null;
+  return (
+    <div className="rail-tip" style={{ left: tip.x, top: tip.y }} role="tooltip">
+      {tip.text}
+    </div>
+  );
+}
+
+export interface RailChatsProps {
+  workspace: string;
+  sessions: ListedSession[];
+  teams?: Team[];
+  activeKey: string | null;
+  permissions: Pick<PermissionRequest, "agentId" | "sessionId">[];
+  tipFor: RailTipFor;
+  onActivate: (key: string) => void;
+  /** Given: right-clicking a conversation offers to delete it. */
+  onCloseSession?: (key: string) => void;
+  onNewChat: (workspace?: string) => void;
+}
+
+const CHAT_MENU: ContextMenuSection<"delete">[] = [
+  { id: "main", items: [{ id: "delete", label: "대화 삭제…", danger: true }] },
+];
+
+/** Icon-only conversation and task list shared by simple-mode `Rail` and Pro-mode `ProActivityBar`. */
+export const RailChats = memo(function RailChats(p: RailChatsProps) {
   const contextTeams = useContext(TeamsContext);
   const teams = p.teams ?? contextTeams;
-  const waiting = new Set(p.permissions.map((r) => sessionKey(r.agentId, r.sessionId)));
-  // Workspaces whose chats are unfolded under their letter (simple mode rail only).
-  const [open, setOpen] = useState<Record<string, boolean>>(() => (p.workspace ? { [p.workspace]: true } : {}));
+  const waiting = useMemo(
+    () => new Set(p.permissions.map((r) => sessionKey(r.agentId, r.sessionId))),
+    [p.permissions],
+  );
   // Leads whose finished tasks are unfolded.
   const [showDone, setShowDone] = useState<Record<string, boolean>>({});
   // Leads whose older finished tasks (beyond the recent few) are unfolded too.
   const [showAllDone, setShowAllDone] = useState<Record<string, boolean>>({});
-  // The rail scrolls, which would clip a CSS tooltip, so draw one fixed beside the hovered item.
-  const [tip, setTip] = useState<Tip | null>(null);
-  const tipFor = (text: string) => ({
-    "aria-label": text,
-    onMouseEnter: (e: MouseEvent<HTMLElement>) => {
-      const r = e.currentTarget.getBoundingClientRect();
-      setTip({ text, x: r.right + 8, y: r.top + r.height / 2 });
-    },
-    onMouseLeave: () => setTip(null),
-  });
-
-  const pro = p.pro;
-  // In pro mode the logo is the way back to simple mode; the sub-sidebar opens
-  // and closes from its view buttons (and its own ×).
-  const logoTip = pro ? "심플 모드로 전환" : "사이드바 펼치기";
-  const LogoHoverIcon = pro ? Columns2 : PanelLeftOpen;
+  const [menu, setMenu] = useState<{ key: string; x: number; y: number } | null>(null);
+  const chats = p.sessions
+    .filter(
+      (s) => s.cwd === p.workspace && !s.draft && !(s.parent && p.sessions.some((l) => l.key === s.parent!.key)),
+    )
+    .sort((a, b) => b.updatedAt - a.updatedAt);
 
   return (
-    <aside className="sidebar rail" onScroll={() => setTip(null)}>
-      <div className="rail-top" data-tauri-drag-region>
+    <div className="rail-chats">
+      {chats.length === 0 && (
         <button
-          className="rail-logo"
-          onClick={pro ? pro.onSwitchSimple : p.onToggleRail}
-          {...tipFor(logoTip)}
+          type="button"
+          className="icon-btn rail-chat"
+          onClick={() => p.onNewChat(p.workspace)}
+          {...p.tipFor("이 폴더에서 새 대화")}
         >
-          <img src={logo} alt="" />
-          <LogoHoverIcon size={18} className="rail-logo-hover" />
-        </button>
-      </div>
-      {pro ? (
-        <>
-          <div className="rail-divider" />
-          {pro.views.map((view) => {
-            const ViewIcon = view.icon;
-            const active = pro.activeView === view.id;
-            return (
-              <button
-                key={view.id}
-                className={`icon-btn rail-btn rail-view-btn ${active ? "active" : ""}`}
-                aria-pressed={active}
-                onClick={() => pro.onToggleView(view.id)}
-                {...tipFor(view.label)}
-              >
-                <ViewIcon size={18} />
-              </button>
-            );
-          })}
-        </>
-      ) : (
-        <button className="icon-btn rail-btn" onClick={() => p.onNewChat()} {...tipFor("새 대화")}>
-          <SquarePen size={18} />
+          <SquarePen size={15} />
         </button>
       )}
+      {chats.map((c) => {
+        const Icon = c.lead ? Workflow : MessageSquare;
+        const { active, finished } = splitTasks(
+          c,
+          p.sessions.filter((s) => s.parent?.key === c.key).sort((a, b) => a.createdAt - b.createdAt),
+          waiting,
+        );
+        const doneOpen = showDone[c.key] || finished.some((f) => f.key === p.activeKey);
+        const recent = recentFinished(finished, !!showAllDone[c.key], p.activeKey);
+        const dot = (t: ListedSession, done: boolean) => (
+          <button
+            key={t.key}
+            type="button"
+            className={`rail-task ${done ? "done" : ""} ${t.key === p.activeKey ? "active" : ""}`}
+            onClick={() => p.onActivate(t.key)}
+            {...p.tipFor(taskLabel(c, t, waiting, teams))}
+          >
+            <span className={`dot task-dot ${taskTone(c, t, waiting)}`} />
+          </button>
+        );
+        return (
+          <Fragment key={c.key}>
+            <button
+              type="button"
+              className={`rail-chat ${c.key === p.activeKey ? "active" : ""} ${c.lead ? "lead" : ""}`}
+              onClick={() => p.onActivate(c.key)}
+              onContextMenu={
+                p.onCloseSession &&
+                ((e) => {
+                  e.preventDefault();
+                  setMenu({ key: c.key, x: e.clientX, y: e.clientY });
+                })
+              }
+              {...p.tipFor(c.lead ? `${c.title} · 총괄` : c.title)}
+            >
+              <Icon size={15} />
+              {waiting.has(c.key) ? (
+                <span className="rail-badge waiting" />
+              ) : (
+                c.busy && <span className="rail-badge busy" />
+              )}
+            </button>
+            {active.map((t) => dot(t, false))}
+            {finished.length > 0 && (
+              <button
+                type="button"
+                className="rail-task rail-done-toggle"
+                aria-expanded={doneOpen}
+                onClick={() => {
+                  // Folding away the task being viewed goes back to its lead.
+                  if (doneOpen && finished.some((f) => f.key === p.activeKey)) p.onActivate(c.key);
+                  setShowDone((o) => ({ ...o, [c.key]: !doneOpen }));
+                }}
+                {...p.tipFor(`완료된 작업 ${finished.length}개 ${doneOpen ? "접기" : "펼치기"}`)}
+              >
+                {doneOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              </button>
+            )}
+            {doneOpen && recent.shown.map((t) => dot(t, true))}
+            {doneOpen && finished.length > RECENT_DONE_LIMIT && (
+              <button
+                type="button"
+                className="rail-task rail-done-toggle"
+                aria-expanded={recent.expanded}
+                onClick={() => {
+                  if (recent.expanded) {
+                    // Folding away an older task being viewed goes back to its lead.
+                    if (recent.activeOlder) p.onActivate(c.key);
+                    setShowAllDone((o) => ({ ...o, [c.key]: false }));
+                  } else {
+                    setShowAllDone((o) => ({ ...o, [c.key]: true }));
+                  }
+                }}
+                {...p.tipFor(recent.expanded ? "이전 작업 접기" : `이전 작업 ${recent.hidden}개 더 보기`)}
+              >
+                <MoreHorizontal size={13} />
+              </button>
+            )}
+          </Fragment>
+        );
+      })}
+      {menu && (
+        <ContextMenu
+          x={menu.x}
+          y={menu.y}
+          sections={CHAT_MENU}
+          ariaLabel="대화 메뉴"
+          onSelect={() => p.onCloseSession?.(menu.key)}
+          onClose={() => setMenu(null)}
+        />
+      )}
+    </div>
+  );
+});
+
+export const Rail = memo(function Rail(p: RailProps) {
+  const waiting = new Set(p.permissions.map((r) => sessionKey(r.agentId, r.sessionId)));
+  // Workspaces whose chats are unfolded under their letter (simple mode rail only).
+  const [open, setOpen] = useState<Record<string, boolean>>(() => (p.workspace ? { [p.workspace]: true } : {}));
+  // The rail scrolls, which would clip a CSS tooltip, so draw one fixed beside the hovered item.
+  const { tip, tipFor, clearTip } = useRailTip();
+
+  return (
+    <aside className="sidebar rail" onScroll={clearTip}>
+      <div className="rail-top" data-tauri-drag-region>
+        <button className="rail-logo" onClick={p.onToggleRail} {...tipFor("사이드바 펼치기")}>
+          <img src={logo} alt="" />
+          <PanelLeftOpen size={18} className="rail-logo-hover" />
+        </button>
+      </div>
+      <button className="icon-btn rail-btn" onClick={() => p.onNewChat()} {...tipFor("새 대화")}>
+        <SquarePen size={18} />
+      </button>
 
       <div className="rail-divider" />
 
-      <nav className="rail-workspaces" onScroll={() => setTip(null)}>
+      <nav className="rail-workspaces" onScroll={clearTip}>
         {p.workspaces.map((ws) => {
           const all = p.sessions.filter((s) => s.cwd === ws);
           const flag = all.some((s) => waiting.has(s.key)) ? "waiting" : all.some((s) => s.busy) ? "busy" : null;
           const name = baseName(ws);
-          const isOpen = pro ? ws === p.workspace : !!open[ws];
-          const chats = all
-            .filter((s) => !s.draft && !(s.parent && p.sessions.some((l) => l.key === s.parent!.key)))
-            .sort((a, b) => b.updatedAt - a.updatedAt);
+          const isOpen = !!open[ws];
           return (
             <div key={ws} className={`rail-group ${isOpen ? "open" : ""}`}>
               <button
@@ -402,7 +590,7 @@ export const Rail = memo(function Rail(p: RailProps) {
                 aria-expanded={isOpen}
                 onClick={() => {
                   p.onSelectWorkspace(ws);
-                  if (!pro) setOpen((o) => ({ ...o, [ws]: !o[ws] }));
+                  setOpen((o) => ({ ...o, [ws]: !o[ws] }));
                 }}
                 {...tipFor(p.missing.includes(ws) ? `${name} · 폴더를 찾을 수 없어요` : name)}
               >
@@ -410,92 +598,16 @@ export const Rail = memo(function Rail(p: RailProps) {
                 {flag && !isOpen && <span className={`rail-badge ${flag}`} />}
               </button>
               {isOpen && (
-                <div className="rail-chats">
-                  {!pro && chats.length === 0 && (
-                    <button className="icon-btn rail-chat" onClick={() => p.onNewChat(ws)} {...tipFor("이 폴더에서 새 대화")}>
-                      <SquarePen size={15} />
-                    </button>
-                  )}
-                  {chats.map((c) => {
-                    const Icon = c.lead ? Workflow : MessageSquare;
-                    const { active, finished } = splitTasks(
-                      c,
-                      p.sessions.filter((s) => s.parent?.key === c.key).sort((a, b) => a.createdAt - b.createdAt),
-                      waiting,
-                    );
-                    const doneOpen = showDone[c.key] || finished.some((f) => f.key === p.activeKey);
-                    const recent = recentFinished(finished, !!showAllDone[c.key], p.activeKey);
-                    const dot = (t: ListedSession, done: boolean) => (
-                      <button
-                        key={t.key}
-                        className={`rail-task ${done ? "done" : ""} ${t.key === p.activeKey ? "active" : ""}`}
-                        onClick={() => p.onActivate(t.key)}
-                        {...tipFor(taskLabel(c, t, waiting, teams))}
-                      >
-                        <span className={`dot task-dot ${taskTone(c, t, waiting)}`} />
-                      </button>
-                    );
-                    return (
-                      <Fragment key={c.key}>
-                        <button
-                          className={`rail-chat ${c.key === p.activeKey ? "active" : ""} ${c.lead ? "lead" : ""}`}
-                          onClick={() => p.onActivate(c.key)}
-                          {...tipFor(c.lead ? `${c.title} · 총괄` : c.title)}
-                        >
-                          <Icon size={15} />
-                          {waiting.has(c.key) ? (
-                            <span className="rail-badge waiting" />
-                          ) : (
-                            c.busy && <span className="rail-badge busy" />
-                          )}
-                        </button>
-                        {active.map((t) => dot(t, false))}
-                        {finished.length > 0 && (
-                          <button
-                            className="rail-task rail-done-toggle"
-                            aria-expanded={doneOpen}
-                            onClick={() => {
-                              // Folding away the task being viewed goes back to its lead.
-                              if (doneOpen && finished.some((f) => f.key === p.activeKey)) p.onActivate(c.key);
-                              setShowDone((o) => ({ ...o, [c.key]: !doneOpen }));
-                            }}
-                            {...tipFor(`완료된 작업 ${finished.length}개 ${doneOpen ? "접기" : "펼치기"}`)}
-                          >
-                            {doneOpen ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                          </button>
-                        )}
-                        {doneOpen && recent.shown.map((t) => dot(t, true))}
-                        {doneOpen && finished.length > RECENT_DONE_LIMIT && (
-                          <button
-                            className="rail-task rail-done-toggle"
-                            aria-expanded={recent.expanded}
-                            onClick={() => {
-                              if (recent.expanded) {
-                                // Folding away an older task being viewed goes back to its lead.
-                                if (recent.activeOlder) p.onActivate(c.key);
-                                setShowAllDone((o) => ({ ...o, [c.key]: false }));
-                              } else {
-                                setShowAllDone((o) => ({ ...o, [c.key]: true }));
-                              }
-                            }}
-                            {...tipFor(recent.expanded ? "이전 작업 접기" : `이전 작업 ${recent.hidden}개 더 보기`)}
-                          >
-                            <MoreHorizontal size={13} />
-                          </button>
-                        )}
-                      </Fragment>
-                    );
-                  })}
-                  {pro && (
-                    <button
-                      className="icon-btn rail-chat rail-new-chat"
-                      onClick={() => p.onNewChat(ws)}
-                      {...tipFor("새 대화")}
-                    >
-                      <Plus size={15} />
-                    </button>
-                  )}
-                </div>
+                <RailChats
+                  workspace={ws}
+                  sessions={p.sessions}
+                  teams={p.teams}
+                  activeKey={p.activeKey}
+                  permissions={p.permissions}
+                  tipFor={tipFor}
+                  onActivate={p.onActivate}
+                  onNewChat={p.onNewChat}
+                />
               )}
             </div>
           );
@@ -508,11 +620,7 @@ export const Rail = memo(function Rail(p: RailProps) {
       <button className="icon-btn rail-btn" onClick={p.onOpenSettings} {...tipFor("설정")}>
         <Settings size={18} />
       </button>
-      {tip && (
-        <div className="rail-tip" style={{ left: tip.x, top: tip.y }} role="tooltip">
-          {tip.text}
-        </div>
-      )}
+      <RailTooltip tip={tip} />
     </aside>
   );
 });

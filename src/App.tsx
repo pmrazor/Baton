@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { ask, open } from "@tauri-apps/plugin-dialog";
-import { api, subscribe, toHubError } from "./api";
+import { api, onAppMenu, subscribe, toHubError } from "./api";
 import { initialState, reducer, type Action, type AgentUpdate, type State } from "./store";
 import { createUpdateQueue } from "./updateQueue";
 import { SessionSaver } from "./sessionSaver";
@@ -20,7 +20,7 @@ import {
   type TaskInfo,
 } from "./types";
 import { HANDOFF_BRIEF_LABEL, handoffMemo, isLimitError } from "./handoff";
-import Sidebar from "./components/Sidebar";
+import Sidebar, { baseName } from "./components/Sidebar";
 import {
   answerNotice,
   buildContent,
@@ -32,14 +32,17 @@ import {
 } from "./components/questionForm";
 import { canReviewChanges, TeamsContext } from "./components/taskLabels";
 import ChatView, { TitleBar, type ChatViewProps, type Tab } from "./components/ChatView";
-import ProLayout from "./components/ProLayout";
+import ProLayout, { PRO_STORE } from "./components/ProLayout";
 import {
   CHAT_PANEL_WIDTH,
   SUB_SIDEBAR_WIDTH,
   clampChatPanelWidth,
   clampSubSidebarWidth,
+  isInTerminalTarget,
+  matchProShortcut,
   normalizeTabForMode,
   parseUiMode,
+  type ProViewId,
   type UiMode,
 } from "./components/proLayoutState";
 import { RELOAD_SESSIONS_EVENT } from "./components/MigratePanel";
@@ -51,16 +54,15 @@ import { findUpdate } from "./update";
 import "./extensions/languages";
 import "./extensions/themes";
 import { loadInstalledExtensions } from "./extensions/registry";
-import { onOpenRequest, requestToggleProView } from "./codeNav";
-import { registerCommand } from "./commands/registry";
+import { onOpenRequest, requestProAction } from "./codeNav";
+import { registerCommand, runCommand } from "./commands/registry";
 import { detectPlatform } from "./platform";
 import type { Update } from "@tauri-apps/plugin-updater";
 import { quotasFromUsageReport } from "./usage";
 import FileTree from "./components/code/FileTree";
 import GitPanel from "./components/git/GitPanel";
 import SearchPanel from "./components/search/SearchPanel";
-import CodeEditor from "./components/code/CodeEditor";
-import { openCommitDiff, openDiff, openFile, requestToggleBlame } from "./components/code/editorStore";
+import { getRootEditorView, openCommitDiff, openDiff, openFile, requestToggleBlame } from "./components/code/editorStore";
 import {
   LEAD_LIMIT_NOTICE,
   noticeTitle,
@@ -235,6 +237,7 @@ export default function App() {
   const [teamId, setTeamId] = useState(() => read<string>(STORE.team, AUTO_TEAM));
   const [historyLoaded, setHistoryLoaded] = useState(false);
   const creating = useRef(false);
+  const addingWorkspace = useRef(false);
   const attaching = useRef<string | null>(null);
   const [saver] = useState(
     () =>
@@ -252,6 +255,21 @@ export default function App() {
   const cancelledByUser = useRef(new Set<string>());
 
   useEffect(() => trackFocus(), []);
+
+  // Run commands triggered from the native macOS menu bar.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    onAppMenu((id) => {
+      runCommand(id);
+    })
+      .then((off) => (disposed ? off() : (unlisten = off)))
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     api.listAgents().then((agents) => dispatch({ type: "agents", agents }));
@@ -324,7 +342,10 @@ export default function App() {
   useEffect(() => write(STORE.workspaces, state.workspaces), [state.workspaces]);
   useEffect(() => write(STORE.workspace, state.workspace), [state.workspace]);
   useEffect(() => write(STORE.rail, rail), [rail]);
-  useEffect(() => write(STORE.uiMode, uiMode), [uiMode]);
+  useEffect(() => {
+    write(STORE.uiMode, uiMode);
+    void api.setProTitleBar(uiMode === "pro").catch(() => {});
+  }, [uiMode]);
   useEffect(() => write(STORE.proSubWidth, proSubWidth), [proSubWidth]);
   useEffect(() => write(STORE.proChatWidth, proChatWidth), [proChatWidth]);
   useEffect(() => write(STORE.agentMode, agentMode), [agentMode]);
@@ -364,14 +385,20 @@ export default function App() {
   }, []);
 
   const addWorkspace = useCallback(async () => {
-    const dir = await open({ directory: true, multiple: false, title: "워크스페이스 폴더 선택" });
-    if (typeof dir !== "string") return;
-    dispatch({ type: "workspaceAdd", path: dir });
-    // Bring in the history this folder already carries in its .baton.
-    const raw = await api.loadSessions([dir]).catch(() => [] as unknown[]);
-    const sessions = raw.map(fromSaved).filter((s): s is Session => s !== null);
-    sessions.forEach((s) => saver.loaded(s));
-    if (sessions.length) dispatch({ type: "restore", sessions, activeKey: null });
+    if (addingWorkspace.current) return;
+    addingWorkspace.current = true;
+    try {
+      const dir = await open({ directory: true, multiple: false, title: "워크스페이스 폴더 선택" });
+      if (typeof dir !== "string") return;
+      dispatch({ type: "workspaceAdd", path: dir });
+      // Bring in the history this folder already carries in its .baton.
+      const raw = await api.loadSessions([dir]).catch(() => [] as unknown[]);
+      const sessions = raw.map(fromSaved).filter((s): s is Session => s !== null);
+      sessions.forEach((s) => saver.loaded(s));
+      if (sessions.length) dispatch({ type: "restore", sessions, activeKey: null });
+    } finally {
+      addingWorkspace.current = false;
+    }
   }, []);
 
   type PromptTarget = Pick<Session, "key" | "agentId" | "sessionId" | "launch" | "lead" | "parent">;
@@ -515,7 +542,11 @@ export default function App() {
       });
     }
     const first = items[0];
-    if (first) dispatch({ type: "activate", key: sessionKey(first.info.agentId, first.info.sessionId) });
+    if (first) {
+      const key = sessionKey(first.info.agentId, first.info.sessionId);
+      dispatch({ type: "activate", key });
+      if (uiModeRef.current === "pro") requestProAction({ type: "openChat", key });
+    }
   }, []);
 
   const setConfig = useCallback(async (session: Session, configId: string, value: unknown) => {
@@ -543,7 +574,8 @@ export default function App() {
     // Re-check when the folder list changes (e.g. a folder was re-added).
   }, [historyLoaded, state.workspaces]);
 
-  // With a workspace open there is always a chat ready to type into.
+  // With a workspace open there is always a chat ready to type into (unless Pro mode
+  // still has surviving open chat or file tabs in that workspace).
   const workspaceMissing = !!state.workspace && state.missing.includes(state.workspace);
   const hasAgent = installedAgents(state.agents).length > 0;
   useEffect(() => {
@@ -556,9 +588,18 @@ export default function App() {
       hasAgent &&
       !state.authPrompt
     ) {
+      if (uiMode === "pro") {
+        const saved = read<Record<string, unknown>>(PRO_STORE.chatTabs, {});
+        const rawKeys = saved[state.workspace];
+        const savedKeys: unknown[] = Array.isArray(rawKeys) ? rawKeys : [];
+        const hasSurvivingChat = savedKeys.some(
+          (k) => typeof k === "string" && state.sessions.some((s) => s.key === k),
+        );
+        if (hasSurvivingChat || getRootEditorView(state.workspace).tabs.length > 0) return;
+      }
       newChat();
     }
-  }, [foldersChecked, state.workspace, workspaceMissing, active, connecting, hasAgent, state.authPrompt, newChat]);
+  }, [foldersChecked, state.workspace, workspaceMissing, active, connecting, hasAgent, state.authPrompt, newChat, uiMode, state.sessions]);
 
   // A conversation restored from disk reconnects to its agent session when opened.
   // One attempt per opening: a failure is recorded and waits for the user's retry.
@@ -792,10 +833,14 @@ export default function App() {
     [newChat, sendPrompt, state.agents],
   );
 
+  const uiModeRef = useRef(uiMode);
+  uiModeRef.current = uiMode;
+
   const openSession = useStableCallback((key: string) => {
     if (state.sessions.some((s) => s.key === key)) {
       dispatch({ type: "activate", key });
       setTab("chat");
+      if (uiMode === "pro") requestProAction({ type: "openChat", key });
     }
   });
 
@@ -868,13 +913,28 @@ export default function App() {
     setTab((t) => normalizeTabForMode(t, mode));
   }, []);
 
-  /** Switch to Pro mode and focus the 코드 tab when a file is opened. */
+  /** Switch to Pro mode and focus the editor when a file is opened. */
   const openCode = useCallback(() => {
     setUiMode("pro");
     setTab("code");
+    requestProAction({ type: "openCode" });
   }, []);
 
   useEffect(() => onOpenRequest(openCode), [openCode]);
+
+  // Global ⌘O / Ctrl+O ("폴더 열기…"), sparing focused terminals on Windows/Linux.
+  useEffect(() => {
+    const isMac = detectPlatform(typeof navigator !== "undefined" ? navigator.userAgent : "") === "mac";
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (document.querySelector(".modal-backdrop")) return;
+      if (matchProShortcut(e, isMac, isInTerminalTarget(e.target)) !== "openWorkspace") return;
+      e.preventDefault();
+      e.stopPropagation();
+      void addWorkspace();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [addWorkspace]);
 
   // Conversations blocked on the user, for the sidebar's waiting marks.
   const waitingOn = useMemo(
@@ -889,6 +949,7 @@ export default function App() {
   const selectWorkspace = useCallback((path: string) => dispatch({ type: "workspaceSelect", path }), []);
   const removeWorkspace = useCallback((path: string) => dispatch({ type: "workspaceRemove", path }), []);
   const activate = useCallback((key: string) => dispatch({ type: "activate", key }), []);
+  const activateOrNull = useCallback((key: string | null) => dispatch({ type: "activate", key }), []);
   const openSettings = useCallback(() => setSettingsTab("accounts"), []);
   const closeSettings = useCallback(() => setSettingsTab(null), []);
   const closeImport = useCallback(() => setImportCwd(null), []);
@@ -961,8 +1022,8 @@ export default function App() {
         .catch((e) => dispatch({ type: "notice", key: session.key, text: toHubError(e).message, tone: "error" })),
   };
 
-  // The chat's own folder: a task's chat shows its worktree, like the terminal does.
-  const codeRoot = active?.cwd ?? state.workspace;
+  // In Pro mode the workspace stays anchored to `state.workspace` even while viewing a task chat.
+  const codeRoot = uiMode === "pro" ? state.workspace : (active?.cwd ?? state.workspace);
   const openResult = useCallback(
     (path: string, line?: number) => {
       if (!codeRoot) return;
@@ -1000,9 +1061,9 @@ export default function App() {
   // Register app-level commands for the command palette (`>`).
   useEffect(() => {
     const isMac = detectPlatform(typeof navigator !== "undefined" ? navigator.userAgent : "") === "mac";
-    const toggleProView = (id: "files" | "search" | "git") => {
+    const openProView = (view: ProViewId) => {
       if (uiMode !== "pro") changeUiMode("pro");
-      requestToggleProView(id);
+      requestProAction({ type: "openView", view });
     };
 
     const disposers = [
@@ -1121,7 +1182,10 @@ export default function App() {
         category: "탭",
         keywords: ["chat", "tab"],
         when: () => started || !!codeRoot,
-        run: () => setTab("chat"),
+        run: () => {
+          if (uiMode === "pro") requestProAction({ type: "openChat" });
+          else setTab("chat");
+        },
       }),
       registerCommand({
         id: "tab.code",
@@ -1137,7 +1201,10 @@ export default function App() {
         category: "탭",
         keywords: ["terminal", "shell", "tab"],
         when: () => started || !!codeRoot,
-        run: () => setTab("terminal"),
+        run: () => {
+          if (uiMode === "pro") requestProAction({ type: "openPanel", tab: "terminal" });
+          else setTab("terminal");
+        },
       }),
       registerCommand({
         id: "tab.activity",
@@ -1145,7 +1212,10 @@ export default function App() {
         category: "탭",
         keywords: ["activity", "tools", "tab"],
         when: () => started,
-        run: () => setTab("activity"),
+        run: () => {
+          if (uiMode === "pro") requestProAction({ type: "openPanel", tab: "activity" });
+          else setTab("activity");
+        },
       }),
       registerCommand({
         id: "tab.logs",
@@ -1153,37 +1223,96 @@ export default function App() {
         category: "탭",
         keywords: ["logs", "output", "tab"],
         when: () => started,
-        run: () => setTab("logs"),
+        run: () => {
+          if (uiMode === "pro") requestProAction({ type: "openPanel", tab: "logs" });
+          else setTab("logs");
+        },
       }),
       registerCommand({
         id: "view.files",
-        title: "파일 보기 토글",
+        title: "익스플로러 보기",
         category: "보기",
         keywords: ["files", "explorer", "tree", "sidebar"],
-        run: () => toggleProView("files"),
+        run: () => openProView("files"),
       }),
       registerCommand({
         id: "view.search",
-        title: "찾기 보기 토글",
+        title: "찾기 보기",
         category: "보기",
         keywords: ["search", "find", "grep"],
         shortcut: isMac ? "⌘⇧F" : "Ctrl+Shift+F",
-        run: () => toggleProView("search"),
+        run: () => openProView("search"),
       }),
       registerCommand({
         id: "view.git",
-        title: "깃 보기 토글",
+        title: "깃 보기",
         category: "보기",
         keywords: ["git", "source control", "scm", "diff"],
-        run: () => toggleProView("git"),
+        run: () => openProView("git"),
+      }),
+      registerCommand({
+        id: "view.chats",
+        title: "대화 보기",
+        category: "보기",
+        keywords: ["chats", "conversations", "sessions", "대화"],
+        run: () => openProView("chats"),
+      }),
+      registerCommand({
+        id: "view.toggleSidebar",
+        title: "사이드바 토글",
+        category: "보기",
+        keywords: ["sidebar", "toggle", "사이드바"],
+        shortcut: isMac ? "⌘B" : "Ctrl+B",
+        when: () => uiMode === "pro",
+        run: () => requestProAction({ type: "toggleSidebar" }),
+      }),
+      registerCommand({
+        id: "view.togglePanel",
+        title: "하단 패널 토글",
+        category: "보기",
+        keywords: ["panel", "bottom", "terminal", "패널"],
+        shortcut: isMac ? "⌘J" : "Ctrl+J",
+        when: () => uiMode === "pro",
+        run: () => requestProAction({ type: "togglePanel" }),
+      }),
+      registerCommand({
+        id: "nav.back",
+        title: "뒤로 이동",
+        category: "이동",
+        keywords: ["back", "history", "뒤로"],
+        shortcut: isMac ? "⌃-" : "Alt+←",
+        when: () => uiMode === "pro",
+        run: () => requestProAction({ type: "navBack" }),
+      }),
+      registerCommand({
+        id: "nav.forward",
+        title: "앞으로 이동",
+        category: "이동",
+        keywords: ["forward", "history", "앞으로"],
+        shortcut: isMac ? "⌃⇧-" : "Alt+→",
+        when: () => uiMode === "pro",
+        run: () => requestProAction({ type: "navForward" }),
       }),
       registerCommand({
         id: "workspace.add",
-        title: "작업 폴더 추가",
+        title: "폴더 열기…",
         category: "워크스페이스",
         keywords: ["folder", "workspace", "open"],
+        shortcut: isMac ? "⌘O" : "Ctrl+O",
         run: () => void addWorkspace(),
       }),
+      ...state.workspaces
+        .filter((ws) => ws !== state.workspace)
+        .map((ws) =>
+          registerCommand({
+            id: `workspace.open:${ws}`,
+            title: `폴더 전환: ${baseName(ws)}`,
+            category: "워크스페이스",
+            keywords: ["folder", "workspace", "switch", "open", ws],
+            when: () => uiMode === "pro",
+            run: () => selectWorkspace(ws),
+          }),
+        ),
       registerCommand({
         id: "session.cancel",
         title: "현재 응답 중단",
@@ -1218,12 +1347,13 @@ export default function App() {
     openCode,
     addWorkspace,
     cancelActive,
+    state.workspaces,
+    state.workspace,
+    selectWorkspace,
   ]);
 
   const fileTree = codeRoot ? <FileTree key={codeRoot} root={codeRoot} onOpen={openCode} /> : null;
   const searchPanel = codeRoot ? <SearchPanel key={codeRoot} root={codeRoot} onOpen={openResult} /> : null;
-  const editor = codeRoot ? <CodeEditor key={codeRoot} root={codeRoot} /> : null;
-  // TODO: open the diff editor tab for (path, staged) once it lands; for now just show the 코드 tab.
   const gitPanel = codeRoot ? (
     <GitPanel key={codeRoot} root={codeRoot} onOpenDiff={openFileDiff} onOpenCommitDiff={openFileCommitDiff} />
   ) : null;
@@ -1232,30 +1362,27 @@ export default function App() {
     <TeamsContext.Provider value={state.teams}>
       {uiMode === "pro" ? (
         <ProLayout
-          rail={{
-            workspaces: state.workspaces,
-            workspace: state.workspace,
-            sessions: listed,
-            teams: state.teams,
-            activeKey: state.activeKey,
-            permissions: waitingOn,
-            missing: state.missing,
-            onNewChat: newChatIn,
-            onAddWorkspace: addWorkspace,
-            onSelectWorkspace: selectWorkspace,
-            onActivate: activate,
-            onOpenSettings: openSettings,
-          }}
+          workspaces={state.workspaces}
+          workspace={state.workspace}
+          sessions={listed}
+          teams={state.teams}
+          activeKey={state.activeKey}
+          permissions={waitingOn}
+          historyLoaded={historyLoaded}
+          onNewChat={newChatIn}
+          onSelectWorkspace={selectWorkspace}
+          onActivateChat={activateOrNull}
+          onCloseSession={deleteSession}
+          onImport={setImportCwd}
+          onOpenSettings={openSettings}
           chat={{ ...chatProps, showTitle: false }}
           fileTree={fileTree}
           searchPanel={searchPanel}
           gitPanel={gitPanel}
-          editor={editor}
           subWidth={proSubWidth}
           onSubWidthChange={setProSubWidth}
           chatWidth={proChatWidth}
           onChatWidthChange={setProChatWidth}
-          onSwitchSimple={() => changeUiMode("simple")}
         />
       ) : (
         <div className={`app ${rail ? "rail-mode" : ""}`}>
@@ -1286,8 +1413,6 @@ export default function App() {
             rail={rail}
             onToggleRail={toggleRail}
             onOpenSettings={openSettings}
-            uiMode={uiMode}
-            onUiMode={changeUiMode}
           />
           <ChatView {...chatProps} />
         </div>
@@ -1306,6 +1431,8 @@ export default function App() {
         <SettingsModal
           state={state}
           initialTab={settingsTab}
+          uiMode={uiMode}
+          onUiMode={changeUiMode}
           onAgentsChanged={(agents) => dispatch({ type: "agents", agents })}
           onProfilesChanged={() => api.listProfiles().then((profiles) => dispatch({ type: "profiles", profiles }))}
           onTeamsChanged={() => api.listTeams().then((teams) => dispatch({ type: "teams", teams }))}

@@ -83,6 +83,14 @@ export function executeCommand(cmd: Command): void {
   cmd.run();
 }
 
+/** Run a registered command by id if present and passing `when`. Returns whether it ran. */
+export function runCommand(id: string): boolean {
+  const cmd = commands.get(id);
+  if (!cmd || (cmd.when && !cmd.when())) return false;
+  executeCommand(cmd);
+  return true;
+}
+
 /** Subscribe to command registration or recent-order updates. */
 export function subscribeCommands(fn: () => void): () => void {
   listeners.add(fn);

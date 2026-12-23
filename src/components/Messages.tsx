@@ -259,18 +259,22 @@ function toolIcon(item: ToolItem): LucideIcon {
   return TOOL_ICON[item.toolKind] ?? Wrench;
 }
 
-/** The chat's folder: relative file links in tool calls open in the code editor under it. */
+/** The chat's folder: relative file links in tool calls resolve against it. */
 export const ChatRootContext = createContext<string | null>(null);
+/** Optional override for which CodeEditor root receives opened tool-call files (Pro mode stays on the workspace). */
+export const ChatEditorRootContext = createContext<string | null>(null);
 
 export const ToolRow = memo(function ToolRow({ item }: { item: ToolItem }) {
   const root = useContext(ChatRootContext);
+  const editorRoot = useContext(ChatEditorRootContext);
   const [open, setOpen] = useState(false);
   const editCall = isEditCall(item.toolKind, item.content);
   const openLocation = (path: string, line?: number) => {
     const hit = resolveLocation(root, path);
     if (hit) {
-      registerRoot(hit.root);
-      openFile(hit.root, hit.rel, line);
+      const targetRoot = editorRoot ?? hit.root;
+      registerRoot(targetRoot);
+      openFile(targetRoot, hit.rel, line);
     } else if (!openAbsolutePath(path, line)) {
       api.openAttachment(path).catch(() => {});
       return;
@@ -278,8 +282,9 @@ export const ToolRow = memo(function ToolRow({ item }: { item: ToolItem }) {
     requestOpenCode();
   };
   const openChanges = (hit: { root: string; rel: string }) => {
-    registerRoot(hit.root);
-    openDiff(hit.root, hit.rel, { staged: false });
+    const targetRoot = editorRoot ?? hit.root;
+    registerRoot(targetRoot);
+    openDiff(targetRoot, hit.rel, { staged: false });
     requestOpenCode();
   };
   const Icon = toolIcon(item);

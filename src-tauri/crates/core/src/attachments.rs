@@ -24,31 +24,6 @@ fn is_video(path: &Path) -> bool {
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "mp4" | "mov" | "m4v" | "webm"))
 }
 
-/// Let the webview show these images and videos (thumbnails) through the
-/// asset protocol. Its scope starts empty; only attached media files join it.
-#[tauri::command]
-pub fn allow_previews(app: tauri::AppHandle, paths: Vec<String>) -> Vec<String> {
-    use tauri::Manager;
-    let scope = app.asset_protocol_scope();
-    paths
-        .into_iter()
-        .filter(|p| {
-            let path = Path::new(p);
-            (image_mime(path).is_some() || is_video(path)) && path.is_file() && scope.allow_file(path).is_ok()
-        })
-        .collect()
-}
-
-/// Open an attachment in the system's default app.
-#[tauri::command]
-pub fn open_attachment(app: tauri::AppHandle, path: String) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt;
-    if !Path::new(&path).is_file() {
-        return Err(format!("파일이 없어요: {path}"));
-    }
-    app.opener().open_path(path, None::<&str>).map_err(|e| e.to_string())
-}
-
 fn image_mime(path: &Path) -> Option<&'static str> {
     match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "png" => Some("image/png"),
@@ -57,6 +32,19 @@ fn image_mime(path: &Path) -> Option<&'static str> {
         "webp" => Some("image/webp"),
         _ => None,
     }
+}
+
+/// An image or video file that exists: what a front end may show a preview of.
+pub fn is_previewable(path: &Path) -> bool {
+    (image_mime(path).is_some() || is_video(path)) && path.is_file()
+}
+
+/// Why an attachment can't be opened, if it can't.
+pub fn check_openable(path: &str) -> Result<(), String> {
+    if !Path::new(path).is_file() {
+        return Err(format!("파일이 없어요: {path}"));
+    }
+    Ok(())
 }
 
 /// `file://` URI of an absolute path, percent-encoded.
@@ -124,7 +112,6 @@ pub fn prompt_blocks(text: &str, paths: &[String], caps: &Value) -> Result<Vec<V
 
 /// Keep a pasted image (which has no file of its own) in the workspace's
 /// `.baton/attachments`, so it can be attached by path like any other file.
-#[tauri::command]
 pub fn save_attachment(workspace: String, name: String, data: String) -> Result<String, String> {
     let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| e.to_string())?;
     let dir = crate::history::baton_subdir(Path::new(&workspace), "attachments")?;

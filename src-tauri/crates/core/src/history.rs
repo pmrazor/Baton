@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 use serde_json::Value;
-use tauri::{AppHandle, Manager};
+
+use crate::context::Core;
 
 const BATON_DIR: &str = ".baton";
 
@@ -25,14 +26,15 @@ fn sessions_guard() -> MutexGuard<'static, ()> {
 
 /// Runs `f` off the async runtime; a join failure becomes `"{failed}: {error}"`.
 async fn run_blocking<T: Send + 'static>(
+    core: &Core,
     failed: &'static str,
     f: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| format!("{failed}: {e}"))?
+    core.spawn_blocking(f).await.map_err(|e| format!("{failed}: {e}"))?
 }
 
-fn legacy_dir(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join("sessions"))
+fn legacy_dir(core: &Core) -> PathBuf {
+    core.data_dir().join("sessions")
 }
 
 fn sessions_dir(workspace: &str) -> PathBuf {
@@ -112,9 +114,8 @@ fn migrate_from(dir: &Path) {
     }
 }
 
-#[tauri::command]
-pub async fn save_session(workspace: String, key: String, data: Value) -> Result<(), String> {
-    run_blocking("대화를 저장하지 못했어요", move || save_in(&workspace, &key, &data)).await
+pub async fn save_session(core: &Core, workspace: String, key: String, data: Value) -> Result<(), String> {
+    run_blocking(core, "대화를 저장하지 못했어요", move || save_in(&workspace, &key, &data)).await
 }
 
 fn save_in(workspace: &str, key: &str, data: &Value) -> Result<(), String> {
@@ -124,10 +125,9 @@ fn save_in(workspace: &str, key: &str, data: &Value) -> Result<(), String> {
 }
 
 /// Every conversation of these workspaces, plus old ones whose folder is gone.
-#[tauri::command]
-pub async fn load_sessions(app: AppHandle, workspaces: Vec<String>) -> Result<Vec<Value>, String> {
-    let legacy = legacy_dir(&app).ok();
-    run_blocking("대화를 불러오지 못했어요", move || Ok(load_in(legacy.as_deref(), &workspaces))).await
+pub async fn load_sessions(core: &Core, workspaces: Vec<String>) -> Result<Vec<Value>, String> {
+    let legacy = legacy_dir(core);
+    run_blocking(core, "대화를 불러오지 못했어요", move || Ok(load_in(Some(&legacy), &workspaces))).await
 }
 
 fn load_in(legacy: Option<&Path>, workspaces: &[String]) -> Vec<Value> {
@@ -145,10 +145,9 @@ fn load_in(legacy: Option<&Path>, workspaces: &[String]) -> Vec<Value> {
     out
 }
 
-#[tauri::command]
-pub async fn delete_session(app: AppHandle, workspace: String, key: String) -> Result<(), String> {
-    let legacy = legacy_dir(&app).ok();
-    run_blocking("대화를 삭제하지 못했어요", move || delete_in(&workspace, &key, legacy.as_deref())).await
+pub async fn delete_session(core: &Core, workspace: String, key: String) -> Result<(), String> {
+    let legacy = legacy_dir(core);
+    run_blocking(core, "대화를 삭제하지 못했어요", move || delete_in(&workspace, &key, Some(&legacy))).await
 }
 
 fn delete_in(workspace: &str, key: &str, legacy: Option<&Path>) -> Result<(), String> {

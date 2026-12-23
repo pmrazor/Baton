@@ -152,7 +152,6 @@ pub fn diff_texts(root: &str, path: &str, staged: bool) -> Result<GitDiffTexts, 
     Ok(blobs_to_diff_texts(original, modified))
 }
 
-#[tauri::command]
 pub async fn git_diff_texts(root: String, path: String, staged: bool) -> Result<GitDiffTexts, FsError> {
     tokio::task::spawn_blocking(move || diff_texts(&root, &path, staged))
         .await

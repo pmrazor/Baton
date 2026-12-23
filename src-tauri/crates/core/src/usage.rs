@@ -56,7 +56,8 @@ pub fn read_print(mut cmd: Command) -> Result<Value, String> {
 
 /// Start a Codex app-server with `cmd` and ask it for the account's limits
 /// (`account/rateLimits/read`), the same call the Codex ACP adapter makes.
-pub fn read_codex_app_server(mut cmd: Command) -> Result<Value, String> {
+/// `version` is the app's, reported as the client's.
+pub fn read_codex_app_server(mut cmd: Command, version: &str) -> Result<Value, String> {
     let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -97,7 +98,7 @@ pub fn read_codex_app_server(mut cmd: Command) -> Result<Value, String> {
             "id": 1,
             "method": "initialize",
             "params": {
-                "clientInfo": { "name": "baton", "title": "Baton", "version": env!("CARGO_PKG_VERSION") },
+                "clientInfo": { "name": "baton", "title": "Baton", "version": version },
                 "capabilities": { "experimentalApi": true }
             }
         }))?;

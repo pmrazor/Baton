@@ -212,6 +212,8 @@ export interface GuideStatus {
 export type InstallKind = "appimage" | "package" | "bundle";
 
 export const api = {
+  /** macOS: moves the traffic lights to fit the pro or simple title bar. */
+  setProTitleBar: (pro: boolean) => invoke<void>("set_pro_title_bar", { pro }),
   /** How Baton was installed; "package" (deb/rpm/pacman) can't self-update. */
   appInstallKind: () => invoke<InstallKind>("app_install_kind"),
   listAgents: () => invoke<AgentInfo[]>("list_agents"),
@@ -362,6 +364,11 @@ export const api = {
     invoke<GitDiffTexts>("git_diff_texts", { root, path, staged }),
   gitBlame: (root: string, path: string) => invoke<BlameHunk[]>("git_blame", { root, path }),
 };
+
+/** Native app menu actions (macOS menu bar); payload is the frontend command id. */
+export function onAppMenu(handler: (commandId: string) => void): Promise<UnlistenFn> {
+  return listen<string>("app-menu", (e) => handler(e.payload));
+}
 
 /** Terminal output (UTF-8 text) and shell exits, for every terminal. `gone`:
  *  the shell was ended because its folder was removed. */

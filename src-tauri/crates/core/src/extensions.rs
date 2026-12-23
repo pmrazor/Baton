@@ -2,6 +2,7 @@
 //! extension lives in `<registry>/<id>/…` and is verified (size + sha256) before it is installed into
 //! `<app data dir>/extensions/<id>/`. Install state lives in `<app data dir>/extensions/state.json`.
 
+use crate::context::Core;
 use crate::files::FsError;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -10,7 +11,6 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::Manager;
 
 const MAX_INDEX_BYTES: usize = 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -526,11 +526,8 @@ fn set_enabled_inner(root: &Path, id: &str, enabled: bool) -> Result<(), FsError
     })
 }
 
-fn extensions_root(app: &tauri::AppHandle) -> Result<PathBuf, FsError> {
-    app.path()
-        .app_data_dir()
-        .map(|d| d.join("extensions"))
-        .map_err(|e| FsError::io(format!("앱 데이터 폴더를 찾지 못했어요: {e}")))
+fn extensions_root(core: &Core) -> PathBuf {
+    core.data_dir().join("extensions")
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, FsError> + Send + 'static) -> Result<T, FsError> {
@@ -539,38 +536,32 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, FsError> + Se
 
 // ---------- commands ----------
 
-#[tauri::command]
 pub async fn ext_fetch_registry(url: String) -> Result<Registry, FsError> {
     fetch_registry_inner(&url).await
 }
 
-#[tauri::command]
-pub async fn ext_install(app: tauri::AppHandle, url: String, id: String) -> Result<InstalledExtension, FsError> {
-    let root = extensions_root(&app)?;
-    install_inner(root, app.package_info().version.to_string(), url, id).await
+pub async fn ext_install(core: &Core, app_version: String, url: String, id: String) -> Result<InstalledExtension, FsError> {
+    let root = extensions_root(core);
+    install_inner(root, app_version, url, id).await
 }
 
-#[tauri::command]
-pub async fn ext_uninstall(app: tauri::AppHandle, id: String) -> Result<(), FsError> {
-    let root = extensions_root(&app)?;
+pub async fn ext_uninstall(core: &Core, id: String) -> Result<(), FsError> {
+    let root = extensions_root(core);
     blocking(move || uninstall_inner(&root, &id)).await
 }
 
-#[tauri::command]
-pub async fn ext_set_enabled(app: tauri::AppHandle, id: String, enabled: bool) -> Result<(), FsError> {
-    let root = extensions_root(&app)?;
+pub async fn ext_set_enabled(core: &Core, id: String, enabled: bool) -> Result<(), FsError> {
+    let root = extensions_root(core);
     blocking(move || set_enabled_inner(&root, &id, enabled)).await
 }
 
-#[tauri::command]
-pub async fn ext_list_installed(app: tauri::AppHandle) -> Result<Vec<InstalledExtension>, FsError> {
-    let root = extensions_root(&app)?;
+pub async fn ext_list_installed(core: &Core) -> Result<Vec<InstalledExtension>, FsError> {
+    let root = extensions_root(core);
     blocking(move || Ok(list_inner(&root))).await
 }
 
-#[tauri::command]
-pub async fn ext_read_file(app: tauri::AppHandle, id: String, path: String) -> Result<String, FsError> {
-    let root = extensions_root(&app)?;
+pub async fn ext_read_file(core: &Core, id: String, path: String) -> Result<String, FsError> {
+    let root = extensions_root(core);
     blocking(move || read_file_inner(&root, &id, &path)).await
 }
 
