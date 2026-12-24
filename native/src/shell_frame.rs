@@ -56,6 +56,34 @@ impl SideView {
     }
 }
 
+/// What the bottom panel shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PanelTab {
+    #[default]
+    Terminal,
+    /// The tool calls of the shown conversation.
+    Activity,
+    /// What its agent's process logs.
+    Logs,
+}
+
+impl PanelTab {
+    pub const ALL: [Self; 3] = [Self::Terminal, Self::Activity, Self::Logs];
+
+    /// Its name in `shell.json`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Terminal => "terminal",
+            Self::Activity => "activity",
+            Self::Logs => "logs",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tab| tab.id() == id)
+    }
+}
+
 /// Something went wrong that the user should read.
 pub struct Problem(pub String);
 
@@ -92,8 +120,10 @@ pub struct Frame {
     pub code: Entity<Code>,
     /// A newer version of the app. Looks for one once `shell::run` has connected it.
     pub updates: Entity<Updates>,
-    /// Whether the bottom panel with the terminals is shown.
+    /// Whether the bottom panel is shown.
     pub panel_open: bool,
+    /// Its tab, also while it is hidden.
+    pub panel_tab: PanelTab,
     /// The height the user gave it; less is shown in a low window.
     pub panel_height: Pixels,
     /// The view in the side bar; `None` while it is hidden.
@@ -163,6 +193,7 @@ impl Frame {
             code,
             updates: cx.new(|_| Updates::default()),
             panel_open: saved.panel_open,
+            panel_tab: saved.panel_tab,
             panel_height: saved.panel_height.unwrap_or(DEFAULT_HEIGHT),
             side: saved.side,
             last_side: saved.last_side,
@@ -253,7 +284,7 @@ impl Frame {
         }
     }
 
-    /// Shows or hides the terminals.
+    /// Shows or hides the bottom panel with the tab it had last.
     pub fn toggle_panel(&mut self, cx: &mut Context<Self>) {
         if self.store.read(cx).state.workspace.is_none() {
             return;
@@ -263,10 +294,21 @@ impl Frame {
         self.changed(cx);
     }
 
-    /// Opens a shell if the panel is shown and the folder has no terminal.
+    /// Shows the panel with this tab.
+    pub fn open_panel(&mut self, tab: PanelTab, cx: &mut Context<Self>) {
+        if self.store.read(cx).state.workspace.is_none() || (self.panel_open, self.panel_tab) == (true, tab) {
+            return;
+        }
+        (self.panel_open, self.panel_tab) = (true, tab);
+        self.fill_panel(cx);
+        self.changed(cx);
+    }
+
+    /// Opens a shell if the terminals are shown and the folder has none.
     fn fill_panel(&mut self, cx: &mut Context<Self>) {
         let folder = self.store.read(cx).state.workspace.clone();
-        if let Some(folder) = folder.filter(|folder| self.panel_open && self.terminals.read(cx).tabs(folder).is_empty()) {
+        let shown = self.panel_open && self.panel_tab == PanelTab::Terminal;
+        if let Some(folder) = folder.filter(|folder| shown && self.terminals.read(cx).tabs(folder).is_empty()) {
             self.terminals.update(cx, |terminals, cx| {
                 terminals.add(&folder, None, cx);
             });
@@ -323,7 +365,7 @@ impl Frame {
     /// Shows the panel with a new tab that runs the login.
     pub fn login(&mut self, login: LoginRequest, title: String, cx: &mut Context<Self>) {
         let Some(folder) = self.store.read(cx).state.workspace.clone() else { return };
-        self.panel_open = true;
+        (self.panel_open, self.panel_tab) = (true, PanelTab::Terminal);
         self.terminals.update(cx, |terminals, cx| {
             terminals.add(&folder, Some(login), cx).update(cx, |tab, _| tab.title = Some(title));
         });
@@ -423,6 +465,7 @@ impl Frame {
             last_shown,
             window: self.window,
             panel_open: self.panel_open,
+            panel_tab: self.panel_tab,
             panel_height,
             side: self.side,
             last_side: self.last_side,

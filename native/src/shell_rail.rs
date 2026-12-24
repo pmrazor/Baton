@@ -1,9 +1,9 @@
-//! The left bar: folder menu, side views, new conversation, and the folder's conversations as icons.
+//! The left bar: side views, the folder's conversations as icons, and the app's menu. Follows `ProActivityBar`.
 
 use std::collections::{BTreeMap, HashSet};
 
 use baton_model::{
-    AgentInfo, AppState, Session,
+    AppState, Session,
     task_labels::{TaskTone, member_names, task_label, task_tone},
 };
 use gpui::{prelude::*, *};
@@ -15,7 +15,7 @@ use gpui_kit_assets::IconName;
 
 use crate::{
     shell_frame::{Frame, SideView},
-    shell_menu::{agent_menu, confirm_delete, folder_menu, folder_waits, icon_button, side_label},
+    shell_menu::{agent_menu, app_menu, confirm_delete, folder_menu, folder_waits, icon_button, side_label},
     shell_tabs::{parent_key, waiting_keys},
     theme::{Tokens, tokens},
 };
@@ -34,7 +34,7 @@ enum Fold {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Row {
-    Chat { key: String, tip: String, letters: String, lead: bool, active: bool, badge: Option<TaskTone> },
+    Chat { key: String, tip: String, lead: bool, active: bool, badge: Option<TaskTone> },
     Task { key: String, tip: String, tone: TaskTone, active: bool, finished: bool },
     /// `back_to_lead`: folding hides the conversation on screen, so its lead is shown instead.
     Toggle { lead: String, fold: Fold, tip: String, open: bool, back_to_lead: bool },
@@ -47,22 +47,6 @@ impl std::hash::Hash for Fold {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         (*self as u8).hash(state);
     }
-}
-
-/// The start of each agent's name, long enough to tell the agents apart ("Cl", "Co", "A").
-fn agent_letters(agents: &[AgentInfo]) -> BTreeMap<String, String> {
-    let start = |name: &str, n: usize| {
-        let mut letters: String = name.chars().filter(|c| c.is_alphanumeric()).take(n).collect();
-        if let Some(first) = letters.chars().next() {
-            letters.replace_range(..first.len_utf8(), &first.to_uppercase().to_string());
-        }
-        letters
-    };
-    let letters = agents.iter().map(|agent| {
-        let shared = agents.iter().any(|other| other.id != agent.id && start(&other.name, 1) == start(&agent.name, 1));
-        (agent.id.clone(), start(&agent.name, if shared { 2 } else { 1 }))
-    });
-    letters.collect()
 }
 
 struct TaskView {
@@ -91,7 +75,6 @@ fn task_view(state: &AppState, lead: &Session, child: &Session, waiting: bool) -
 fn rows(state: &AppState, shown: Option<&str>, unfolded: &Unfolded) -> Vec<Row> {
     let Some(folder) = state.workspace.as_deref() else { return Vec::new() };
     let waiting = waiting_keys(state);
-    let letters = agent_letters(&state.agents);
     let lead_of = |s: &Session| parent_key(s).and_then(|key| state.session(key)).is_some();
     let mut chats: Vec<_> = state.sessions.iter().filter(|s| s.cwd == folder && !s.draft && !lead_of(s)).collect();
     chats.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
@@ -102,7 +85,6 @@ fn rows(state: &AppState, shown: Option<&str>, unfolded: &Unfolded) -> Vec<Row> 
         rows.push(Row::Chat {
             key: chat.key.clone(),
             tip: if lead { format!("{} · 총괄", chat.title) } else { chat.title.clone() },
-            letters: letters.get(&chat.agent_id).cloned().unwrap_or_default(),
             lead,
             active: shown == Some(&chat.key),
             badge: if waiting.contains(&chat.key) { Some(TaskTone::Wait) } else { chat.busy.then_some(TaskTone::Run) },
@@ -213,22 +195,24 @@ impl Rail {
     fn side_button(&self, view: SideView, cx: &App) -> impl IntoElement + use<> {
         let (t, frame, shown) = (tokens(cx), self.frame.clone(), self.side == Some(view));
         let (id, icon) = match view {
-            SideView::Files => ("side-files", IconName::Files),
+            SideView::Files => ("side-files", IconName::Folder),
             SideView::Search => ("side-search", IconName::Search),
             SideView::Git => ("side-git", IconName::GitBranch),
         };
         icon_button(id, icon, 18., 34., cx)
+            .relative()
             .rounded(px(9.))
             .cursor_pointer()
             .named(side_label(view))
             .aria_selected(shown)
-            .when(shown, |d| d.bg(t.surface_3).text_color(t.text))
+            .when(shown, |d| d.bg(t.surface_3).text_color(t.text).border_1().border_color(t.border))
+            .when(view == SideView::Files && self.others_wait, |d| d.child(others_wait_mark(t)))
             .on_click(move |_, _, cx| frame.update(cx, |frame, cx| frame.show_side(view, cx)))
     }
 
     fn row(&self, at: usize, row: &Row, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
-        let base = |height: f32, tip: &str| {
+        let base = |height: f32, tip: &str, hover_text: Option<Rgba>| {
             div()
                 .id(("row", at))
                 .aria_label(tip.to_owned())
@@ -240,7 +224,13 @@ impl Rail {
                 .w(px(30.))
                 .h(px(height))
                 .cursor_pointer()
-                .hover(|style| style.bg(t.hover))
+                .hover(move |style| {
+                    let style = style.bg(t.hover);
+                    match hover_text {
+                        Some(color) => style.text_color(color),
+                        None => style,
+                    }
+                })
                 .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                     if *over || this.hovered == Some(at) {
                         this.hovered = over.then_some(at);
@@ -259,34 +249,20 @@ impl Rail {
             move |_: &ClickEvent, _: &mut Window, cx: &mut App| frame.update(cx, |frame, cx| frame.open(&key, cx))
         };
         match row {
-            Row::Chat { key, tip, letters, lead, active, badge } => {
+            Row::Chat { key, tip, lead, active, badge } => {
                 let (frame, delete_key) = (self.frame.clone(), key.clone());
                 let selector = format!("chat-{key}");
-                base(28., tip)
+                let icon = if *lead { IconName::Workflow } else { IconName::MessageSquare };
+                let hover_text = (!*lead && !*active).then_some(t.text);
+                base(28., tip, hover_text)
                     .debug_selector(move || selector)
                     .rounded(px(8.))
                     .when(*active, |d| d.bg(t.surface_3))
+                    .when(*lead, |d| d.text_color(t.brand))
+                    .when(!*lead && *active, |d| d.text_color(t.text))
+                    .when(!*lead && !*active, |d| d.text_color(t.muted))
                     .on_click(open(key))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(20.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(if *lead { t.brand } else { t.border })
-                            .bg(t.surface_2)
-                            .text_size(px(10.))
-                            .line_height(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(match (*lead, *active) {
-                                (true, _) => t.brand,
-                                (_, true) => t.text,
-                                _ => t.text_2,
-                            })
-                            .child(letters.clone()),
-                    )
+                    .child(Icon::new(icon).size(px(15.)))
                     .children(badge.map(|tone| mark(tone, t).top(px(1.)).right(px(1.))))
                     .context_menu(move |menu, _, _| {
                         let (frame, key) = (frame.clone(), delete_key.clone());
@@ -297,7 +273,7 @@ impl Rail {
                     .occlude(true)
                     .into_any_element()
             }
-            Row::Task { key, tip, tone, active, finished } => base(18., tip)
+            Row::Task { key, tip, tone, active, finished } => base(18., tip, None)
                 .rounded(px(6.))
                 .when(*active, |d| d.bg(t.hover))
                 .on_click(open(key))
@@ -320,7 +296,7 @@ impl Rail {
                     (Fold::Done, false) => IconName::ChevronDown,
                 };
                 let (lead, fold, open, back_to_lead) = (lead.clone(), *fold, *open, *back_to_lead);
-                base(16., tip)
+                base(16., tip, None)
                     .rounded(px(6.))
                     .text_color(t.muted)
                     .aria_expanded(open)
@@ -346,6 +322,11 @@ fn tone_color(tone: TaskTone, t: Tokens) -> Rgba {
 /// The dot in a button's corner, set off by a ring in the bar's colour.
 fn mark(tone: TaskTone, t: Tokens) -> Div {
     div().absolute().size(px(8.)).rounded_full().border_2().border_color(t.bg).bg(tone_color(tone, t))
+}
+
+/// On the folder icon: a conversation in another folder waits for an answer.
+fn others_wait_mark(t: Tokens) -> Div {
+    mark(TaskTone::Wait, t).top(px(4.)).right(px(4.))
 }
 
 /// The name of a row, right of it and above everything else: the bar scrolls and would clip it.
@@ -376,49 +357,60 @@ impl Render for Rail {
         }
         let t = tokens(cx);
         let (folders, new_chat, agents) = (self.frame.clone(), self.frame.clone(), self.frame.clone());
-        let folder_button = icon_button("folders", IconName::Folder, 18., 34., cx)
-            .relative()
-            .rounded(px(9.))
-            .cursor_pointer()
-            .named("폴더")
-            .when(self.others_wait, |d| d.child(mark(TaskTone::Wait, t).top(px(4.)).right(px(4.))))
-            .dropdown_menu(move |menu, window, cx| folder_menu(&folders, menu.min_w(px(220.)), window, cx));
-        let new_button = icon_button("new-chat", IconName::SquarePen, 18., 34., cx)
-            .rounded(px(9.))
-            .cursor_pointer()
-            .named("새 대화 (오른쪽 클릭: 에이전트 고르기)")
-            .on_click(move |_, _, cx| new_chat.update(cx, |frame, cx| frame.new_chat(None, cx)))
-            .context_menu(move |menu, _, cx| agent_menu(&agents, menu, cx))
-            .occlude(true);
+        // Without a folder there are no side views; other folders may still be on the list.
+        let pick_folder = (!self.has_folder).then(|| {
+            icon_button("folders", IconName::Folder, 18., 34., cx)
+                .relative()
+                .rounded(px(9.))
+                .cursor_pointer()
+                .named("폴더")
+                .when(self.others_wait, |d| d.child(others_wait_mark(t)))
+                .dropdown_menu(move |menu, window, cx| folder_menu(&folders, menu.min_w(px(220.)), window, cx))
+        });
         let sides: Vec<_> = SideView::ALL.into_iter().filter(|_| self.has_folder).map(|view| self.side_button(view, cx)).collect();
         let rows: Vec<_> = self.rows.iter().enumerate().map(|(at, row)| self.row(at, row, cx)).collect();
+        // Later conversations start from the "+" of the tabs.
+        let first_chat = rows.is_empty().then(|| {
+            icon_button("new-chat", IconName::SquarePen, 15., 28., cx)
+                .w(px(30.))
+                .cursor_pointer()
+                .named("이 폴더에서 새 대화 (오른쪽 클릭: 에이전트 고르기)")
+                .on_click(move |_, _, cx| new_chat.update(cx, |frame, cx| frame.new_chat(None, cx)))
+                .context_menu(move |menu, _, cx| agent_menu(&agents, menu, cx))
+                .occlude(true)
+        });
+        let app_button = icon_button("app-menu", IconName::Settings, 18., 34., cx)
+            .rounded(px(9.))
+            .cursor_pointer()
+            .named("설정")
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, |menu, _, _| app_menu(menu.min_w(px(180.))));
         let column = || div().flex().flex_col().items_center();
         column()
             .size_full()
             .pt(px(2.))
             .pb(px(6.))
-            .child(column().flex_none().gap(px(4.)).child(folder_button).children(sides).child(new_button))
-            .when(self.has_folder, |d| {
-                d.child(div().flex_none().w(px(24.)).h(px(1.)).my(px(6.)).bg(t.border)).child(
-                    column()
-                        .id("chats")
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .pt(px(4.))
-                        .pb(px(2.))
-                        .gap(px(2.))
-                        .overflow_y_scroll()
-                        .children(rows),
-                )
-            })
+            .child(column().flex_none().gap(px(4.)).children(pick_folder).children(sides))
+            .when(self.has_folder, |d| d.child(div().flex_none().w(px(24.)).h(px(1.)).my(px(6.)).bg(t.border)))
+            .child(
+                column()
+                    .id("chats")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .pt(px(4.))
+                    .pb(px(2.))
+                    .gap(px(2.))
+                    .overflow_y_scroll()
+                    .when(self.has_folder, |d| d.children(first_chat).children(rows)),
+            )
+            .child(column().flex_none().pt(px(4.)).child(app_button))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shell_demo::{agent, sample, session};
+    use crate::shell_demo::{sample, session};
     use baton_model::TaskParent;
     use std::prelude::v1::test;
 
@@ -444,6 +436,22 @@ mod tests {
             _ => None,
         });
         assert_eq!(badges.collect::<Vec<_>>(), [(TaskTone::Run, false), (TaskTone::Run, true), (TaskTone::Wait, false)]);
+        let chats: Vec<_> = shown
+            .iter()
+            .filter_map(|row| match row {
+                Row::Chat { key, tip, lead, .. } => Some((key.as_str(), tip.as_str(), *lead)),
+                _ => None,
+            })
+            .take(3)
+            .collect();
+        assert_eq!(
+            chats,
+            [
+                ("claude:1", "GPUI 화면으로 옮기기 · 총괄", true),
+                ("codex:2", "검색이 느린 이유 찾기", false),
+                ("antigravity:3", "릴리스 노트 초안을 짧고 읽기 쉽게 다듬기", false),
+            ]
+        );
         assert!(matches!(&shown[1], Row::Task { tip, tone: TaskTone::Done, .. } if tip == "색 토큰 옮기기 · 병합 대기"));
         assert!(matches!(&shown[2], Row::Task { tip, tone: TaskTone::Run, .. } if tip == "제목 표시줄 만들기 · 실행 중"));
     }
@@ -482,12 +490,5 @@ mod tests {
         assert_eq!(count(None, &[Fold::Done, Fold::Older]), (12, 2));
         assert_eq!(count(Some("c:11"), &[]), (10, 2));
         assert_eq!(count(Some("c:0"), &[]), (12, 2));
-    }
-
-    #[test]
-    fn agents_with_the_same_initial_get_two_letters() {
-        let agents = [agent("claude", "Claude Code", true), agent("codex", "codex", true), agent("dsh", "deepSeek", true)];
-        let letters = agent_letters(&agents);
-        assert_eq!((letters["claude"].as_str(), letters["codex"].as_str(), letters["dsh"].as_str()), ("Cl", "Co", "D"));
     }
 }

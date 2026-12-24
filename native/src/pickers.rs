@@ -1,40 +1,22 @@
-//! The row under the composer text: mode, model and other options of one conversation.
+//! The row under the message box: agent, team, mode and other options of one conversation, its model and
+//! its usage. Follows `.composer-meta` of `Composer.tsx`.
 
 use baton_model::{
-    Changes, ConfigOption, ConfigOptionChoice, ConfigValue, SelectOption, Session, SessionModes,
+    AgentInfo, AppState, Changes, ConfigOption, ConfigOptionChoice, ConfigValue, DEFAULT_PROFILE, Launch, LaunchOption,
+    SelectOption, Session, SessionModes, installed_agents, profile_of,
 };
 use gpui::{prelude::*, *};
-use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Side, Sizable as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
-    tooltip::Tooltip,
-    v_flex,
-};
+use gpui_kit_assets::IconName;
 use serde_json::Value;
 
-use crate::store::{Store, StoreEvent};
-
-const MAX_BUTTON_WIDTH: Pixels = px(180.);
-const CONTEXT_WARN: f64 = 0.8;
-
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum PickerEvent {
-    SetConfig {
-        key: String,
-        config_id: String,
-        value: Value,
-    },
-    SetMode {
-        key: String,
-        mode_id: String,
-    },
-}
-
-#[cfg(test)]
-impl EventEmitter<PickerEvent> for ComposerPickers {}
+use crate::{
+    composer_menu::{Card, Item, chip, icon, popover, section},
+    shell_menu::Trigger,
+    store::{Store, StoreEvent},
+    team_picker::TeamPicker,
+    theme::tokens,
+    usage_ring::usage_ring,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OptionGroup {
@@ -101,698 +83,562 @@ pub(crate) fn current_option_name(opt: &ConfigOption) -> String {
         .map_or(current, |o| o.name)
 }
 
-fn is_mode_config(opt: &ConfigOption) -> bool {
-    opt.category.as_deref() == Some("mode") || opt.id == "mode"
+/// Combined label for the model and effort button, e.g. `"Opus 5.6 · High"`.
+pub(crate) fn model_button_label(model: Option<&ConfigOption>, effort: Option<&ConfigOption>) -> Option<String> {
+    match (model.map(current_option_name), effort.map(current_option_name)) {
+        (Some(m), Some(e)) => Some(format!("{m} · {e}")),
+        (Some(m), None) => Some(m),
+        (None, Some(e)) => Some(e),
+        (None, None) => None,
+    }
+}
+
+/// An agent's options by the place they are shown in (`classify` in `Composer.tsx`).
+#[derive(Default)]
+struct Slots {
+    mode: Option<ConfigOption>,
+    model: Option<ConfigOption>,
+    effort: Option<ConfigOption>,
+    rest: Vec<ConfigOption>,
+}
+
+fn classify(options: &[ConfigOption]) -> Slots {
+    let is = |option: &ConfigOption, category: &str| option.category.as_deref() == Some(category);
+    let effort = |o: &ConfigOption| {
+        let id = o.id.to_lowercase();
+        is(o, "thought_level") || ["effort", "reasoning", "thought"].iter().any(|word| id.contains(word))
+    };
+    let mode = options.iter().position(|o| is(o, "mode") || o.id == "mode");
+    let model = options.iter().position(|o| is(o, "model") || o.id == "model");
+    let effort = options.iter().position(effort);
+    let taken = [mode, model, effort];
+    let pick = |ix: Option<usize>| ix.map(|ix| options[ix].clone());
+    let rest = options.iter().enumerate().filter(|(ix, _)| !taken.contains(&Some(*ix)));
+    Slots { mode: pick(mode), model: pick(model), effort: pick(effort), rest: rest.map(|(_, o)| o.clone()).collect() }
 }
 
 /// Session modes are shown only when no config option already covers mode and there are 2+ choices.
-pub(crate) fn visible_session_modes(session: &Session) -> Option<&SessionModes> {
-    if session.config_options.iter().any(is_mode_config) {
+fn visible_session_modes(session: &Session) -> Option<&SessionModes> {
+    if classify(&session.config_options).mode.is_some() {
         return None;
     }
-    session
-        .modes
-        .as_ref()
-        .filter(|m| m.available_modes.len() > 1)
+    session.modes.as_ref().filter(|m| m.available_modes.len() > 1)
 }
 
-/// Mirrors `fmtTokens` in `src/components/UsagePanel.tsx`.
-pub(crate) fn fmt_tokens(n: u64) -> String {
-    if n >= 1_000_000 {
-        if n.is_multiple_of(1_000_000) {
-            format!("{}M", n / 1_000_000)
-        } else {
-            format!("{:.1}M", n as f64 / 1_000_000.0)
-        }
-    } else if n >= 1000 {
-        format!("{:.1}K", n as f64 / 1000.0)
-    } else {
-        n.to_string()
+/// "Claude Code" or, for another account, "Claude Code · 회사".
+pub(crate) fn account_label(state: &AppState, session: &Session) -> String {
+    let agent = state.agents.iter().find(|a| a.id == session.agent_id).map_or(&session.agent_id, |a| &a.name);
+    let profile = profile_of(&session.launch);
+    match state.profiles.iter().find(|p| p.id == profile && profile != DEFAULT_PROFILE) {
+        Some(profile) => format!("{agent} · {}", profile.name),
+        None => agent.clone(),
     }
 }
 
-pub(crate) fn should_redraw(key: &str, changes: &Changes) -> bool {
+fn should_redraw(key: &str, changes: &Changes) -> bool {
     changes.sessions.get(key).is_some_and(|c| c.meta)
         || changes.session_list_changed
-        || changes.permissions_changed
-        || changes.elicitations_changed
+        || changes.agents_changed
+        || changes.account_usage_changed
 }
 
-fn option_tooltip(opt: &ConfigOption, current_name: &str) -> String {
-    let label = opt.description.as_deref().unwrap_or(&opt.name);
-    if label.is_empty() {
-        current_name.to_owned()
-    } else if current_name.is_empty() {
-        label.to_owned()
-    } else {
-        format!("{label}: {current_name}")
-    }
-}
-
-fn bool_tooltip(opt: &ConfigOption) -> String {
-    opt.description
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&opt.name)
-        .to_owned()
-}
-
-pub(crate) fn make_choice_item(
-    name: String,
+/// An agent, or one of its accounts, in the agent menu.
+#[derive(Debug, PartialEq)]
+struct Account {
+    agent: String,
+    profile: String,
+    label: String,
     description: Option<String>,
     selected: bool,
-    on_pick: impl Fn(&mut Window, &mut App) + 'static,
-) -> PopupMenuItem {
-    let desc = description.filter(|d| !d.is_empty());
-    if let Some(desc) = desc {
-        let label_for_render = name.clone();
-        PopupMenuItem::element(move |_, cx| {
-            let theme = cx.theme();
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .py_1()
-                .gap_0p5()
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(theme.foreground)
-                        .truncate()
-                        .child(label_for_render.clone()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .whitespace_normal()
-                        .child(desc.clone()),
-                )
-        })
-        .accessibility_label(name)
-        .checked(selected)
-        .on_click(move |_, window, cx| on_pick(window, cx))
-    } else {
-        PopupMenuItem::new(name)
-            .checked(selected)
-            .on_click(move |_, window, cx| on_pick(window, cx))
-    }
 }
 
-fn build_option_menu(
-    mut menu: PopupMenu,
-    opt: &ConfigOption,
-    view: WeakEntity<ComposerPickers>,
-) -> PopupMenu {
-    let current = config_value_str(&opt.current_value);
-    let groups = option_groups(opt);
-    menu = menu
-        .check_side(Side::Right)
-        .scrollable(true)
-        .min_w(px(200.))
-        .max_w(px(320.))
-        .max_h(px(320.));
-
-    for (gi, group) in groups.iter().enumerate() {
-        if gi > 0 {
-            menu = menu.separator();
-        }
-        let heading = if !group.name.is_empty() {
-            group.name.as_str()
-        } else if gi == 0 {
-            opt.name.as_str()
-        } else {
-            ""
+/// The agent menu: one part per agent, titled when it lists several accounts.
+fn agent_menu(state: &AppState, session: &Session) -> Vec<(String, Vec<Account>)> {
+    let current = (session.agent_id.as_str(), profile_of(&session.launch));
+    let of_agent = |agent: &AgentInfo| {
+        let account = |profile: &str, label: &str, description: Option<String>| Account {
+            agent: agent.id.clone(),
+            profile: profile.into(),
+            label: label.into(),
+            description,
+            selected: current == (&agent.id, profile),
         };
-        if !heading.is_empty() {
-            menu = menu.label(heading.to_owned());
+        let own: Vec<_> = state.profiles.iter().filter(|p| agent.multi_account && p.agent_id == agent.id).collect();
+        if own.is_empty() {
+            let only = Account { selected: current.0 == agent.id, ..account(DEFAULT_PROFILE, &agent.name, Some(agent.description.clone())) };
+            return (String::new(), vec![only]);
         }
-        for item in &group.options {
-            let selected = item.value == current;
-            let config_id = opt.id.clone();
-            let value = Value::String(item.value.clone());
-            let view = view.clone();
-            menu = menu.item(make_choice_item(
-                item.name.clone(),
-                item.description.clone(),
-                selected,
-                move |_, cx| {
-                    let _ = view.update(cx, |this, cx| {
-                        this.set_config(config_id.clone(), value.clone(), cx);
-                    });
-                },
-            ));
-        }
-    }
-    menu
+        let named = own.iter().map(|p| (p.id.as_str(), p.name.as_str()));
+        let rows = std::iter::once((DEFAULT_PROFILE, "기본")).chain(named).map(|(id, name)| {
+            let status = state.identities.get(&baton_model::account_key(&agent.id, id));
+            account(id, name, status.and_then(|s| s.account.as_ref()?.email.clone()))
+        });
+        (agent.name.clone(), rows.collect())
+    };
+    installed_agents(&state.agents).into_iter().map(of_agent).collect()
 }
 
-fn build_mode_menu(
-    mut menu: PopupMenu,
-    modes: &SessionModes,
-    view: WeakEntity<ComposerPickers>,
-) -> PopupMenu {
-    menu = menu
-        .check_side(Side::Right)
-        .scrollable(true)
-        .min_w(px(200.))
-        .max_w(px(320.))
-        .max_h(px(320.))
-        .label("모드");
+/// Opens the unused conversation again with another agent, account or launch option.
+fn reopen(store: &Entity<Store>, agent: &str, launch: &Launch, cx: &mut App) {
+    store.update(cx, |store, cx| store.new_chat_with(Some(agent.to_owned()), launch.clone(), cx));
+}
 
-    for mode in &modes.available_modes {
-        let selected = mode.id == modes.current_mode_id;
-        let mode_id = mode.id.clone();
-        let view = view.clone();
-        menu = menu.item(make_choice_item(
-            mode.name.clone(),
-            mode.description.clone(),
-            selected,
-            move |_, cx| {
-                let _ = view.update(cx, |this, cx| {
-                    this.set_mode(mode_id.clone(), cx);
-                });
-            },
-        ));
-    }
-    menu
+type Pick = std::rc::Rc<dyn Fn(Value, &mut App)>;
+
+/// The choices of one option, under their group names.
+fn option_sections(opt: &ConfigOption, first: bool, stay: bool, pick: &Pick, cx: &mut Card) -> Vec<AnyElement> {
+    let current = config_value_str(&opt.current_value);
+    let groups = option_groups(opt).into_iter().enumerate().map(|(g, group)| {
+        let title = if group.name.is_empty() && g == 0 { &opt.name } else { &group.name };
+        let items = group.options.iter().enumerate().map(|(i, choice)| {
+            let id = SharedString::from(format!("{}-{g}-{i}", opt.id));
+            let item = Item::new(id, &choice.name, choice.value == current).description(choice.description.clone());
+            let (pick, value) = (pick.clone(), Value::String(choice.value.clone()));
+            let item = if stay { item.stay() } else { item };
+            item.build(cx, move |_, cx| pick(value.clone(), cx))
+        });
+        let items: Vec<_> = items.collect();
+        section(first && g == 0, title, cx).children(items).into_any_element()
+    });
+    groups.collect()
+}
+
+/// A row of short choices next to each other (`.segmented`).
+fn segmented(opt: &ConfigOption, pick: &Pick, cx: &App) -> AnyElement {
+    let t = tokens(cx);
+    let current = config_value_str(&opt.current_value);
+    let choices = option_groups(opt).into_iter().flat_map(|group| group.options).enumerate();
+    let choices = choices.map(|(i, choice)| {
+        let active = choice.value == current;
+        let (pick, value) = (pick.clone(), Value::String(choice.value.clone()));
+        let shadow = BoxShadow {
+            color: black().opacity(0.15),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(2.),
+            spread_radius: px(0.),
+            inset: false,
+        };
+        div()
+            .id(("segment", i))
+            .debug_selector(move || format!("segment-{i}"))
+            .tab_index(0)
+            .aria_label(choice.name.clone())
+            .aria_selected(active)
+            .flex_1()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(7.))
+            .text_center()
+            .whitespace_nowrap()
+            .text_size(px(12.5))
+            .text_color(if active { t.text } else { t.muted })
+            .when(active, |d| d.bg(t.surface).shadow(vec![shadow]))
+            .focus_visible(|d| d.text_color(t.text))
+            .child(choice.name)
+            .on_click(move |_, _, cx| pick(value.clone(), cx))
+    });
+    let row = div().flex().gap(px(2.)).mx(px(6.)).mt(px(2.)).mb(px(6.)).p(px(2.)).rounded(px(9.)).bg(t.surface_2);
+    section(true, &opt.name, cx).child(row.children(choices)).into_any_element()
 }
 
 pub struct ComposerPickers {
     store: Entity<Store>,
     key: String,
+    team: Entity<TeamPicker>,
     _store_sub: Subscription,
 }
 
 impl ComposerPickers {
     pub fn new(store: Entity<Store>, key: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let store_sub = cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, _, cx| {
+        let store_sub = cx.subscribe(&store, |this, _, event, cx| {
             let StoreEvent::Changed(changes) = event;
             if should_redraw(&this.key, changes) {
                 cx.notify();
             }
         });
-        Self {
-            store,
-            key,
-            _store_sub: store_sub,
+        let team = cx.new(|cx| TeamPicker::new(store.clone(), key.clone(), window, cx));
+        Self { store, key, team, _store_sub: store_sub }
+    }
+
+    /// What picking a value of `config_id` does.
+    fn pick(&self, config_id: &str) -> Pick {
+        let (store, key, id) = (self.store.clone(), self.key.clone(), config_id.to_owned());
+        std::rc::Rc::new(move |value, cx| store.update(cx, |store, cx| store.set_config(&key, id.clone(), value, cx)))
+    }
+
+    fn agent_chip(&self, session: &Session, cx: &App) -> AnyElement {
+        let state = &self.store.read(cx).state;
+        let name = account_label(state, session);
+        let name = if session.lead.is_some() && session.parent.is_none() { format!("총괄 · {name}") } else { name };
+        let tip = if session.draft { "에이전트 선택" } else { "대화 중에는 에이전트를 바꿀 수 없어요" };
+        let trigger = chip("composer-agent", session.draft, cx).named(tip).child(icon(IconName::Bot, 15.)).child(name);
+        if !session.draft {
+            return trigger.into_any_element();
         }
+        let (store, launch) = (self.store.clone(), session.launch.clone());
+        let (parts, current) = (std::rc::Rc::new(agent_menu(state, session)), session.agent_id.clone());
+        popover("composer-agent-menu", false, trigger.child(icon(IconName::ChevronDown, 14.)), move |_, cx| {
+            let parts = parts.iter().enumerate().map(|(p, (title, accounts))| {
+                let items: Vec<_> = accounts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, account)| {
+                        let id = SharedString::from(format!("agent-{p}-{i}"));
+                        let item = Item::new(id, &account.label, account.selected).description(account.description.clone());
+                        // The other options of an agent stay when only its account changes.
+                        let mut launch = if account.agent == current { launch.clone() } else { Launch::new() };
+                        launch.insert("profile".into(), account.profile.clone());
+                        let (store, agent, selected) = (store.clone(), account.agent.clone(), account.selected);
+                        item.build(cx, move |_, cx| {
+                            if !selected {
+                                reopen(&store, &agent, &launch, cx);
+                            }
+                        })
+                    })
+                    .collect();
+                section(p == 0, title, cx).children(items).into_any_element()
+            });
+            parts.collect()
+        })
+        .into_any_element()
     }
 
-    fn set_config(&mut self, config_id: String, value: Value, cx: &mut Context<Self>) {
-        #[cfg(test)]
-        cx.emit(PickerEvent::SetConfig {
-            key: self.key.clone(),
-            config_id: config_id.clone(),
-            value: value.clone(),
-        });
-        self.store.update(cx, |store, cx| {
-            store.set_config(&self.key, config_id, value, cx)
-        });
-    }
-
-    fn set_mode(&mut self, mode_id: String, cx: &mut Context<Self>) {
-        #[cfg(test)]
-        cx.emit(PickerEvent::SetMode {
-            key: self.key.clone(),
-            mode_id: mode_id.clone(),
-        });
-        self.store
-            .update(cx, |store, cx| store.set_mode(&self.key, mode_id, cx));
-    }
-
-    fn render_config_option(
-        &self,
-        opt: &ConfigOption,
-        disabled: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let btn_id = SharedString::from(format!("picker-cfg-{}", opt.id));
-        if opt.option_type == "boolean" {
-            let is_on = config_value_bool(&opt.current_value);
-            let config_id = opt.id.clone();
-            let mut btn = Button::new(btn_id)
-                .ghost()
-                .small()
-                .selected(is_on)
-                .toggled(is_on)
-                .disabled(disabled)
-                .max_w(MAX_BUTTON_WIDTH)
-                .label(if opt.name.is_empty() {
-                    opt.id.clone()
-                } else {
-                    opt.name.clone()
+    /// An option the agent's process is started with: it can only change while the conversation is unused.
+    fn launch_chip(&self, opt: &LaunchOption, agent: &AgentInfo, session: &Session, cx: &App) -> AnyElement {
+        let value = session.launch.get(&opt.id).unwrap_or(&opt.default).clone();
+        let name = opt.choices.iter().find(|c| c.value == value).map_or(&value, |c| &c.name).clone();
+        let tip = if session.draft {
+            opt.name.clone()
+        } else {
+            format!("{}는 대화를 시작한 뒤에는 {}을 바꿀 수 없어요. 새 대화에서 골라 주세요.", agent.name, opt.name)
+        };
+        let image = if opt.category.as_deref() == Some("mode") { IconName::ShieldCheck } else { IconName::SlidersHorizontal };
+        let trigger_id = SharedString::from(format!("composer-launch-{}", opt.id));
+        let trigger = chip(trigger_id, session.draft, cx).named(tip).child(icon(image, 15.)).child(name);
+        if !session.draft {
+            return div().id(SharedString::from(format!("launch-{}", opt.id))).child(trigger).into_any_element();
+        }
+        let (store, opt, agent, launch) = (self.store.clone(), opt.clone(), agent.id.clone(), session.launch.clone());
+        let id = SharedString::from(format!("launch-{}", opt.id));
+        popover(id, false, trigger.child(icon(IconName::ChevronDown, 14.)), move |_, cx| {
+            let items: Vec<_> = opt
+                .choices
+                .iter()
+                .enumerate()
+                .map(|(i, choice)| {
+                    let selected = choice.value == value;
+                    let mut launch = launch.clone();
+                    launch.insert(opt.id.clone(), choice.value.clone());
+                    let (store, agent) = (store.clone(), agent.clone());
+                    let item = Item::new(("launch", i), &choice.name, selected).description(choice.description.clone());
+                    item.build(cx, move |_, cx| {
+                        if !selected {
+                            reopen(&store, &agent, &launch, cx);
+                        }
+                    })
                 })
-                .tooltip(bool_tooltip(opt))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_config(config_id.clone(), Value::Bool(!is_on), cx);
-                }));
-            if is_on {
-                btn = btn.icon(Icon::new(IconName::Check));
-            }
-            return btn.into_any_element();
-        }
-
-        let current_name = current_option_name(opt);
-        let mut btn = Button::new(btn_id)
-            .ghost()
-            .small()
-            .disabled(disabled)
-            .max_w(MAX_BUTTON_WIDTH)
-            .label(current_name.clone())
-            .dropdown_caret(!disabled)
-            .tooltip(option_tooltip(opt, &current_name));
-        if is_mode_config(opt) {
-            btn = btn.icon(Icon::new(gpui_kit_assets::IconName::ShieldCheck));
-        }
-
-        if disabled {
-            // Skip `dropdown_menu_with_anchor` while disabled: `gpui_base::Popover` attaches
-            // mouse-down handling to the wrapper even when its inner button is disabled.
-            btn.into_any_element()
-        } else {
-            let opt_clone = opt.clone();
-            let view = cx.entity().downgrade();
-            btn.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
-                build_option_menu(menu, &opt_clone, view.clone())
-            })
-            .into_any_element()
-        }
+                .collect();
+            vec![section(true, &opt.name, cx).children(items).into_any_element()]
+        })
+        .into_any_element()
     }
 
-    fn render_modes(
-        &self,
-        modes: &SessionModes,
-        disabled: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let current_name = modes
-            .available_modes
-            .iter()
-            .find(|m| m.id == modes.current_mode_id)
-            .map_or_else(|| modes.current_mode_id.clone(), |m| m.name.clone());
-        let btn = Button::new("picker-session-modes")
-            .ghost()
-            .small()
-            .disabled(disabled)
-            .max_w(MAX_BUTTON_WIDTH)
-            .icon(Icon::new(gpui_kit_assets::IconName::ShieldCheck))
-            .label(current_name)
-            .dropdown_caret(!disabled)
-            .tooltip("모드");
+    fn mode_chip(&self, name: String, tip: String, enabled: bool, cx: &App) -> Trigger {
+        let chip = chip("composer-mode", enabled, cx).named(tip).child(icon(IconName::ShieldCheck, 15.));
+        chip.child(name).child(icon(IconName::ChevronDown, 14.))
+    }
 
-        if disabled {
-            btn.into_any_element()
-        } else {
-            let modes_clone = modes.clone();
-            let view = cx.entity().downgrade();
-            btn.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
-                build_mode_menu(menu, &modes_clone, view.clone())
-            })
-            .into_any_element()
+    fn option_chip(&self, opt: ConfigOption, enabled: bool, cx: &App) -> AnyElement {
+        let tip = opt.description.clone().unwrap_or_else(|| opt.name.clone());
+        let trigger = self.mode_chip(current_option_name(&opt), tip, enabled, cx);
+        if !enabled {
+            return trigger.into_any_element();
         }
+        let pick = self.pick(&opt.id);
+        let content = move |_: &mut Window, cx: &mut Card| option_sections(&opt, true, false, &pick, cx);
+        popover("composer-mode-menu", false, trigger, content).into_any_element()
+    }
+
+    fn session_modes(&self, modes: SessionModes, enabled: bool, cx: &App) -> AnyElement {
+        let current = modes.available_modes.iter().find(|m| m.id == modes.current_mode_id);
+        let name = current.map_or(&modes.current_mode_id, |m| &m.name).clone();
+        let trigger = self.mode_chip(name, "모드".into(), enabled, cx);
+        if !enabled {
+            return trigger.into_any_element();
+        }
+        let (store, key) = (self.store.clone(), self.key.clone());
+        popover("composer-mode-menu", false, trigger, move |_, cx| {
+            let modes = modes.available_modes.iter().enumerate().map(|(i, mode)| {
+                let selected = mode.id == modes.current_mode_id;
+                let (store, key, id) = (store.clone(), key.clone(), mode.id.clone());
+                let item = Item::new(("mode", i), &mode.name, selected).description(mode.description.clone());
+                item.build(cx, move |_, cx| store.update(cx, |store, cx| store.set_mode(&key, id.clone(), cx)))
+            });
+            let modes: Vec<_> = modes.collect();
+            vec![section(true, "모드", cx).children(modes).into_any_element()]
+        })
+        .into_any_element()
+    }
+
+    /// The options without a place of their own.
+    fn rest_chip(&self, options: Vec<ConfigOption>, enabled: bool, cx: &App) -> AnyElement {
+        let trigger = chip("composer-options", enabled, cx).w(px(28.)).px(px(0.)).justify_center().named("세부 설정");
+        let trigger = trigger.child(icon(IconName::SlidersHorizontal, 15.));
+        if !enabled {
+            return trigger.into_any_element();
+        }
+        let options: Vec<_> = options.into_iter().map(|opt| (self.pick(&opt.id), opt)).collect();
+        popover("composer-options-menu", false, trigger, move |_, cx| {
+            let parts = options.iter().enumerate().flat_map(|(n, (pick, opt))| {
+                if opt.option_type != "boolean" {
+                    return option_sections(opt, n == 0, true, pick, cx);
+                }
+                let on = config_value_bool(&opt.current_value);
+                let id = SharedString::from(format!("{}-switch", opt.id));
+                let item = Item::new(id, &opt.name, on).description(opt.description.clone()).stay();
+                let pick = pick.clone();
+                let item = item.build(cx, move |_, cx| pick(Value::Bool(!on), cx));
+                vec![section(n == 0, "", cx).child(item).into_any_element()]
+            });
+            parts.collect()
+        })
+        .into_any_element()
+    }
+
+    /// One button for model and effort: "Opus 5.6 · High".
+    fn model_chip(&self, model: Option<ConfigOption>, effort: Option<ConfigOption>, enabled: bool, cx: &App) -> AnyElement {
+        let t = tokens(cx);
+        let quiet = |text: String| div().text_color(t.muted).child(text);
+        let label = model_button_label(model.as_ref(), effort.as_ref());
+        let trigger = chip("composer-model", enabled, cx)
+            .gap(px(5.))
+            .text_color(t.text_2)
+            .when_some(label, |d, label| d.aria_label(label))
+            .children(model.as_ref().map(current_option_name))
+            .when(model.is_some() && effort.is_some(), |d| d.child(quiet("·".into())))
+            .children(effort.as_ref().map(|effort| quiet(current_option_name(effort))))
+            .child(icon(IconName::ChevronDown, 14.));
+        if !enabled {
+            return trigger.into_any_element();
+        }
+        let with_pick = |opt: Option<ConfigOption>| opt.map(|opt| (self.pick(&opt.id), opt));
+        let (model, effort) = (with_pick(model), with_pick(effort));
+        popover("composer-model-menu", true, trigger, move |_, cx| {
+            let mut parts: Vec<_> = effort.iter().map(|(pick, opt)| segmented(opt, pick, cx)).collect();
+            if let Some((pick, opt)) = &model {
+                parts.extend(option_sections(opt, effort.is_none(), false, pick, cx));
+            }
+            parts
+        })
+        .into_any_element()
     }
 }
 
 impl Render for ComposerPickers {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(session) = self.store.read(cx).state.session(&self.key).cloned() else {
-            return Empty.into_any_element();
-        };
-        let modes = visible_session_modes(&session).cloned();
-        let usage = session.usage.as_ref().filter(|u| u.size > 0).cloned();
-        if session.config_options.is_empty() && modes.is_none() && usage.is_none() {
-            return Empty.into_any_element();
-        }
-
-        let disabled = !session.attached || session.archived;
-        let mut row = h_flex().w_full().min_w_0().flex_wrap().items_center().gap_1();
-
-        for opt in &session.config_options {
-            row = row.child(self.render_config_option(opt, disabled, cx));
-        }
-        if let Some(modes) = &modes {
-            row = row.child(self.render_modes(modes, disabled, cx));
-        }
-        if let Some(u) = usage {
-            let ratio = (u.used as f64 / u.size as f64).clamp(0.0, 1.0);
-            let percent = (ratio * 100.0).round() as u64;
-            let theme = cx.theme();
-            let color = if ratio >= CONTEXT_WARN {
-                theme.warning
-            } else {
-                theme.muted_foreground
-            };
-            let tip = SharedString::from(format!(
-                "컨텍스트 {} / {} ({percent}%)",
-                fmt_tokens(u.used),
-                fmt_tokens(u.size)
-            ));
-            row = row.child(
-                div()
-                    .id("picker-context-usage")
-                    .ml_auto()
-                    .flex_shrink_0()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded(theme.radius)
-                    .text_xs()
-                    .text_color(color)
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-                    .child(format!("{percent}%")),
-            );
-        }
-
-        row.into_any_element()
+        let store = self.store.read(cx);
+        let Some(session) = store.state.session(&self.key) else { return Empty.into_any_element() };
+        let enabled = session.attached && !session.archived;
+        let Slots { mode, model, effort, rest } = classify(&session.config_options);
+        let agent = store.state.agents.iter().find(|a| a.id == session.agent_id);
+        let launch = agent.into_iter().flat_map(|agent| agent.launch_options.iter().map(move |opt| (opt, agent)));
+        let left = div()
+            .flex()
+            .flex_1()
+            .flex_wrap()
+            .min_w_0()
+            .items_center()
+            .gap(px(2.))
+            .child(self.agent_chip(session, cx))
+            .when(session.lead.is_some() && session.parent.is_none(), |d| d.child(self.team.clone()))
+            .children(launch.map(|(opt, agent)| self.launch_chip(opt, agent, session, cx)))
+            .children(mode.map(|mode| self.option_chip(mode, enabled, cx)))
+            .children(visible_session_modes(session).map(|modes| self.session_modes(modes.clone(), enabled, cx)))
+            .when(!rest.is_empty(), |d| d.child(self.rest_chip(rest, enabled, cx)));
+        let right = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(2.))
+            .when(model.is_some() || effort.is_some(), |d| d.child(self.model_chip(model, effort, enabled, cx)))
+            .child(usage_ring(store, session, cx));
+        div().flex().gap(px(2.)).min_h(px(34.)).pt(px(4.)).px(px(2.)).child(left).child(right).into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use baton_model::{
-        Action, AppState, ItemChange, Launch, SelectOptionGroup, SessionChange, SessionMode,
-        SessionUsage,
-    };
+    use crate::store::tests::{FakeApi, fake, new_chat, open, send};
     use gpui_component::Root;
-    use serde_json::{Map, json};
-    use std::cell::RefCell;
+    use serde_json::json;
     use std::rc::Rc;
     // `use gpui::*` brings in GPUI's `test` macro, which would then expand into itself.
     use std::prelude::v1::test;
 
-    fn grouped_model_option() -> ConfigOption {
-        ConfigOption {
-            id: "model".to_owned(),
-            name: "모델".to_owned(),
-            description: Some("사용할 모델".to_owned()),
-            category: Some("model".to_owned()),
-            option_type: "select".to_owned(),
-            current_value: ConfigValue::String("sonnet".to_owned()),
-            options: Some(vec![
-                ConfigOptionChoice::Option(SelectOption {
-                    value: "auto".to_owned(),
-                    name: "자동".to_owned(),
-                    description: None,
-                }),
-                ConfigOptionChoice::Group(SelectOptionGroup {
-                    group: "anthropic".to_owned(),
-                    name: "Anthropic".to_owned(),
-                    options: vec![
-                        SelectOption {
-                            value: "sonnet".to_owned(),
-                            name: "Claude Sonnet".to_owned(),
-                            description: Some("균형 잡힌 속도".to_owned()),
-                        },
-                        SelectOption {
-                            value: "opus".to_owned(),
-                            name: "Claude Opus".to_owned(),
-                            description: Some("깊은 추론".to_owned()),
-                        },
-                    ],
-                }),
-                ConfigOptionChoice::Option(SelectOption {
-                    value: "local-1".to_owned(),
-                    name: "로컬 A".to_owned(),
-                    description: None,
-                }),
-                ConfigOptionChoice::Option(SelectOption {
-                    value: "local-2".to_owned(),
-                    name: "로컬 B".to_owned(),
-                    description: None,
-                }),
-            ]),
-            extra: Map::new(),
-        }
+    fn option(value: Value) -> ConfigOption {
+        serde_json::from_value(value).unwrap()
     }
 
-    fn bool_option() -> ConfigOption {
-        ConfigOption {
-            id: "thinking".to_owned(),
-            name: "깊게 생각하기".to_owned(),
-            description: Some("추론 과정 표시".to_owned()),
-            category: None,
-            option_type: "boolean".to_owned(),
-            current_value: ConfigValue::Bool(true),
-            options: None,
-            extra: Map::new(),
-        }
-    }
-
-    fn sample_modes() -> SessionModes {
-        SessionModes {
-            current_mode_id: "code".to_owned(),
-            available_modes: vec![
-                SessionMode {
-                    id: "code".to_owned(),
-                    name: "코드".to_owned(),
-                    description: Some("파일 수정 허용".to_owned()),
-                },
-                SessionMode {
-                    id: "plan".to_owned(),
-                    name: "계획".to_owned(),
-                    description: Some("읽기 전용 계획".to_owned()),
-                },
+    fn model() -> ConfigOption {
+        option(json!({
+            "id": "model", "name": "모델", "type": "select", "currentValue": "opus",
+            "options": [
+                { "value": "auto", "name": "자동" },
+                { "group": "anthropic", "name": "Anthropic", "options": [
+                    { "value": "sonnet", "name": "Sonnet 5.6" }, { "value": "opus", "name": "Opus 5.6", "description": "가장 뛰어난 모델" },
+                ] },
+                { "value": "local-1", "name": "로컬 A" }, { "value": "local-2", "name": "로컬 B" },
             ],
-        }
+        }))
     }
 
-    fn make_state(config_options: Vec<ConfigOption>, modes: Option<SessionModes>) -> AppState {
-        let mut state = AppState::new();
-        state.apply(Action::SessionCreated {
-            lead: None,
-            agent_id: "claude".to_owned(),
-            session_id: "s1".to_owned(),
-            cwd: "/work".to_owned(),
-            title: "테스트".to_owned(),
-            launch: Launch::new(),
-            config_options,
-            modes,
-        });
-        state
+    fn options() -> Vec<ConfigOption> {
+        let choices = |names: [&str; 2]| names.map(|name| json!({ "value": name.to_lowercase(), "name": name }));
+        vec![
+            option(json!({ "id": "thinking", "name": "깊게", "type": "boolean", "currentValue": true })),
+            option(json!({ "id": "reasoning_effort", "name": "Effort", "type": "select", "currentValue": "high", "options": choices(["Low", "High"]) })),
+            model(),
+            option(json!({ "id": "m", "category": "mode", "name": "Mode", "type": "select", "currentValue": "plan", "options": choices(["Default", "Plan"]) })),
+        ]
     }
 
-    struct SizedHost {
-        size: Size<Pixels>,
-        child: Entity<ComposerPickers>,
+    #[test]
+    fn options_are_grouped_and_sorted_into_their_places() {
+        let groups = option_groups(&model());
+        let shape: Vec<_> = groups.iter().map(|g| (g.group.as_deref(), g.options.len())).collect();
+        assert_eq!(shape, [(None, 1), (Some("anthropic"), 2), (None, 2)]);
+
+        let slots = classify(&options());
+        let name = |option: Option<ConfigOption>| current_option_name(&option.unwrap());
+        // The button shows "Opus 5.6 · High".
+        assert_eq!(model_button_label(slots.model.as_ref(), slots.effort.as_ref()).as_deref(), Some("Opus 5.6 · High"));
+        assert_eq!(model_button_label(slots.model.as_ref(), None).as_deref(), Some("Opus 5.6"));
+        assert_eq!(model_button_label(None, slots.effort.as_ref()).as_deref(), Some("High"));
+        assert_eq!(model_button_label(None, None), None);
+        assert_eq!([name(slots.model), name(slots.effort), name(slots.mode)], ["Opus 5.6", "High", "Plan"]);
+        assert_eq!(slots.rest.iter().map(|o| o.id.as_str()).collect::<Vec<_>>(), ["thinking"]);
     }
 
-    impl Render for SizedHost {
+    #[test]
+    fn session_modes_give_way_to_a_mode_option() {
+        let modes = |n: usize| {
+            let all: Vec<_> = ["a", "b"][..n].iter().map(|id| json!({ "id": id, "name": id })).collect();
+            serde_json::from_value(json!({ "currentModeId": "a", "availableModes": all })).ok()
+        };
+        let mut session = Session { modes: modes(2), config_options: vec![model()], ..Session::default() };
+        assert!(visible_session_modes(&session).is_some());
+        session.config_options = options();
+        assert!(visible_session_modes(&session).is_none());
+        session = Session { modes: modes(1), ..Session::default() };
+        assert!(visible_session_modes(&session).is_none());
+    }
+
+    #[test]
+    fn the_agent_menu_lists_installed_agents_and_their_accounts() {
+        let mut state = crate::shell_demo::sample();
+        let mut session = crate::shell_demo::session("claude:9", "/x", 0);
+        let menu = agent_menu(&state, &session);
+        let names: Vec<_> = menu.iter().map(|(title, rows)| (title.as_str(), rows[0].label.as_str(), rows[0].selected)).collect();
+        assert_eq!(names, [("", "Claude Code", true), ("", "Codex", false), ("", "Antigravity", false)]);
+
+        state.agents[0].multi_account = true;
+        state.profiles = serde_json::from_value(json!([{ "id": "work", "agentId": "claude", "name": "회사" }])).unwrap();
+        session.launch.insert("profile".into(), "work".into());
+        let (title, rows) = &agent_menu(&state, &session)[0];
+        let rows: Vec<_> = rows.iter().map(|row| (row.label.as_str(), row.selected)).collect();
+        assert_eq!((title.as_str(), rows), ("Claude Code", vec![("기본", false), ("회사", true)]));
+        assert_eq!(account_label(&state, &session), "Claude Code · 회사");
+    }
+
+    #[test]
+    fn redraws_only_for_what_it_shows() {
+        let changed = |key: &str, meta| {
+            let change = baton_model::SessionChange { meta, items: baton_model::ItemChange::One(0) };
+            Changes { sessions: [(key.to_owned(), change)].into(), ..Changes::default() }
+        };
+        assert!(!should_redraw("a", &changed("a", false)));
+        assert!(!should_redraw("a", &changed("b", true)));
+        assert!(should_redraw("a", &changed("a", true)));
+        assert!(should_redraw("a", &Changes { account_usage_changed: true, ..Changes::default() }));
+    }
+
+    struct Host(Entity<ComposerPickers>, Pixels);
+
+    impl Render for Host {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .w(self.size.width)
-                .h(self.size.height)
-                .child(self.child.clone())
+            div().flex().flex_col().justify_end().h(px(600.)).w(self.1).child(self.0.clone())
         }
     }
 
-    type Events = Rc<RefCell<Vec<PickerEvent>>>;
-
-    fn open<'a>(
-        state: AppState,
-        key: &str,
-        window_size: Size<Pixels>,
-        cx: &'a mut TestAppContext,
-    ) -> (Entity<Store>, Entity<ComposerPickers>, Events, &'a mut VisualTestContext) {
+    /// The row of a new conversation with all kinds of options.
+    fn row(width: f32, cx: &mut TestAppContext) -> (Rc<FakeApi>, Entity<Store>, String, &mut VisualTestContext) {
         cx.update(gpui_component::init);
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let events_sub = events.clone();
-        let mut store_out = None;
-        let mut view_out = None;
-        let key_owned = key.to_owned();
+        let api = fake();
+        let store = open(&api, None, cx);
+        let key = new_chat(&api, &store, "1", cx);
+        store.update(cx, |store, cx| {
+            store.state.sessions[0].config_options = options();
+            cx.notify();
+        });
+        let (view_store, view_key) = (store.clone(), key.clone());
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let store = cx.new(|_| Store::offline(state));
-            let view = cx.new(|cx| ComposerPickers::new(store.clone(), key_owned, window, cx));
-            cx.subscribe(&view, move |_, _, ev: &PickerEvent, _| {
-                events_sub.borrow_mut().push(ev.clone());
-            })
-            .detach();
-            store_out = Some(store);
-            view_out = Some(view.clone());
-            let host = cx.new(|_| SizedHost {
-                size: window_size,
-                child: view,
-            });
+            let view = cx.new(|cx| ComposerPickers::new(view_store, view_key, window, cx));
+            let host = cx.new(|_| Host(view, px(width)));
             Root::new(host, window, cx)
         });
-        (store_out.unwrap(), view_out.unwrap(), events, cx)
+        cx.run_until_parked();
+        (api, store, key, cx)
     }
 
-    #[test]
-    fn groups_current_name_modes_and_tokens() {
-        let opt = grouped_model_option();
-        let gs = option_groups(&opt);
-        assert_eq!(gs.len(), 3);
-        assert_eq!(gs[0].group, None);
-        assert_eq!(gs[0].options.len(), 1);
-        assert_eq!(gs[1].group.as_deref(), Some("anthropic"));
-        assert_eq!(gs[1].name, "Anthropic");
-        assert_eq!(gs[1].options.len(), 2);
-        assert_eq!(gs[2].group, None);
-        assert_eq!(gs[2].options.len(), 2);
-        assert_eq!(current_option_name(&opt), "Claude Sonnet");
-
-        assert_eq!(fmt_tokens(420), "420");
-        assert_eq!(fmt_tokens(1500), "1.5K");
-        assert_eq!(fmt_tokens(2_000_000), "2M");
-        assert_eq!(fmt_tokens(1_250_000), "1.2M");
-
-        let state_with_modes = make_state(vec![opt.clone()], Some(sample_modes()));
-        assert!(visible_session_modes(state_with_modes.session("claude:s1").unwrap()).is_some());
-
-        let mode_cfg = ConfigOption {
-            id: "mode".to_owned(),
-            name: "모드".to_owned(),
-            description: None,
-            category: Some("mode".to_owned()),
-            option_type: "select".to_owned(),
-            current_value: ConfigValue::String("code".to_owned()),
-            options: None,
-            extra: Map::new(),
-        };
-        let state_covered = make_state(vec![mode_cfg], Some(sample_modes()));
-        assert!(visible_session_modes(state_covered.session("claude:s1").unwrap()).is_none());
-
-        let single_mode = SessionModes {
-            current_mode_id: "code".to_owned(),
-            available_modes: vec![sample_modes().available_modes[0].clone()],
-        };
-        let state_single = make_state(vec![], Some(single_mode));
-        assert!(visible_session_modes(state_single.session("claude:s1").unwrap()).is_none());
-    }
-
-    #[test]
-    fn redraws_only_for_meta_or_list_changes() {
-        let mut chunk = Changes::default();
-        chunk.sessions.insert(
-            "claude:s1".to_owned(),
-            SessionChange {
-                meta: false,
-                items: ItemChange::One(0),
-            },
-        );
-        assert!(!should_redraw("claude:s1", &chunk));
-
-        let mut other_meta = Changes::default();
-        other_meta.sessions.insert(
-            "claude:s2".to_owned(),
-            SessionChange {
-                meta: true,
-                items: ItemChange::None,
-            },
-        );
-        assert!(!should_redraw("claude:s1", &other_meta));
-
-        let mut own_meta = Changes::default();
-        own_meta.sessions.insert(
-            "claude:s1".to_owned(),
-            SessionChange {
-                meta: true,
-                items: ItemChange::None,
-            },
-        );
-        assert!(should_redraw("claude:s1", &own_meta));
-
-        let perms = Changes {
-            permissions_changed: true,
-            ..Default::default()
-        };
-        assert!(should_redraw("claude:s1", &perms));
-
-        let elicit = Changes {
-            elicitations_changed: true,
-            ..Default::default()
-        };
-        assert!(should_redraw("claude:s1", &elicit));
-
-        let list = Changes {
-            session_list_changed: true,
-            ..Default::default()
-        };
-        assert!(should_redraw("claude:s1", &list));
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        let place = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not drawn")).center();
+        cx.simulate_click(place, Modifiers::default());
+        cx.run_until_parked();
     }
 
     #[gpui::test]
-    fn picker_lists_grouped_options_and_calls_store_seam(cx: &mut TestAppContext) {
-        let opt = grouped_model_option();
-        let state = make_state(vec![opt.clone(), bool_option()], Some(sample_modes()));
-        let (store, view, events, cx) = open(state, "claude:s1", size(px(640.), px(400.)), cx);
-
-        let weak = view.downgrade();
-        let menu = cx.update(|window, cx| {
-            PopupMenu::build(window, cx, move |menu, _, _| {
-                build_option_menu(menu, &opt, weak.clone())
-            })
-        });
-        assert!(!menu.read_with(cx, |m, _| m.is_empty()));
-
-        view.update(cx, |v, cx| {
-            v.set_config("model".to_owned(), json!("opus"), cx);
-            v.set_mode("plan".to_owned(), cx);
-        });
-        assert_eq!(
-            *events.borrow(),
-            vec![
-                PickerEvent::SetConfig {
-                    key: "claude:s1".to_owned(),
-                    config_id: "model".to_owned(),
-                    value: json!("opus"),
-                },
-                PickerEvent::SetMode {
-                    key: "claude:s1".to_owned(),
-                    mode_id: "plan".to_owned(),
-                },
-            ]
-        );
-
-        // Detach session -> disabled path renders without panicking.
+    fn one_card_sets_model_and_effort(cx: &mut TestAppContext) {
+        let (api, store, key, cx) = row(700., cx);
+        click("composer-model", cx);
+        click("segment-0", cx);
+        assert_eq!(api.calls.borrow().last().unwrap(), "config reasoning_effort=\"low\"");
+        // FakeApi replies with only the changed option; put the full list back as a real agent does.
         store.update(cx, |store, cx| {
-            store.state.sessions[0].attached = false;
-            let mut changes = Changes::default();
-            changes.sessions.insert(
-                "claude:s1".to_owned(),
-                SessionChange {
-                    meta: true,
-                    items: ItemChange::None,
-                },
-            );
-            cx.emit(StoreEvent::Changed(changes));
+            let mut opts = options();
+            opts[1].current_value = ConfigValue::String("low".into());
+            store.apply(baton_model::Action::ConfigOptions { key: key.clone(), config_options: opts }, cx);
         });
         cx.run_until_parked();
+        // It stays open for the model.
+        click("model-1-0", cx);
+        assert_eq!(api.calls.borrow().last().unwrap(), "config model=\"sonnet\"");
+        assert!(cx.debug_bounds("model-1-0").is_none());
     }
 
     #[gpui::test]
-    fn renders_many_options_and_usage_at_420px_without_overflow(cx: &mut TestAppContext) {
-        let long_opt = |id: &str, name: &str, val: &str| ConfigOption {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            description: Some(format!("{name} 설명")),
-            category: None,
-            option_type: "select".to_owned(),
-            current_value: ConfigValue::String(val.to_owned()),
-            options: Some(vec![ConfigOptionChoice::Option(SelectOption {
-                value: val.to_owned(),
-                name: format!("아주 긴 옵션 이름 {name} 선택됨"),
-                description: None,
-            })]),
-            extra: Map::new(),
-        };
-        let mut state = make_state(
-            vec![
-                grouped_model_option(),
-                bool_option(),
-                long_opt("effort", "추론 강도", "high"),
-                long_opt("sandbox", "샌드박스", "workspace"),
-                long_opt("style", "응답 스타일", "concise"),
-                long_opt("lang", "응답 언어", "ko"),
-            ],
-            Some(sample_modes()),
-        );
-        state.sessions[0].usage = Some(SessionUsage {
-            used: 85_000,
-            size: 100_000,
-            cost: None,
-        });
-        let (_store, _view, _events, cx) = open(state, "claude:s1", size(px(420.), px(300.)), cx);
+    fn the_agent_can_change_until_the_first_message(cx: &mut TestAppContext) {
+        let (api, _, _, cx) = row(700., cx);
+        click("composer-agent", cx);
+        click("agent-1-0", cx);
+        assert_eq!(api.calls.borrow().last().unwrap(), "new codex {\"profile\": \"default\"}");
+    }
+
+    #[gpui::test]
+    fn a_running_conversation_only_names_its_agent(cx: &mut TestAppContext) {
+        let (_, store, key, cx) = row(700., cx);
+        send(&store, &key, "질문", cx);
         cx.run_until_parked();
+        click("composer-agent", cx);
+        assert!(cx.debug_bounds("agent-1-0").is_none());
+    }
+
+    #[gpui::test]
+    fn a_narrow_row_keeps_everything_inside(cx: &mut TestAppContext) {
+        let (.., cx) = row(300., cx);
+        for selector in ["composer-agent", "composer-mode", "composer-options", "composer-model", "composer-usage"] {
+            let place = cx.debug_bounds(selector).unwrap();
+            assert!(place.left() >= px(0.) && place.right() <= px(300.), "{selector}: {place:?}");
+        }
     }
 }

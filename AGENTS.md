@@ -99,23 +99,28 @@ no legacy migration; set `BATON_NATIVE_HOME=<temp dir>` for every test run. Comm
   `task_labels.rs`/`handoff.rs` = ports of `taskLabels.ts`/`handoff.ts`.
 - `crates/term` (`baton-term`, no GPUI, no PTY) — terminal emulator on `alacritty_terminal`: grid frames, key/mouse encoding, selection, links.
 - `src/terminals.rs` — `Terminals` (tabs per folder) and `Terminal` (one emulator + shell or login; `TermApi` trait, faked in its tests). `terminal_view.rs` draws one and
-  takes keys/mouse. `terminal_panel.rs` — bottom panel: `PanelHead` (tab pills, menu, rename) and `TerminalPanel` (body, login bar), cached side by side by the shell
-  (a cached view inside another is redrawn whenever the outer one is). Panel open/height are in `shell.json`; login starts from the dialog in `shell.rs`.
+  takes keys/mouse. `terminal_panel.rs` — 터미널 tab of the bottom panel: `TerminalTabs` (tab pills, menu, rename) and `TerminalPanel` (body, login bar), cached side by side by the shell
+  (a cached view inside another is redrawn whenever the outer one is). `panel_views.rs` — the panel's own tabs (`PanelHead`) and `PanelPage`: 활동 (tool calls of the shown chat,
+  rows from `chat_tool::tool_row`) and 로그 (agent log), made only while shown. Panel open/tab/height are in `shell.json`; login starts from the dialog in `shell.rs`.
 - `src/store.rs` — `Store`: owns `AppState`, the only caller of the backend (`store_api.rs` = `Api` trait, faked in `store_tests.rs`; `store_saver.rs` = when chats
   are saved, copied in 1 ms steps; `store_ui.rs` = `ui.json`; `store_answer.rs` = texts of answered questions; `store_team.rs` = agent mode: teams, mode switch, merge, handoff). Views read it and redraw on `StoreEvent::Changed`.
-- `src/chat_pane.rs` — one conversation (`chat_rows.rs` turns → rows, `chat_tool.rs` tool details,
+- `src/chat_pane.rs` — one conversation (`chat_rows.rs` turns → rows, `chat_tool.rs` tool details and the row of a tool call,
   `task_card.rs` = the tasks a lead handed out in a turn), `pending.rs` (permission/question cards, `question_form.rs` =
-  port of `questionForm.ts`), `pickers.rs` (model/mode options, context usage), `team_picker.rs` (chat/agent mode and team menus, team file import), `chat_banners.rs`
-  (usage limit → handoff, other work in the same folder, lines above the composer).
+  port of `questionForm.ts`), `composer.rs` (message box below the transcript: mode switch, queue, attachments, `/` menu; `composer_tests.rs`),
+  `composer_menu.rs` (shared chip/popover/item helpers), `pickers.rs` (control row below the box: agent, team, launch/mode/model/effort options),
+  `usage_ring.rs` (context ring and usage popover), `team_picker.rs` (chat/agent segmented switch, team menu, team file import),
+  `chat_banners.rs` (banners above the conversation and `OtherWork` warning above the composer).
 - `src/code.rs` — `Code`: open files/diffs per folder, which one is in front of the chat, and the events (`CodeEvent`) between the side views, the editor and the window.
   `code_view.rs` (the one editor/diff view; `code_text.rs` line ends/places/languages, `code_diff.rs` patches and gutter marks), `file_tree.rs` (+`file_tree_rows.rs`, pure rows/icons),
   `git_panel.rs` (+`git_model.rs` pure groups/labels, `git_graph.rs` commit lanes), `search_panel.rs`, `quick_open.rs` (+`fuzzy.rs`); their file, search and Git commands are in `crates/bridge/src/work.rs` (`Work`).
 - `src/shell.rs` — window, side bar and splitters; `shell_frame.rs` (`Frame`: tabs, side bar state + user actions), `shell_tabs.rs` (pure tab/history logic), `shell_title.rs`/`shell_rail.rs`/`shell_strip.rs`
   (cached views that redraw only when what they show changes), `shell_menu.rs`, `shell_saved.rs` (`shell.json`), `shell_demo.rs` (`--demo`), `theme.rs` (tokens from `styles.css`, bundled fonts).
-- Fonts: `native/assets/fonts/` (static Pretendard 400/500/600/700 = UI, D2Coding Regular = code and terminals, with their OFL texts), embedded and registered by
+- Fonts: `native/assets/fonts/` (static Pretendard 400/500/600/700 = UI, Baton Mono 400/700 = code and terminals: JetBrains Mono plus D2Coding's Hangul, made by `scripts/build-mono-font.py`; with their OFL texts), embedded and registered by
   `theme::register_fonts` before the first window; no variable fonts (slow to shape).
-- `src/about.rs` — "Baton Preview 정보" dialog (version, repository, licence list from `native/assets/licenses.json`, parsed when it opens). Opened by the macOS app menu;
-  Windows/Linux have no general menu to open it from yet. `npm run licenses` writes that file too.
+- `vendor/gpui-pre-macos/` — copy of the crates.io crate with one line changed (`src/window.rs`, `Changed for Baton`; `[patch.crates-io]` in `native/Cargo.toml`) against main-thread freezes;
+  don't edit or format it otherwise, and redo or drop it when `gpui-pre` is upgraded (`native/README.md`).
+- `src/about.rs` — "Baton Preview 정보" dialog (version, repository, licence list from `native/assets/licenses.json`, parsed when it opens). Opened by the macOS app menu
+  and the gear at the bottom of the left bar (`shell_menu::app_menu`). `npm run licenses` writes that file too.
 - `src/terminal_view.rs` — one terminal: keys, IME, mouse, focus, blinking; `terminal_paint.rs` — its drawing (cells shaped one by one, box/block characters drawn by us).
 - `src/update.rs` — `Updates` (on `Frame`; `UpdateApi` trait, faked in `update_tests.rs`) and the card above the content: checks 5 s after start and every 6 h, asks before a restart
   ends work. `crates/bridge/src/updater.rs` — `Updater`/`InstallKind` on `cargo-packager-updater` (own threads; endpoint: release `native-latest`); its test package in `crates/bridge/fixtures/` is signed with a throwaway key.

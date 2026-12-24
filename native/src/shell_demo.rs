@@ -1,13 +1,14 @@
 //! `--demo [empty | no-agent | auth | connecting]`: the window with sample data and no backend, to look at the
-//! frame. Nothing is read or saved. The tests use the same sample data.
+//! frame. Nothing is read or saved. The tests use the same sample data. `--demo file=<fixture.json>` shows saved
+//! conversations instead: `{ workspace, sessions, events: [{ event, payload }] }`.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use baton_model::{
-    AUTO_TEAM, Action, AgentInfo, AppState, AuthPrompt, ChatItem, Lead, MergeState, PermissionOption,
+    AUTO_TEAM, Action, AgentInfo, AppState, AuthPrompt, BackendEvent, ChatItem, Lead, MergeState, PermissionOption,
     PermissionRequest, Session, TaskInfo, TaskParent, TaskStatus, TaskUsage,
 };
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 
 use crate::store::Store;
 
@@ -148,7 +149,41 @@ pub fn sample() -> AppState {
     state
 }
 
+/// The conversations of a file, with what is normally not saved (`busy`, `queued`), and events of the backend.
+fn from_file(path: &str) -> AppState {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+    let mut file: Value = serde_json::from_str(&text).unwrap_or_else(|error| panic!("{path}: {error}"));
+    let mut state = AppState::new();
+    let agents = vec![agent("claude", "Claude Code", true), agent("codex", "Codex", true)];
+    state.apply(Action::Agents { agents });
+    state.apply(Action::WorkspaceAdd { path: file["workspace"].as_str().unwrap_or("/").into() });
+    for value in file["sessions"].as_array_mut().into_iter().flatten() {
+        let (busy, queued) = (value["busy"] == true, value["queued"].take());
+        let draft = value["draft"] == true;
+        let archived = value["archived"] == true;
+        let attach_error = value["attachError"].as_str().map(str::to_owned);
+        let attached = attach_error.is_none() && !archived;
+        let Some(session) = Session::from_saved_value(value.take()) else { continue };
+        let key = session.key.clone();
+        let queued = serde_json::from_value(queued).unwrap_or_default();
+        state.sessions.push(Session { attached, draft, archived, attach_error, queued, ..session });
+        state.apply(Action::Busy { key: key.clone(), busy });
+        state.apply(Action::Activate { key: Some(key) });
+    }
+    for value in file["events"].as_array_mut().into_iter().flatten() {
+        let name = value["event"].as_str().unwrap_or_default().to_owned();
+        match BackendEvent::parse(&name, value["payload"].take()) {
+            Some(event) => drop(state.apply_event(event)),
+            None => eprintln!("{path}: {name} can't be read"),
+        }
+    }
+    state
+}
+
 pub fn store(variant: Option<&str>) -> Store {
+    if let Some(path) = variant.and_then(|variant| variant.strip_prefix("file=")) {
+        return Store::offline(from_file(path));
+    }
     let mut state = sample();
     let mut connecting = None;
     match variant {

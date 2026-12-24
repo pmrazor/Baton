@@ -1,7 +1,8 @@
-//! The bottom panel: the open folder's terminals under a row of tabs.
+//! The 터미널 tab of the bottom panel: the open folder's terminals under a row of tabs.
 //!
-//! [`TerminalPanel`] shows the active terminal; [`PanelHead`] is the row of tabs. The window places
-//! them side by side as cached views: nested in the panel, the row would be redrawn with it.
+//! [`TerminalPanel`] shows the active terminal; [`TerminalTabs`] is the row of tabs. The window places
+//! them side by side as cached views: nested in the panel, the row would be redrawn with it. The
+//! panel's own tabs and the other two are in `panel_views.rs`.
 
 use std::collections::HashMap;
 
@@ -17,19 +18,19 @@ use gpui_kit_assets::IconName;
 use crate::{
     shell_frame::Frame,
     shell_menu::{CloseTab, icon_button, tip},
-    shell_strip::RADIUS,
     terminal_view::TerminalView,
     terminals::{Status, Terminal},
     theme::tokens,
 };
 
-pub const DEFAULT_HEIGHT: Pixels = px(260.);
+pub const DEFAULT_HEIGHT: Pixels = px(240.);
 pub const MIN_HEIGHT: Pixels = px(120.);
 /// What the conversation above keeps, however high the panel is wanted.
 pub const CONTENT_MIN: Pixels = px(160.);
 /// Between the two cards.
 pub const GAP: Pixels = px(4.);
-pub const HEAD_HEIGHT: Pixels = px(30.);
+/// Of the row of terminal tabs.
+pub const TABS_HEIGHT: Pixels = px(32.);
 
 /// The height shown for the wanted one, in a column of the two cards this high.
 pub fn clamp_height(wanted: Pixels, column: Pixels) -> Pixels {
@@ -38,7 +39,7 @@ pub fn clamp_height(wanted: Pixels, column: Pixels) -> Pixels {
 
 pub struct TerminalPanel {
     frame: Entity<Frame>,
-    head: Entity<PanelHead>,
+    tabs: Entity<TerminalTabs>,
     views: HashMap<EntityId, Entity<TerminalView>>,
     /// The terminal on screen and whether it runs a login.
     on_screen: Option<(EntityId, bool)>,
@@ -53,8 +54,8 @@ impl TerminalPanel {
             cx.observe(&terminals, |this, _, cx| this.refresh(cx)),
         ];
         let panel = cx.weak_entity();
-        let head = cx.new(|cx| PanelHead::new(frame.clone(), panel, cx));
-        let mut this = Self { frame, head, views: HashMap::new(), on_screen: None, _subscriptions };
+        let tabs = cx.new(|cx| TerminalTabs::new(frame.clone(), panel, cx));
+        let mut this = Self { frame, tabs, views: HashMap::new(), on_screen: None, _subscriptions };
         this.refresh(cx);
         this
     }
@@ -81,11 +82,11 @@ impl TerminalPanel {
         }
     }
 
-    pub fn head(&self) -> &Entity<PanelHead> {
-        &self.head
+    pub fn tabs(&self) -> &Entity<TerminalTabs> {
+        &self.tabs
     }
 
-    #[cfg(test)]
+    /// Whether a terminal has the keys.
     pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
         self.views.values().any(|view| view.focus_handle(cx).is_focused(window))
     }
@@ -217,7 +218,7 @@ struct Renaming {
     _subscription: Subscription,
 }
 
-pub struct PanelHead {
+pub struct TerminalTabs {
     frame: Entity<Frame>,
     panel: WeakEntity<TerminalPanel>,
     folder: Option<String>,
@@ -229,7 +230,7 @@ pub struct PanelHead {
     _subscriptions: [Subscription; 2],
 }
 
-impl PanelHead {
+impl TerminalTabs {
     fn new(frame: Entity<Frame>, panel: WeakEntity<TerminalPanel>, cx: &mut Context<Self>) -> Self {
         let terminals = frame.read(cx).terminals.clone();
         let _subscriptions = [
@@ -303,9 +304,9 @@ impl PanelHead {
         if what == Close::One || running < 2 {
             return self.close_now(&doomed, window, cx);
         }
-        let head = cx.weak_entity();
+        let tabs = cx.weak_entity();
         window.open_alert_dialog(cx, move |dialog, _, _| {
-            let (head, doomed) = (head.clone(), doomed.clone());
+            let (tabs, doomed) = (tabs.clone(), doomed.clone());
             dialog
                 .centered()
                 .title("터미널 닫기")
@@ -315,7 +316,7 @@ impl PanelHead {
                 .ok_variant(ButtonVariant::Danger)
                 .cancel_text("취소")
                 .on_ok(move |_, window, cx| {
-                    let _ = head.update(cx, |head, cx| head.close_now(&doomed, window, cx));
+                    let _ = tabs.update(cx, |tabs, cx| tabs.close_now(&doomed, window, cx));
                     true
                 })
         });
@@ -329,6 +330,11 @@ impl PanelHead {
             }
         });
         self.focus_terminal(window, cx);
+    }
+
+    /// Whether a tab's name is being typed.
+    pub fn is_renaming(&self) -> bool {
+        self.renaming.is_some()
     }
 
     #[cfg(test)]
@@ -404,7 +410,7 @@ impl PanelHead {
                 .into_any_element();
         }
         let group = SharedString::from(format!("terminal-tab-{at}"));
-        let head = cx.entity();
+        let tabs = cx.entity();
         let terminal = tab.terminal.clone();
         let len = self.tabs.len();
         base.group(group.clone())
@@ -450,13 +456,13 @@ impl PanelHead {
                     }))
                     .child(Icon::new(IconName::Close).size(px(12.))),
             )
-            .context_menu(move |menu, _, _| tab_menu(menu, &head, &terminal, at, len))
+            .context_menu(move |menu, _, _| tab_menu(menu, &tabs, &terminal, at, len))
             .occlude(true)
             .into_any_element()
     }
 }
 
-fn tab_menu(menu: PopupMenu, head: &Entity<PanelHead>, terminal: &Entity<Terminal>, at: usize, len: usize) -> PopupMenu {
+fn tab_menu(menu: PopupMenu, tabs: &Entity<TerminalTabs>, terminal: &Entity<Terminal>, at: usize, len: usize) -> PopupMenu {
     let entries = [
         ("닫기", Close::One),
         ("다른 터미널 모두 닫기", Close::Others),
@@ -465,57 +471,41 @@ fn tab_menu(menu: PopupMenu, head: &Entity<PanelHead>, terminal: &Entity<Termina
         ("모두 닫기", Close::All),
     ];
     let menu = entries.into_iter().fold(menu, |menu, (label, what)| {
-        let head = head.clone();
+        let tabs = tabs.clone();
         let item = PopupMenuItem::new(label).disabled(closing(len, at, what).is_empty());
-        menu.item(item.on_click(move |_, window, cx| head.update(cx, |head, cx| head.close(at, what, window, cx))))
+        menu.item(item.on_click(move |_, window, cx| tabs.update(cx, |tabs, cx| tabs.close(at, what, window, cx))))
     });
-    let (head, renamed, cleared) = (head.clone(), terminal.clone(), terminal.clone());
+    let (tabs, renamed, cleared) = (tabs.clone(), terminal.clone(), terminal.clone());
     menu.separator()
         .item(PopupMenuItem::new("이름 바꾸기…").on_click(move |_, window, cx| {
-            head.update(cx, |head, cx| head.rename(renamed.clone(), window, cx));
+            tabs.update(cx, |tabs, cx| tabs.rename(renamed.clone(), window, cx));
         }))
         .item(PopupMenuItem::new("지우기").on_click(move |_, _, cx| cleared.update(cx, Terminal::clear)))
 }
 
-impl Render for PanelHead {
+impl Render for TerminalTabs {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         {
             self.renders += 1;
         }
-        let t = tokens(cx);
-        let frame = self.frame.clone();
         let pills: Vec<_> = self.tabs.clone().iter().enumerate().map(|(at, tab)| self.tab(at, tab, cx)).collect();
         let add = icon_button("new-terminal", IconName::Plus, 14., 24., cx)
+            .rounded(px(5.))
+            .ml(px(6.))
             .cursor_pointer()
             .named("새 터미널")
             .on_click(cx.listener(|this, _, window, cx| {
                 this.frame.update(cx, Frame::new_terminal);
                 this.focus_terminal(window, cx);
             }));
-        let close = icon_button("close-panel", IconName::Close, 14., 24., cx)
-            .cursor_pointer()
-            .named("하단 패널 닫기")
-            .on_click(move |_, _, cx| frame.update(cx, Frame::toggle_panel));
         div()
+            .debug_selector(|| "terminal-tabs".into())
             .flex()
             .size_full()
             .items_center()
-            .pr(px(6.))
-            .rounded_t(RADIUS)
-            .bg(t.sidebar)
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .h_full()
-                    .px(px(14.))
-                    .rounded_t(RADIUS)
-                    .bg(t.bg)
-                    .text_size(px(12.))
-                    .child("터미널"),
-            )
+            .px(px(8.))
+            .bg(tokens(cx).bg)
             .child(
                 div()
                     .id("terminal-tabs")
@@ -524,14 +514,11 @@ impl Render for PanelHead {
                     .min_w_0()
                     .items_center()
                     .gap(px(2.))
-                    .px(px(8.))
                     .overflow_x_scroll()
                     .track_scroll(&self.scroll)
                     .children(pills),
             )
             .child(add)
-            .child(div().flex_1())
-            .child(close)
     }
 }
 

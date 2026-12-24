@@ -7,7 +7,7 @@ use gpui_kit_assets::IconName;
 use crate::{
     quick_open,
     shell_frame::Frame,
-    shell_menu::{Trigger, back_label, forward_label, icon_button, panel_label, quick_open_label},
+    shell_menu::{Trigger, back_label, forward_label, icon_button, panel_label, side_toggle_label, quick_open_label},
     shell_tabs::base_name,
     theme::tokens,
 };
@@ -25,6 +25,7 @@ struct Shown {
     forward: bool,
     /// Whether the bottom panel is open; `None` without a folder, where there is none.
     panel: Option<bool>,
+    side: bool,
 }
 
 pub struct Title {
@@ -57,6 +58,7 @@ impl Title {
             back: frame.tabs.can_step(true, state),
             forward: frame.tabs.can_step(false, state),
             panel: state.workspace.as_ref().map(|_| frame.panel_open),
+            side: frame.side.is_some(),
         };
         if shown != self.shown {
             self.shown = shown;
@@ -64,14 +66,20 @@ impl Title {
         }
     }
 
-    fn panel_button(&self, open: bool, cx: &App) -> impl IntoElement {
+    /// Shows or hides the side bar or the bottom panel.
+    fn toggle_button(&self, side: bool, open: bool, cx: &App) -> impl IntoElement + use<> {
         let t = tokens(cx);
         let frame = self.frame.clone();
-        let mut button = icon_button("toggle-panel", IconName::PanelBottom, 15., 26., cx)
-            .named(panel_label())
+        let (id, icon, label) = if side {
+            ("toggle-side", IconName::PanelLeft, side_toggle_label())
+        } else {
+            ("toggle-panel", IconName::PanelBottom, panel_label())
+        };
+        let mut button = icon_button(id, icon, 15., 26., cx)
+            .named(label)
             .aria_selected(open)
             .cursor_pointer()
-            .on_click(move |_, _, cx| frame.update(cx, Frame::toggle_panel));
+            .on_click(move |_, _, cx| frame.update(cx, if side { Frame::toggle_side } else { Frame::toggle_panel }));
         if open {
             button = button.bg(t.surface_3).text_color(t.text);
         }
@@ -109,7 +117,6 @@ impl Render for Title {
             .h(px(26.))
             .px(px(10.))
             .gap(px(7.))
-            .justify_center()
             .border_1()
             .border_color(t.border)
             .rounded(px(8.))
@@ -171,7 +178,9 @@ impl Render for Title {
                         side()
                             .flex()
                             .justify_end()
-                            .children(self.shown.panel.map(|open| self.panel_button(open, cx))),
+                            .gap(px(2.))
+                            .children(self.shown.panel.map(|_| self.toggle_button(true, self.shown.side, cx)))
+                            .children(self.shown.panel.map(|open| self.toggle_button(false, open, cx))),
                     ),
             )
     }

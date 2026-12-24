@@ -21,10 +21,12 @@ const cargo = (args) => execFileSync("cargo", args, { encoding: "utf8", maxBuffe
 const cargoMetadata = (manifest, ...args) =>
   JSON.parse(cargo(["metadata", "--format-version", "1", "--manifest-path", join(root, manifest), ...args]));
 
+const isVendored = (p) => p.manifest_path.startsWith(join(root, "native/vendor/"));
+
 const cargoPackages = (meta) =>
   meta.packages
-    // Our own crates (workspace members and path dependencies) are not third-party.
-    .filter((p) => !meta.workspace_members.includes(p.id) && p.source !== null)
+    // Our own crates (workspace members and path dependencies) are not third-party; patched copies are.
+    .filter((p) => !meta.workspace_members.includes(p.id) && (p.source !== null || isVendored(p)))
     .map((p) => ({
       name: p.name,
       version: p.version,
@@ -110,6 +112,8 @@ const iconCrate = native.packages.find((p) => p.name === "gpui-kit-assets");
 write("native/assets/licenses.json", {
   fonts: [
     font("Pretendard", "SIL Open Font License 1.1", "native/assets/fonts/Pretendard-LICENSE.txt"),
+    // Together they are Baton Mono (scripts/build-mono-font.py).
+    font("JetBrains Mono", "SIL Open Font License 1.1", "native/assets/fonts/JetBrainsMono-LICENSE.txt"),
     font("D2Coding", "SIL Open Font License 1.1", "native/assets/fonts/D2Coding-LICENSE.txt"),
   ],
   icons: [notice("Lucide", "ISC, MIT", join(dirname(iconCrate.manifest_path), "LICENSE-LUCIDE"))],

@@ -13,6 +13,8 @@ mod code;
 mod code_diff;
 mod code_text;
 mod code_view;
+mod composer;
+mod composer_menu;
 #[cfg(feature = "snapshot")]
 mod dev_script;
 mod file_tree;
@@ -21,6 +23,7 @@ mod fuzzy;
 mod git_graph;
 mod git_model;
 mod git_panel;
+mod panel_views;
 mod pending;
 mod pickers;
 mod question_form;
@@ -48,9 +51,12 @@ mod terminal_view;
 mod terminals;
 mod theme;
 mod update;
+mod usage_ring;
 mod viewer;
 
 fn main() {
+    #[cfg(target_os = "macos")]
+    theme::antialias_text();
     if std::env::args().any(|arg| arg == "--session") {
         return viewer::run();
     }

@@ -80,21 +80,28 @@ pub struct Changes {
     pub elicitations_changed: bool,
     pub auth_prompt_changed: bool,
     pub teams_changed: bool,
+    /// How many lines the log of each agent gained. Old lines may have been dropped for them.
+    pub logs: BTreeMap<String, usize>,
 }
 
 impl Changes {
     /// True when no tracked part of state changed.
     pub fn is_empty(&self) -> bool {
-        self.sessions.values().all(SessionChange::is_empty)
-            && !self.session_list_changed
-            && !self.active_changed
-            && !self.workspaces_changed
-            && !self.agents_changed
-            && !self.account_usage_changed
-            && !self.permissions_changed
-            && !self.elicitations_changed
-            && !self.auth_prompt_changed
-            && !self.teams_changed
+        self.logs.is_empty() && !self.beyond_logs()
+    }
+
+    /// Whether anything besides the agents' logs changed.
+    pub fn beyond_logs(&self) -> bool {
+        self.sessions.values().any(|change| !change.is_empty())
+            || self.session_list_changed
+            || self.active_changed
+            || self.workspaces_changed
+            || self.agents_changed
+            || self.account_usage_changed
+            || self.permissions_changed
+            || self.elicitations_changed
+            || self.auth_prompt_changed
+            || self.teams_changed
     }
 
     /// Merge another [`Changes`] report into `self`.
@@ -113,6 +120,9 @@ impl Changes {
         self.elicitations_changed |= other.elicitations_changed;
         self.auth_prompt_changed |= other.auth_prompt_changed;
         self.teams_changed |= other.teams_changed;
+        for (agent_id, added) in other.logs {
+            *self.logs.entry(agent_id).or_default() += added;
+        }
     }
 
     pub(crate) fn session_meta(&mut self, key: &str) {
@@ -490,6 +500,7 @@ impl AppState {
                 changes.agents_changed = true;
             }
             Action::Log { agent_id, line } => {
+                *changes.logs.entry(agent_id.clone()).or_default() += 1;
                 let lines = self.logs.entry(agent_id).or_default();
                 lines.push(line);
                 if lines.len() > MAX_LOG_LINES {
@@ -2517,13 +2528,16 @@ mod tests {
             420
         );
 
-        // Log lines are capped at 500.
+        // Log lines are capped at 500, and every one is reported.
+        let mut changes = Changes::default();
         for i in 0..520 {
-            state.apply(Action::Log {
+            changes.merge(state.apply(Action::Log {
                 agent_id: "claude".to_owned(),
                 line: format!("line-{i}"),
-            });
+            }));
         }
+        assert_eq!(changes.logs, BTreeMap::from([("claude".to_owned(), 520)]));
+        assert!(!changes.is_empty() && !changes.beyond_logs());
         assert_eq!(state.logs["claude"].len(), 500);
         assert_eq!(state.logs["claude"][0], "line-20");
 

@@ -27,6 +27,8 @@ pub trait Api {
     fn save_session(&self, folder: &str, key: &str, data: Value) -> Reply<Result<(), String>>;
     fn load_sessions(&self, folders: Vec<String>) -> Reply<Result<Vec<Value>, String>>;
     fn delete_session(&self, folder: &str, key: &str) -> Reply<Result<(), String>>;
+    /// Writes a pasted image to a file in the folder; returns its path.
+    fn save_attachment(&self, folder: &str, name: &str, bytes: Vec<u8>) -> Reply<Result<String, String>>;
     fn flush_sessions(&self, saves: Vec<SessionSave>, deletes: Vec<(String, String)>, timeout: Duration) -> bool;
     fn shutdown(&self);
 
@@ -148,6 +150,10 @@ impl Api for Backend {
 
     fn delete_session(&self, folder: &str, key: &str) -> Reply<Result<(), String>> {
         Box::pin(Backend::delete_session(self, folder, key))
+    }
+
+    fn save_attachment(&self, folder: &str, name: &str, bytes: Vec<u8>) -> Reply<Result<String, String>> {
+        Box::pin(self.work().save_attachment(folder, name, bytes))
     }
 
     fn flush_sessions(&self, saves: Vec<SessionSave>, deletes: Vec<(String, String)>, timeout: Duration) -> bool {

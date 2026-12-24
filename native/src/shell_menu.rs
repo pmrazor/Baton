@@ -28,28 +28,47 @@ actions!(baton_shell, [
 icon_assets!(
     ExtraIcons,
     [
+        ArrowDownToLine,
+        ArrowLeftRight,
+        ArrowUpFromLine,
+        Atom,
+        Bot,
         ChevronsDownUp,
         CloudDownload,
         Columns2,
         FileBraces,
-        FileCode,
+        FileCodeCorner,
         FileDiff,
+        FilePen,
         FilePlus,
         Files,
+        Film,
         FolderPlus,
         GitBranch,
         GitBranchPlus,
         GitCommitHorizontal,
+        Image,
+        Layers,
+        ListChecks,
+        LoaderCircle,
         Lock,
         MessageCircleQuestionMark,
         MessageSquare,
         PanelBottom,
+        Paperclip,
+        Regex,
         Rows2,
         ShieldCheck,
+        SlidersHorizontal,
         Square,
         SquarePen,
         Tally1,
-        Workflow
+        Terminal,
+        Trash,
+        Users,
+        WholeWord,
+        Workflow,
+        Wrench
     ]
 );
 
@@ -83,6 +102,10 @@ pub fn forward_label() -> &'static str {
 
 pub fn panel_label() -> &'static str {
     if MAC { "하단 패널 토글 (⌘J)" } else { "하단 패널 토글 (Ctrl+J)" }
+}
+
+pub fn side_toggle_label() -> &'static str {
+    if MAC { "사이드바 토글 (⌘B)" } else { "사이드바 토글 (Ctrl+B)" }
 }
 
 pub fn quick_open_label() -> &'static str {
@@ -248,10 +271,10 @@ pub fn folder_menu(frame: &Entity<Frame>, menu: PopupMenu, window: &mut Window, 
         .icon(IconName::FolderPlus)
         .on_click(move |_, _, cx| opening.update(cx, Frame::pick_folder));
     if folders.is_empty() {
-        return with_app_items(menu.item(open));
+        return menu.item(open);
     }
     let frame = frame.clone();
-    let menu = menu.separator().item(open).submenu("목록에서 빼기", window, cx, move |menu, _, _| {
+    menu.separator().item(open).submenu("목록에서 빼기", window, cx, move |menu, _, _| {
         let note = "대화 기록은 폴더의 .baton에 남아요";
         folders.iter().fold(menu.label(note), |menu, (path, label)| {
             let (frame, path) = (frame.clone(), path.clone());
@@ -263,17 +286,12 @@ pub fn folder_menu(frame: &Entity<Frame>, menu: PopupMenu, window: &mut Window, 
                 }
             }))
         })
-    });
-    with_app_items(menu)
+    })
 }
 
-/// What the macOS menu bar has under the app's name; elsewhere the folder menu is the only one.
-fn with_app_items(menu: PopupMenu) -> PopupMenu {
-    if MAC {
-        return menu;
-    }
-    menu.separator()
-        .menu("업데이트 확인…", Box::new(CheckUpdate))
+/// The menu of the gear, until there is a settings window: what the macOS menu bar has under the app's name.
+pub fn app_menu(menu: PopupMenu) -> PopupMenu {
+    menu.menu("업데이트 확인…", Box::new(CheckUpdate))
         .menu("Baton Preview 정보", Box::new(OpenAbout))
 }
 
@@ -388,7 +406,7 @@ pub fn icon_button(id: &'static str, icon: impl Into<Icon>, icon_size: f32, side
 /// A plain clickable box that can also open a menu; gpui-component's `Button` brings its own look.
 #[derive(IntoElement)]
 pub struct Trigger {
-    id: &'static str,
+    id: ElementId,
     base: Stateful<Div>,
     /// Background and text colour under the pointer and while its menu is open.
     pub hovered: Option<(Hsla, Hsla)>,
@@ -397,8 +415,16 @@ pub struct Trigger {
 }
 
 impl Trigger {
-    pub fn new(id: &'static str) -> Self {
-        Self { id, base: div().id(id).debug_selector(|| id.into()).flex().flex_none().items_center(), hovered: None, tip: None, selected: false }
+    pub fn new(id: impl Into<ElementId>) -> Self {
+        let id = id.into();
+        let selector = id.to_string();
+        Self {
+            id: id.clone(),
+            base: div().id(id).debug_selector(move || selector.clone()).flex().flex_none().items_center(),
+            hovered: None,
+            tip: None,
+            selected: false,
+        }
     }
 
     /// Names the button for the pointer and for screen readers.
@@ -491,20 +517,55 @@ mod tests {
     #[test]
     fn every_icon_of_the_frame_is_bundled() {
         for icon in [
+            IconName::ArrowDown,
+            IconName::ArrowDownToLine,
+            IconName::ArrowLeftRight,
+            IconName::ArrowUp,
+            IconName::ArrowUpFromLine,
+            IconName::Atom,
+            IconName::Bot,
+            IconName::Check,
+            IconName::ChevronDown,
+            IconName::ChevronRight,
+            IconName::ChevronUp,
             IconName::Close,
+            IconName::Copy,
             IconName::File,
             IconName::FileBraces,
-            IconName::FileCode,
+            IconName::FileCodeCorner,
             IconName::FileDiff,
+            IconName::FilePen,
             IconName::FileText,
             IconName::Files,
+            IconName::Film,
             IconName::FolderPlus,
             IconName::GitBranch,
             IconName::GitCommitHorizontal,
+            IconName::Globe,
+            IconName::Image,
+            IconName::Layers,
+            IconName::ListChecks,
+            IconName::LoaderCircle,
             IconName::Lock,
+            IconName::MessageCircleQuestionMark,
+            IconName::MessageSquare,
             IconName::PanelBottom,
+            IconName::PanelLeft,
+            IconName::Settings,
+            IconName::Folder,
+            IconName::Paperclip,
+            IconName::Plus,
+            IconName::Regex,
             IconName::Search,
+            IconName::ShieldCheck,
+            IconName::SlidersHorizontal,
+            IconName::Terminal,
+            IconName::Trash,
+            IconName::TriangleAlert,
+            IconName::Users,
+            IconName::WholeWord,
             IconName::Workflow,
+            IconName::Wrench,
         ] {
             assert!(ShellAssets.load(&icon.path()).unwrap().is_some(), "{icon:?} missing");
         }

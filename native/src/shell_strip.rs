@@ -80,7 +80,7 @@ fn doc_icon(doc: &Doc) -> IconName {
         DocKind::File => match file_icon_kind(&doc.path) {
             FileIconKind::Json => IconName::FileBraces,
             FileIconKind::Text => IconName::FileText,
-            FileIconKind::Code => IconName::FileCode,
+            FileIconKind::Code => IconName::FileCodeCorner,
             FileIconKind::File => IconName::File,
         },
     }

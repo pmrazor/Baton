@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::prelude::v1::test;
 
 use super::*;
+use crate::chat_tool::Block;
 use crate::store::tests::{FakeApi, end_turn, fake, finish, hub_error, new_chat, open, opened, say, send, stream};
 
 struct Chat {
@@ -40,17 +41,17 @@ fn window<'a>(store: &Entity<Store>, key: &str, cx: &'a mut TestAppContext) -> (
 
 /// What macOS does while a syllable is composed: the marked text is replaced in place.
 fn mark(pane: &Entity<ChatPane>, text: &str, cx: &mut VisualTestContext) {
-    let composer = pane.read_with(cx, |pane, _| pane.composer.clone());
-    composer.update_in(cx, |c, window, cx| c.replace_and_mark_text_in_range(None, text, None, window, cx));
+    let input = pane.read_with(cx, |pane, cx| pane.composer.read(cx).input.clone());
+    input.update_in(cx, |c, window, cx| c.replace_and_mark_text_in_range(None, text, None, window, cx));
 }
 
 fn commit(pane: &Entity<ChatPane>, text: &str, cx: &mut VisualTestContext) {
-    let composer = pane.read_with(cx, |pane, _| pane.composer.clone());
-    composer.update_in(cx, |c, window, cx| c.replace_text_in_range(None, text, window, cx));
+    let input = pane.read_with(cx, |pane, cx| pane.composer.read(cx).input.clone());
+    input.update_in(cx, |c, window, cx| c.replace_text_in_range(None, text, window, cx));
 }
 
 fn typed(pane: &Entity<ChatPane>, cx: &mut VisualTestContext) -> String {
-    pane.read_with(cx, |pane, cx| pane.composer.read(cx).value().to_string())
+    pane.read_with(cx, |pane, cx| pane.composer.read(cx).input.read(cx).value().to_string())
 }
 
 fn sent(api: &FakeApi) -> Vec<String> {
@@ -125,7 +126,7 @@ fn enter_queues_and_escape_cancels_while_the_agent_works(cx: &mut TestAppContext
 fn a_streamed_chunk_touches_only_the_answer(cx: &mut TestAppContext) {
     let (Chat { store, key, pane, .. }, cx) = chat(cx);
     send(&store, &key, "질문", cx);
-    assert_eq!(rows(&pane, cx), [Row::User(0), Row::ProcessHead(0)]);
+    assert_eq!(rows(&pane, cx), [Row::User(0), Row::Typing(0)]);
     say(&store, &key, "안녕", cx);
     cx.run_until_parked();
     let before = rows(&pane, cx);
@@ -167,7 +168,7 @@ fn a_task_adds_its_card_and_streamed_chunks_leave_it_alone(cx: &mut TestAppConte
     };
     store.update(cx, |store, cx| store.apply(Action::TaskUpdate { task }, cx));
     cx.run_until_parked();
-    assert_eq!(rows(&pane, cx), [Row::User(0), Row::ProcessHead(0), Row::Tasks(0)]);
+    assert_eq!(rows(&pane, cx), [Row::User(0), Row::Tasks(0), Row::Typing(0)]);
     say(&store, &key, "안녕", cx);
     cx.run_until_parked();
     let shown = [Row::User(0), Row::Tasks(0), Row::Answer(0)];
@@ -278,9 +279,10 @@ fn a_read_only_chat_keeps_what_is_typed(cx: &mut TestAppContext) {
     let (pane, cx) = window(&store, "claude:7", cx);
     assert_eq!(rows(&pane, cx), [Row::User(0)]);
     commit(&pane, "안녕", cx);
-    pane.update_in(cx, |pane, window, cx| pane.submit(window, cx));
+    let composer = pane.read_with(cx, |pane, _| pane.composer.clone());
+    composer.update_in(cx, |composer, window, cx| composer.submit(window, cx));
     assert_eq!(typed(&pane, cx), "안녕");
-    assert!(!pane.read_with(cx, |pane, cx| pane.can_send(cx)));
+    assert!(!composer.read_with(cx, |composer, cx| composer.can_send(cx)));
 }
 
 #[gpui::test]
@@ -300,4 +302,85 @@ fn a_chat_that_changes_its_key_stays_open_with_its_draft(cx: &mut TestAppContext
     assert_eq!(pane.read_with(cx, |pane, _| pane.key.clone()), "claude:2");
     assert_eq!(typed(&pane, cx), "쓰던 글");
     assert_eq!(rows(&pane, cx).last(), Some(&Row::Notice(0, 1)));
+}
+
+#[gpui::test]
+fn pending_cards_appear_at_the_end_even_in_an_empty_chat_and_remeasure(cx: &mut TestAppContext) {
+    let (Chat { store, key, pane, .. }, cx) = chat(cx);
+    assert!(rows(&pane, cx).is_empty());
+
+    let changes = Rc::new(std::cell::Cell::new(0));
+    let count = changes.clone();
+    let scroller = pane.read_with(cx, |pane, _| pane.scroller.clone());
+    cx.update(|_, cx| cx.observe(&scroller, move |_, _| count.set(count.get() + 1)).detach());
+
+    let request = crate::shell_demo::permission(&crate::shell_demo::session(&key, "/work", 0));
+    let perm_key = request.key.clone();
+    store.update(cx, |store, cx| store.apply(Action::PermissionAdd { request }, cx));
+    cx.run_until_parked();
+    assert_eq!(rows(&pane, cx), [Row::Pending]);
+    assert!(changes.get() > 0);
+
+    changes.set(0);
+    let elicit = baton_model::ElicitationRequest {
+        key: "claude:q1".into(),
+        agent_id: "claude".into(),
+        session_id: "1".into(),
+        tool_call_id: None,
+        message: "어느 쪽으로 할까요?".into(),
+        requested_schema: baton_model::ElicitationSchema {
+            schema_type: Some("object".into()),
+            properties: serde_json::Map::new(),
+            required: None,
+            extra: serde_json::Map::new(),
+        },
+        meta: None,
+        late: false,
+    };
+    store.update(cx, |store, cx| store.apply(Action::ElicitationAdd { request: elicit }, cx));
+    cx.run_until_parked();
+    assert_eq!(rows(&pane, cx), [Row::Pending]);
+    assert!(changes.get() > 0);
+
+    store.update(cx, |store, cx| {
+        store.apply(Action::PermissionRemove { key: perm_key.clone() }, cx);
+        store.apply(Action::ElicitationRemove { key: "claude:q1".into() }, cx);
+    });
+    cx.run_until_parked();
+    assert!(rows(&pane, cx).is_empty());
+
+    send(&store, &key, "질문", cx);
+    assert_eq!(rows(&pane, cx), [Row::User(0), Row::Typing(0)]);
+    let request = crate::shell_demo::permission(&crate::shell_demo::session(&key, "/work", 0));
+    store.update(cx, |store, cx| store.apply(Action::PermissionAdd { request }, cx));
+    cx.run_until_parked();
+    assert_eq!(rows(&pane, cx), [Row::User(0), Row::Pending]);
+}
+
+#[gpui::test]
+fn tool_locations_resolve_inside_the_chat_folder_only(cx: &mut TestAppContext) {
+    let (Chat { store, key, pane, .. }, cx) = chat(cx);
+    let cwd = store.read_with(cx, |s, _| s.state.session(&key).unwrap().cwd.clone());
+    let inside = format!("{cwd}/src/a.rs");
+    let outside = "/elsewhere/secret.rs";
+    let item = json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "edit1",
+        "title": "Edit src/a.rs",
+        "kind": "edit",
+        "status": "completed",
+        "locations": [{ "path": inside, "line": 4 }, { "path": outside, "line": 1 }],
+        "content": [{ "type": "diff", "path": inside, "oldText": "a", "newText": "b" }],
+    });
+    send(&store, &key, "고쳐 주세요", cx);
+    stream(&store, &key, item, cx);
+    pane.update(cx, |pane, cx| pane.toggle_item(2, 1, true, cx));
+    cx.run_until_parked();
+    pane.read_with(cx, |pane, _| {
+        let shown = &pane.details[&1];
+        assert!(shown.edit);
+        assert_eq!(shown.locations.len(), 2);
+        assert_eq!(shown.locations[0].inside.as_deref(), Some("src/a.rs"));
+        assert_eq!(shown.locations[1].inside, None);
+    });
 }

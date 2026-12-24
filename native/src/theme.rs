@@ -2,21 +2,23 @@
 
 use std::borrow::Cow;
 
-use gpui::{App, Hsla, Rgba, Window, px, rgb, rgba};
+use gpui::{App, Hsla, Rgba, Window, px, rgb, rgba, transparent_black};
 use gpui_component::{ActiveTheme as _, Theme};
 
 /// The families of the bundled fonts, as named inside the files.
 const UI_FONT: &str = "Pretendard";
-const MONO_FONT: &str = "D2Coding";
+/// JetBrains Mono with Hangul from D2Coding, made by `scripts/build-mono-font.py`.
+pub const MONO_FONT: &str = "Baton Mono";
 
-/// Static faces only: shaping a variable font is much slower. There is no bold or italic
-/// D2Coding; text that asks for one gets the regular face (or one the system slants or thickens).
-const FONTS: [&[u8]; 5] = [
+/// Static faces only: shaping a variable font is much slower. There is no italic mono face; text
+/// that asks for one gets an upright face (or one the system slants).
+const FONTS: [&[u8]; 6] = [
     include_bytes!("../assets/fonts/Pretendard-Regular.otf"),
     include_bytes!("../assets/fonts/Pretendard-Medium.otf"),
     include_bytes!("../assets/fonts/Pretendard-SemiBold.otf"),
     include_bytes!("../assets/fonts/Pretendard-Bold.otf"),
-    include_bytes!("../assets/fonts/D2Coding-Regular.ttf"),
+    include_bytes!("../assets/fonts/BatonMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/BatonMono-Bold.ttf"),
 ];
 
 /// Makes the bundled fonts available, ahead of installed ones of the same name. Call before the
@@ -25,6 +27,39 @@ pub fn register_fonts(cx: &App) {
     if let Err(error) = cx.text_system().add_fonts(FONTS.map(Cow::Borrowed).into()) {
         // The system's fonts are used instead.
         eprintln!("글꼴을 불러올 수 없어요: {error:#}");
+    }
+}
+
+/// macOS thickens glyphs unless an app's preferences say otherwise; the desktop app draws text with
+/// `-webkit-font-smoothing: antialiased`, which doesn't. GPUI reads `AppleFontSmoothing` from our own
+/// preference domain once, at the first glyph, so call this before any window opens.
+#[cfg(target_os = "macos")]
+pub fn antialias_text() {
+    use std::ffi::{c_char, c_void};
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFPreferencesCurrentApplication: *const c_void;
+        fn CFStringCreateWithCString(allocator: *const c_void, text: *const c_char, encoding: u32) -> *const c_void;
+        fn CFNumberCreate(allocator: *const c_void, kind: isize, value: *const c_void) -> *const c_void;
+        fn CFPreferencesSetAppValue(key: *const c_void, value: *const c_void, application: *const c_void);
+        fn CFRelease(object: *const c_void);
+    }
+    const UTF8: u32 = 0x0800_0100;
+    const SINT32: isize = 3;
+
+    let off: i32 = 0;
+    // SAFETY: the arguments are a NUL-terminated string, a 32-bit integer of the declared kind and
+    // the system's constant; both objects made here are released after the call that copies them.
+    unsafe {
+        let key = CFStringCreateWithCString(std::ptr::null(), c"AppleFontSmoothing".as_ptr(), UTF8);
+        let value = CFNumberCreate(std::ptr::null(), SINT32, (&raw const off).cast());
+        if !key.is_null() && !value.is_null() {
+            CFPreferencesSetAppValue(key, value, kCFPreferencesCurrentApplication);
+        }
+        for object in [key, value].into_iter().filter(|object| !object.is_null()) {
+            CFRelease(object);
+        }
     }
 }
 
@@ -47,10 +82,21 @@ pub struct Tokens {
     pub on_accent: Rgba,
     pub brand: Rgba,
     pub selection: Rgba,
+    /// `.search-preview mark`: behind the text a search found.
+    pub search_match: Rgba,
     pub danger: Rgba,
+    pub danger_soft: Rgba,
     pub ok: Rgba,
     pub warn: Rgba,
     pub code_bg: Rgba,
+    pub add_bg: Rgba,
+    pub del_bg: Rgba,
+    pub brand_soft: Rgba,
+    /// Avatars of the agents that have a colour of their own.
+    pub agent_claude: Rgba,
+    pub agent_dsh: Rgba,
+    /// Lines of the commit graph after the first, which has the accent (`--git-lane-1` to `-7`).
+    pub git_lanes: [Rgba; 7],
 }
 
 /// The tokens of the theme in use.
@@ -76,10 +122,18 @@ fn light() -> Tokens {
         on_accent: rgb(0xffffff),
         brand: rgb(0x5a48d0),
         selection: rgba(0x2f6fed33),
+        search_match: rgba(0xeab30852),
         danger: rgb(0xd93f3a),
+        danger_soft: rgba(0xd93f3a1a),
         ok: rgb(0x2e9b5a),
         warn: rgb(0xc98a12),
         code_bg: rgb(0xf4f4f3),
+        add_bg: rgba(0x2e9b5a1f),
+        del_bg: rgba(0xd93f3a1f),
+        brand_soft: rgba(0x5a48d01c),
+        agent_claude: rgb(0xc4693f),
+        agent_dsh: rgb(0x4d6bfe),
+        git_lanes: [0xd97706, 0x16a34a, 0x9333ea, 0xe11d48, 0x0891b2, 0xca8a04, 0xdb2777].map(rgb),
     }
 }
 
@@ -101,10 +155,18 @@ fn dark() -> Tokens {
         on_accent: rgb(0xffffff),
         brand: rgb(0x8f80f5),
         selection: rgba(0x4f8cff44),
+        search_match: rgba(0xeab30852),
         danger: rgb(0xf0625d),
+        danger_soft: rgba(0xf0625d24),
         ok: rgb(0x4cc27f),
         warn: rgb(0xe0a83a),
         code_bg: rgb(0x212121),
+        add_bg: rgba(0x4cc27f24),
+        del_bg: rgba(0xf0625d24),
+        brand_soft: rgba(0x8f80f526),
+        agent_claude: rgb(0xc4693f),
+        agent_dsh: rgb(0x4d6bfe),
+        git_lanes: [0xf59e0b, 0x4ade80, 0xc084fc, 0xfb7185, 0x22d3ee, 0xfacc15, 0xf472b6].map(rgb),
     }
 }
 
@@ -175,6 +237,8 @@ pub fn apply(window: &mut Window, cx: &mut App) {
         theme.button_primary_foreground = c(t.on_accent);
         theme.table_head = c(t.surface_2);
         theme.table_head_foreground = c(t.text_2);
+        // The desktop app's markdown tables don't light up under the pointer.
+        theme.table_hover = transparent_black();
         // The gutter paints this colour from the syntax theme rather than from the UI theme.
         std::sync::Arc::make_mut(&mut theme.highlight_theme).style.editor_background = Some(c(t.bg));
     });
@@ -256,17 +320,18 @@ mod tests {
             assert!(!bytes.is_empty());
             (Sfnt(bytes).family(), Sfnt(bytes).weight())
         });
-        let expected = [(UI_FONT, 400), (UI_FONT, 500), (UI_FONT, 600), (UI_FONT, 700), (MONO_FONT, 400)];
+        let expected = [(UI_FONT, 400), (UI_FONT, 500), (UI_FONT, 600), (UI_FONT, 700), (MONO_FONT, 400), (MONO_FONT, 700)];
         assert_eq!(faces, expected.map(|(family, weight)| (family.to_owned(), weight)));
     }
 
-    /// A terminal gives Hangul two cells; a font of another proportion would leave gaps or overlap.
+    /// Hangul comes from the same file and fits into the two cells a terminal gives it.
     #[test]
-    fn hangul_is_two_cells_of_the_mono_font() {
-        let mono = Sfnt(FONTS[4]);
-        let cell = mono.advance('0');
-        assert!(['M', 'i', ' ', '~'].into_iter().all(|c| mono.advance(c) == cell));
-        assert!(['가', '한', '힣', 'ㄱ', 'ㅎ', '漢'].into_iter().all(|c| mono.advance(c) == 2 * cell));
+    fn the_mono_font_has_hangul() {
+        for mono in [Sfnt(FONTS[4]), Sfnt(FONTS[5])] {
+            let cell = mono.advance('0');
+            assert!(['M', 'i', ' ', '~'].into_iter().all(|c| mono.advance(c) == cell));
+            assert!(['가', '한', '힣', 'ㄱ', 'ㅎ', '漢'].into_iter().all(|c| (cell + 1..=2 * cell).contains(&mono.advance(c))));
+        }
     }
 
     #[gpui::test]
@@ -284,6 +349,37 @@ mod tests {
             assert_eq!(cx.theme().font_family, UI_FONT);
             assert_eq!(cx.theme().mono_font_family, MONO_FONT);
         });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn antialias_text_disables_apple_font_smoothing() {
+        use std::ffi::{c_char, c_void};
+
+        #[link(name = "CoreFoundation", kind = "framework")]
+        unsafe extern "C" {
+            static kCFPreferencesCurrentApplication: *const c_void;
+            fn CFStringCreateWithCString(allocator: *const c_void, text: *const c_char, encoding: u32) -> *const c_void;
+            fn CFPreferencesCopyAppValue(key: *const c_void, application: *const c_void) -> *const c_void;
+            fn CFNumberGetValue(number: *const c_void, kind: isize, value: *mut c_void) -> bool;
+            fn CFRelease(object: *const c_void);
+        }
+        const UTF8: u32 = 0x0800_0100;
+        const SINT32: isize = 3;
+
+        antialias_text();
+        let mut got: i32 = -1;
+        // SAFETY: key is a NUL-terminated UTF-8 string; `got` matches SINT32; non-null CF objects are released.
+        unsafe {
+            let key = CFStringCreateWithCString(std::ptr::null(), c"AppleFontSmoothing".as_ptr(), UTF8);
+            assert!(!key.is_null());
+            let value = CFPreferencesCopyAppValue(key, kCFPreferencesCurrentApplication);
+            assert!(!value.is_null());
+            assert!(CFNumberGetValue(value, SINT32, (&raw mut got).cast()));
+            CFRelease(value);
+            CFRelease(key);
+        }
+        assert_eq!(got, 0);
     }
 
     #[test]

@@ -88,9 +88,6 @@ pub struct Row {
     rules: Vec<Rule>,
 }
 
-/// How far apart a character without a bold face is drawn twice.
-const BOLD_SHIFT: Pixels = px(0.5);
-
 pub struct Painter {
     font: Font,
     pub metrics: Metrics,
@@ -158,12 +155,8 @@ impl Painter {
             return glyphs.clone();
         }
         let mut font = self.font.clone();
-        // D2Coding has no bold face: its characters are drawn twice, a little apart.
-        let mut doubled = None;
         if style.bold {
-            let regular = window.text_system().resolve_font(&font);
             font = font.bold();
-            doubled = Some(regular).filter(|regular| window.text_system().resolve_font(&font) == *regular);
         }
         if style.italic {
             font = font.italic();
@@ -177,11 +170,7 @@ impl Painter {
             .runs
             .iter()
             .flat_map(|run| run.glyphs.iter().map(|glyph| (run.font_id, glyph)))
-            .flat_map(|(font, glyph)| {
-                let drawn = move |by| Glyph { font, id: glyph.id, offset: glyph.position + point(shift + by, px(0.)), emoji: glyph.is_emoji };
-                let again = doubled == Some(font) && !glyph.is_emoji;
-                std::iter::once(drawn(px(0.))).chain(again.then(|| drawn(BOLD_SHIFT)))
-            })
+            .map(|(font, glyph)| Glyph { font, id: glyph.id, offset: glyph.position + point(shift, px(0.)), emoji: glyph.is_emoji })
             .collect();
         if self.clusters[slot].len() >= MAX_CLUSTERS {
             self.clusters[slot].clear();

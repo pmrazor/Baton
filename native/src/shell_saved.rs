@@ -12,7 +12,7 @@ use gpui::{App, Bounds, Pixels, Size, WindowBounds, point, px, size};
 use serde_json::{Map, Value, json};
 
 use crate::{
-    shell_frame::{SIDE_MAX, SIDE_MIN, SideView},
+    shell_frame::{PanelTab, SIDE_MAX, SIDE_MIN, SideView},
     terminal_panel::MIN_HEIGHT,
 };
 
@@ -27,6 +27,7 @@ pub struct Saved {
     pub last_shown: BTreeMap<String, String>,
     pub window: Option<WindowBounds>,
     pub panel_open: bool,
+    pub panel_tab: PanelTab,
     /// `None`: the default height.
     pub panel_height: Option<Pixels>,
     /// `None`: hidden.
@@ -64,6 +65,7 @@ impl Saved {
             last_shown: last_shown.collect(),
             window: value.get("window").and_then(parse_window),
             panel_open: panel("open").and_then(Value::as_bool).unwrap_or(false),
+            panel_tab: panel("tab").and_then(Value::as_str).and_then(PanelTab::from_id).unwrap_or_default(),
             panel_height: length(panel("height")).map(|height| height.max(MIN_HEIGHT)),
             side: view("view"),
             last_side: view("last").or(view("view")).unwrap_or_default(),
@@ -77,6 +79,7 @@ impl Saved {
         out.insert("lastShown".into(), json!(self.last_shown));
         let mut panel = Map::new();
         panel.insert("open".into(), json!(self.panel_open));
+        panel.insert("tab".into(), json!(self.panel_tab.id()));
         if let Some(height) = self.panel_height {
             panel.insert("height".into(), json!(f64::from(height).round()));
         }
@@ -180,6 +183,7 @@ mod tests {
             last_shown: BTreeMap::from([("/a".into(), "c:1".into())]),
             window: Some(WindowBounds::Maximized(Bounds { origin: point(px(-10.), px(20.)), size: size(px(900.), px(700.)) })),
             panel_open: true,
+            panel_tab: PanelTab::Logs,
             panel_height: Some(px(312.)),
             side: None,
             last_side: SideView::Git,
@@ -188,7 +192,7 @@ mod tests {
         let read = Saved::parse(&saved.to_json());
         assert_eq!((read.tabs, read.last_shown), (saved.tabs, saved.last_shown));
         assert_eq!(read.window, saved.window);
-        assert_eq!((read.panel_open, read.panel_height), (true, Some(px(312.))));
+        assert_eq!((read.panel_open, read.panel_tab, read.panel_height), (true, PanelTab::Logs, Some(px(312.))));
         assert_eq!((read.side, read.last_side, read.side_width), (None, SideView::Git, Some(px(300.))));
         for view in SideView::ALL {
             let saved = Saved { side: Some(view), last_side: view, ..Saved::default() };
@@ -209,9 +213,9 @@ mod tests {
 
     #[test]
     fn a_malformed_panel_falls_back_to_closed_and_the_default_height() {
-        for panel in [json!(null), json!(3), json!({ "open": "yes", "height": "tall" }), json!({ "height": -5 })] {
+        for panel in [json!(null), json!(3), json!({ "open": "yes", "height": "tall", "tab": "mail" }), json!({ "height": -5 })] {
             let read = Saved::parse(&json!({ "panel": panel }));
-            assert_eq!((read.panel_open, read.panel_height), (false, None), "{panel}");
+            assert_eq!((read.panel_open, read.panel_tab, read.panel_height), (false, PanelTab::Terminal, None), "{panel}");
         }
         assert_eq!(Saved::parse(&json!({ "panel": { "height": 10 } })).panel_height, Some(MIN_HEIGHT));
     }

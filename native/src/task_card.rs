@@ -282,7 +282,14 @@ impl TaskCard {
         let main = v_flex()
             .flex_1()
             .min_w_0()
-            .child(div().truncate().font_weight(FontWeight::MEDIUM).child(task.title.clone()))
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(14.))
+                    .line_height(relative(1.6))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(task.title.clone()),
+            )
             .child(match &task.error {
                 Some(error) => hinted("sub", member, error.clone()).into_any_element(),
                 None => sub(member).into_any_element(),
@@ -306,6 +313,11 @@ impl TaskCard {
             .when(task.status == TaskStatus::Running && !blocked, |d| d.child(Spinner::new().xsmall().color(front)))
             .child(format!("{label}{}", time.unwrap_or_default()));
 
+        let (avatar_bg, avatar_fg) = match task.agent_id.as_str() {
+            "claude" => (t.agent_claude, t.on_accent),
+            "dsh" => (t.agent_dsh, t.on_accent),
+            _ => (t.surface_3, t.text_2),
+        };
         let avatar = div()
             .flex_none()
             .size(px(30.))
@@ -313,8 +325,8 @@ impl TaskCard {
             .items_center()
             .justify_center()
             .rounded(px(9.))
-            .bg(t.surface_3)
-            .text_color(t.text_2)
+            .bg(avatar_bg)
+            .text_color(avatar_fg)
             .text_size(px(13.))
             .font_weight(FontWeight::BOLD)
             .child(letter);
@@ -331,11 +343,20 @@ impl TaskCard {
             Some(key) => row
                 .cursor_pointer()
                 .hover(|s| s.bg(t.hover))
-                .child(Icon::new(IconName::ChevronRight).size(px(15.)).text_color(t.muted))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(Icon::new(IconName::ChevronRight).size(px(15.)).text_color(t.muted)),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.store.update(cx, |store, cx| store.activate(key.clone(), cx));
                 })),
-            None => row,
+            // Keep the chevron column so badges line up across rows with and without a chat link.
+            None => row.child(div().flex_none().w(px(16.))),
         };
 
         let conflict = (task.merge_state == Some(MergeState::Conflict)).then(|| {
@@ -348,7 +369,7 @@ impl TaskCard {
                 .text_color(t.danger)
                 .tooltip(tip(task.conflicts.join("\n")))
                 .child(format!("충돌: {}", task.conflicts.join(", ")));
-            merge_box(&t).border_color(t.danger).bg(Hsla::from(t.danger).opacity(0.1)).child(line)
+            merge_box(&t).border_color(t.danger).bg(t.danger_soft).child(line)
         });
         let stalled = (!blocked && self.waited.get(id) != Some(&task.stalled_since.unwrap_or(0)))
             .then(|| stalled_line(task, now))
@@ -639,9 +660,9 @@ fn tone_colours(tone: TaskTone, t: &Tokens) -> (Hsla, Hsla) {
     let soft = |colour: Rgba, alpha: f32| (Hsla::from(colour).opacity(alpha), Hsla::from(colour));
     match tone {
         TaskTone::Run => (t.accent_soft.into(), t.accent.into()),
-        TaskTone::Done => soft(t.ok, 0.12),
+        TaskTone::Done => (t.add_bg.into(), t.ok.into()),
         TaskTone::Wait | TaskTone::Warn => soft(t.warn, 0.14),
-        TaskTone::Fail => soft(t.danger, 0.1),
+        TaskTone::Fail => (t.danger_soft.into(), t.danger.into()),
         TaskTone::Lock | TaskTone::Idle => (t.surface_2.into(), t.muted.into()),
     }
 }

@@ -2,6 +2,7 @@
 
 use std::future::Future;
 
+use baton_core::attachments;
 use baton_core::files::{self, FileContent, FsEntry, FsError};
 use baton_core::git::{self, Branch, Commit, CommitFile, GitStatus};
 use baton_core::gitblame::{self, BlameHunk};
@@ -157,6 +158,17 @@ impl Work {
         let root = root.to_owned();
         self.fs(move || search::list_files_in(&root, None))
     }
+
+    /// Keeps a pasted image, which has no file of its own, in the folder's `.baton/attachments`. Returns its path.
+    pub fn save_attachment(
+        &self,
+        root: &str,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> impl Future<Output = Result<String, String>> + Send + use<> {
+        let (root, name) = (root.to_owned(), name.to_owned());
+        self.run(|message| message, move || attachments::save_attachment_bytes(&root, &name, &bytes))
+    }
 }
 
 #[cfg(test)]
@@ -179,6 +191,8 @@ mod tests {
                 assert_eq!(work.list_files(root).await.unwrap().last().unwrap(), name);
                 let found = work.search(root, "hello", SearchOptions::default()).await.unwrap();
                 assert_eq!(found.files.last().unwrap().path, name);
+                let image = work.save_attachment(root, "그림 1.png", vec![1, 2]).await.unwrap();
+                assert_eq!(std::fs::read(image).unwrap(), [1, 2]);
             });
         }
         std::fs::remove_dir_all(dir).unwrap();

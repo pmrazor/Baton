@@ -1,35 +1,18 @@
-//! Mode ("채팅" / "에이전트") and team pickers drawn left of `ComposerPickers`.
+//! Agent mode in the message area: the switch "채팅 | 에이전트" above the box and the team button under it.
 
-use baton_model::{AgentInfo, Changes, Session, Team};
+use std::rc::Rc;
+
+use baton_model::{AgentInfo, Changes, Team};
 use gpui::{prelude::*, *};
-use gpui_component::{
-    Disableable as _, Icon, IconName, Side, Sizable as _, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
-    menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
-    notification::Notification,
-};
+use gpui_component::{WindowExt as _, notification::Notification};
+use gpui_kit_assets::IconName;
 
 use crate::{
-    pickers::make_choice_item,
+    composer_menu::{Item, chip, icon, popover, section},
+    shell_menu::tip,
     store::{Store, StoreEvent},
+    theme::tokens,
 };
-
-const MAX_BUTTON_WIDTH: Pixels = px(160.);
-
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TeamPickerEvent {
-    ChangeMode {
-        key: String,
-        lead: Option<bool>,
-        team: Option<String>,
-    },
-    ImportTeams(std::path::PathBuf),
-}
-
-#[cfg(test)]
-impl EventEmitter<TeamPickerEvent> for TeamPicker {}
 
 /// Teams worth offering: the user's own first, then built-in ones with an installed member.
 pub(crate) fn usable_teams<'a>(teams: &'a [Team], agents: &[AgentInfo]) -> Vec<&'a Team> {
@@ -45,112 +28,57 @@ pub(crate) fn usable_teams<'a>(teams: &'a [Team], agents: &[AgentInfo]) -> Vec<&
     custom.chain(builtins).collect()
 }
 
-pub(crate) fn should_redraw(key: &str, changes: &Changes) -> bool {
+/// "채팅 | 에이전트", in the middle above the message box. A task's conversation has none.
+pub fn mode_switch(store: &Entity<Store>, key: &str, cx: &App) -> Option<Div> {
+    let session = store.read(cx).state.session(key).filter(|s| s.parent.is_none())?;
+    let t = tokens(cx);
+    let (is_lead, busy) = (session.lead.is_some(), session.busy);
+    let locked = !session.draft && (busy || !session.attached);
+    let button = |id: &'static str, lead: bool, label: &'static str| {
+        let on = lead == is_lead;
+        let (store, key) = (store.clone(), key.to_owned());
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .flex()
+            .items_center()
+            .h_full()
+            .px(px(10.))
+            .rounded(px(8.))
+            .aria_label(label)
+            .aria_selected(on)
+            .text_color(t.muted)
+            .when(on, |d| d.bg(t.surface_3).text_color(t.text))
+            .when(on && lead, |d| d.text_color(t.brand).font_weight(FontWeight::SEMIBOLD))
+            .when(busy, |d| d.tooltip(tip("응답이 끝난 뒤 바꿀 수 있어요")))
+            .child(label)
+            .when(!on && locked, |d| d.opacity(0.45))
+            .when(!on && !locked, |d| {
+                d.tab_index(0).focus_visible(|d| d.text_color(t.text)).on_click(move |_, _, cx| {
+                    store.update(cx, |store, cx| store.change_mode(Some(&key), Some(lead), None, cx));
+                })
+            })
+    };
+    let switch = div()
+        .flex()
+        .h(px(28.))
+        .rounded(px(8.))
+        .overflow_hidden()
+        .bg(t.hover)
+        .text_size(px(12.5))
+        .child(button("mode-chat", false, "채팅"))
+        .child(button("mode-agent", true, "에이전트"));
+    Some(div().flex().justify_center().mb(px(6.)).child(switch))
+}
+
+fn should_redraw(key: &str, changes: &Changes) -> bool {
     changes.sessions.get(key).is_some_and(|c| c.meta)
         || changes.teams_changed
         || changes.agents_changed
         || changes.session_list_changed
 }
 
-fn current_team_id<'a>(store: &'a Store, session: &'a Session) -> &'a str {
-    session
-        .lead
-        .as_ref()
-        .map_or_else(|| store.team_id(), |l| l.team_id.as_str())
-}
-
-fn team_label(teams: &[Team], team_id: &str) -> String {
-    teams
-        .iter()
-        .find(|t| t.id == team_id)
-        .map_or_else(|| "자동".to_owned(), |t| t.name.clone())
-}
-
-fn build_mode_menu(
-    menu: PopupMenu,
-    is_lead: bool,
-    view: WeakEntity<TeamPicker>,
-) -> PopupMenu {
-    let chat_view = view.clone();
-    let agent_view = view;
-    menu.check_side(Side::Right)
-        .scrollable(true)
-        .min_w(px(200.))
-        .max_w(px(320.))
-        .max_h(px(320.))
-        .label("모드")
-        .item(make_choice_item(
-            "채팅".to_owned(),
-            Some("에이전트 한 명과 직접 대화해요".to_owned()),
-            !is_lead,
-            move |_, cx| {
-                if is_lead {
-                    let _ = chat_view.update(cx, |this, cx| this.select_mode(false, cx));
-                }
-            },
-        ))
-        .item(make_choice_item(
-            "에이전트".to_owned(),
-            Some("총괄이 팀원에게 작업을 나눠 맡겨요".to_owned()),
-            is_lead,
-            move |_, cx| {
-                if !is_lead {
-                    let _ = agent_view.update(cx, |this, cx| this.select_mode(true, cx));
-                }
-            },
-        ))
-}
-
-fn build_team_menu(
-    mut menu: PopupMenu,
-    teams: &[Team],
-    current_id: &str,
-    view: WeakEntity<TeamPicker>,
-) -> PopupMenu {
-    menu = menu
-        .check_side(Side::Right)
-        .scrollable(true)
-        .min_w(px(200.))
-        .max_w(px(320.))
-        .max_h(px(320.))
-        .label("팀");
-
-    for team in teams {
-        let selected = team.id == current_id;
-        let team_id = team.id.clone();
-        let members = team
-            .members
-            .iter()
-            .map(|m| m.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let desc = (!members.is_empty()).then_some(members);
-        let view = view.clone();
-        menu = menu.item(make_choice_item(
-            team.name.clone(),
-            desc,
-            selected,
-            move |_, cx| {
-                if !selected {
-                    let _ = view.update(cx, |this, cx| this.select_team(team_id.clone(), cx));
-                }
-            },
-        ));
-    }
-
-    if !teams.is_empty() {
-        menu = menu.separator();
-    }
-
-    menu.item(
-        PopupMenuItem::new("팀 파일 가져오기…")
-            .icon(IconName::FolderOpen)
-            .on_click(move |_, window, cx| {
-                let _ = view.update(cx, |this, cx| this.import_team_file(window, cx));
-            }),
-    )
-}
-
+/// The team a lead hands its work to. Can change in the middle of a turn.
 pub struct TeamPicker {
     store: Entity<Store>,
     key: String,
@@ -158,45 +86,14 @@ pub struct TeamPicker {
 }
 
 impl TeamPicker {
-    pub fn new(
-        store: Entity<Store>,
-        key: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let store_sub = cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, _, cx| {
+    pub fn new(store: Entity<Store>, key: String, _: &mut Window, cx: &mut Context<Self>) -> Self {
+        let store_sub = cx.subscribe(&store, |this, _, event, cx| {
             let StoreEvent::Changed(changes) = event;
             if should_redraw(&this.key, changes) {
                 cx.notify();
             }
         });
-        Self {
-            store,
-            key,
-            _store_sub: store_sub,
-        }
-    }
-
-    fn select_mode(&mut self, lead: bool, cx: &mut Context<Self>) {
-        #[cfg(test)]
-        cx.emit(TeamPickerEvent::ChangeMode {
-            key: self.key.clone(),
-            lead: Some(lead),
-            team: None,
-        });
-        self.store
-            .update(cx, |store, cx| store.change_mode(Some(&self.key), Some(lead), None, cx));
-    }
-
-    fn select_team(&mut self, team_id: String, cx: &mut Context<Self>) {
-        #[cfg(test)]
-        cx.emit(TeamPickerEvent::ChangeMode {
-            key: self.key.clone(),
-            lead: None,
-            team: Some(team_id.clone()),
-        });
-        self.store
-            .update(cx, |store, cx| store.change_mode(Some(&self.key), None, Some(team_id), cx));
+        Self { store, key, _store_sub: store_sub }
     }
 
     fn import_team_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -220,8 +117,6 @@ impl TeamPicker {
             };
             let Some(path) = path else { return };
             let task = this.update(cx, |this, cx| {
-                #[cfg(test)]
-                cx.emit(TeamPickerEvent::ImportTeams(path.clone()));
                 this.store
                     .update(cx, |store, cx| store.import_teams(path, cx))
             });
@@ -239,372 +134,148 @@ impl TeamPicker {
         })
         .detach();
     }
-
-    fn render_mode_button(
-        &self,
-        is_lead: bool,
-        busy: bool,
-        disabled: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let icon = if is_lead {
-            gpui_kit_assets::IconName::Workflow
-        } else {
-            gpui_kit_assets::IconName::MessageSquare
-        };
-        let label = if is_lead { "에이전트" } else { "채팅" };
-        let tooltip = if busy {
-            "응답이 끝난 뒤 바꿀 수 있어요"
-        } else {
-            "모드"
-        };
-        let btn = Button::new("picker-agent-mode")
-            .ghost()
-            .small()
-            .disabled(disabled)
-            .max_w(MAX_BUTTON_WIDTH)
-            .icon(Icon::new(icon))
-            .label(label)
-            .dropdown_caret(!disabled)
-            .tooltip(tooltip);
-
-        if disabled {
-            // Skip `dropdown_menu_with_anchor` while disabled: `gpui_base::Popover` attaches
-            // mouse-down handling to the wrapper even when its inner button is disabled.
-            btn.into_any_element()
-        } else {
-            let view = cx.entity().downgrade();
-            btn.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
-                build_mode_menu(menu, is_lead, view.clone())
-            })
-            .into_any_element()
-        }
-    }
-
-    fn render_team_button(
-        &self,
-        teams: Vec<Team>,
-        current_id: String,
-        current_name: String,
-        disabled: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let btn = Button::new("picker-team")
-            .ghost()
-            .small()
-            .disabled(disabled)
-            .max_w(MAX_BUTTON_WIDTH)
-            .icon(Icon::new(IconName::User))
-            .label(current_name)
-            .dropdown_caret(!disabled)
-            .tooltip("총괄이 일을 맡길 팀 (대화 중에도 바꿀 수 있어요)");
-
-        if disabled {
-            btn.into_any_element()
-        } else {
-            let view = cx.entity().downgrade();
-            btn.dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
-                build_team_menu(menu, &teams, &current_id, view.clone())
-            })
-            .into_any_element()
-        }
-    }
 }
 
 impl Render for TeamPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (is_lead, mode_disabled, team_disabled, busy, team_info) = {
-            let store = self.store.read(cx);
-            let Some(session) = store.state.session(&self.key) else {
-                return Empty.into_any_element();
-            };
-            if session.parent.is_some() {
-                return Empty.into_any_element();
-            }
-            let is_lead = session.lead.is_some();
-            let mode_disabled =
-                session.archived || session.busy || (!session.draft && !session.attached);
-            let team_disabled = session.archived;
-            let busy = session.busy;
-            let team_info = is_lead.then(|| {
-                let team_id = current_team_id(store, session).to_owned();
-                let team_name = team_label(&store.state.teams, &team_id);
-                let teams: Vec<Team> = usable_teams(&store.state.teams, &store.state.agents)
-                    .into_iter()
-                    .cloned()
-                    .collect();
-                (teams, team_id, team_name)
-            });
-            (is_lead, mode_disabled, team_disabled, busy, team_info)
-        };
-
-        let mut row = h_flex().flex_none().items_center().gap_1();
-        row = row.child(self.render_mode_button(is_lead, busy, mode_disabled, cx));
-
-        if let Some((teams, team_id, team_name)) = team_info {
-            row = row.child(self.render_team_button(teams, team_id, team_name, team_disabled, cx));
+        let store = self.store.read(cx);
+        let Some(session) = store.state.session(&self.key) else { return Empty.into_any_element() };
+        let Some(lead) = &session.lead else { return Empty.into_any_element() };
+        let current = lead.team_id.clone();
+        let name = store.state.teams.iter().find(|t| t.id == current).map_or("자동", |t| &t.name).to_owned();
+        let enabled = session.attached && !session.archived;
+        let teams: Rc<[Team]> = usable_teams(&store.state.teams, &store.state.agents).into_iter().cloned().collect();
+        let trigger = chip("composer-team", enabled, cx)
+            .text_color(tokens(cx).brand)
+            .named("총괄이 일을 맡길 팀 (대화 중에도 바꿀 수 있어요)")
+            .child(icon(IconName::Users, 15.))
+            .child(name)
+            .child(icon(IconName::ChevronDown, 14.));
+        if !enabled {
+            return trigger.into_any_element();
         }
-
-        row.into_any_element()
+        let this = cx.entity();
+        popover("composer-team-menu", false, trigger, move |_, cx| {
+            let items = teams.iter().enumerate().map(|(i, team)| {
+                let members: Vec<_> = team.members.iter().map(|m| m.name.as_str()).collect();
+                let selected = team.id == current;
+                let (this, id) = (this.clone(), team.id.clone());
+                let item = Item::new(("team", i), &team.name, selected).description(Some(members.join(", ")));
+                item.build(cx, move |_, cx| {
+                    if !selected {
+                        let (store, key) = (this.read(cx).store.clone(), this.read(cx).key.clone());
+                        store.update(cx, |store, cx| store.change_mode(Some(&key), None, Some(id.clone()), cx));
+                    }
+                })
+            });
+            let items: Vec<_> = items.collect();
+            // The React app does this in its settings, which don't exist here yet.
+            let this = this.clone();
+            let import = Item::new("team-import", "팀 파일 가져오기…", false)
+                .build(cx, move |window, cx| this.update(cx, |this, cx| this.import_team_file(window, cx)));
+            let import = section(items.is_empty(), "", cx).child(import);
+            let teams = (!items.is_empty()).then(|| section(true, "팀", cx).children(items).into_any_element());
+            teams.into_iter().chain([import.into_any_element()]).collect()
+        })
+        .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use baton_model::{
-        Action, AppState, ItemChange, Launch, Lead, SessionChange, TaskParent, TeamMember,
-    };
+    use crate::store::tests::{FakeApi, fake, new_chat, open, send};
     use gpui_component::Root;
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use serde_json::json;
     // `use gpui::*` brings in GPUI's `test` macro, which would then expand into itself.
     use std::prelude::v1::test;
 
-    fn agent(id: &str, name: &str, installed: bool) -> AgentInfo {
-        AgentInfo {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            description: String::new(),
-            login_hint: String::new(),
-            running: false,
-            launch_options: Vec::new(),
-            multi_account: false,
-            login_note: String::new(),
-            can_login: false,
-            installed,
-            install: None,
-        }
-    }
-
-    fn member(id: &str, name: &str, agent_id: &str) -> TeamMember {
-        TeamMember {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            agent_id: agent_id.to_owned(),
-            ..Default::default()
-        }
-    }
-
-    fn team(id: &str, name: &str, builtin: bool, members: Vec<TeamMember>) -> Team {
-        Team {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            members,
-            max_parallel: 3,
-            isolation: "worktree".to_owned(),
-            builtin,
-        }
-    }
-
-    fn make_state(lead: Option<Lead>) -> AppState {
-        let mut state = AppState::new();
-        state.agents = vec![
-            agent("claude", "Claude Code", true),
-            agent("codex", "Codex", false),
-        ];
-        state.teams = vec![
-            team("auto", "자동", true, vec![member("m1", "Claude", "claude")]),
-            team("codex-only", "Codex 전용", true, vec![member("m2", "Codex", "codex")]),
-            team("custom-1", "내 팀", false, vec![member("m3", "리뷰어", "claude")]),
-            team("custom-empty", "빈 내 팀", false, vec![]),
-        ];
-        state.apply(Action::SessionCreated {
-            lead,
-            agent_id: "claude".to_owned(),
-            session_id: "s1".to_owned(),
-            cwd: "/work".to_owned(),
-            title: "테스트".to_owned(),
-            launch: Launch::new(),
-            config_options: Vec::new(),
-            modes: None,
-        });
-        state
-    }
-
-    struct SizedHost {
-        size: Size<Pixels>,
-        child: Entity<TeamPicker>,
-    }
-
-    impl Render for SizedHost {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .w(self.size.width)
-                .h(self.size.height)
-                .child(self.child.clone())
-        }
-    }
-
-    type Events = Rc<RefCell<Vec<TeamPickerEvent>>>;
-
-    fn open<'a>(
-        state: AppState,
-        key: &str,
-        cx: &'a mut TestAppContext,
-    ) -> (Entity<Store>, Entity<TeamPicker>, Events, &'a mut VisualTestContext) {
-        cx.update(gpui_component::init);
-        let events = Rc::new(RefCell::new(Vec::new()));
-        let events_sub = events.clone();
-        let mut store_out = None;
-        let mut view_out = None;
-        let key_owned = key.to_owned();
-        let (_, cx) = cx.add_window_view(|window, cx| {
-            let store = cx.new(|_| Store::offline(state));
-            let view = cx.new(|cx| TeamPicker::new(store.clone(), key_owned, window, cx));
-            cx.subscribe(&view, move |_, _, ev: &TeamPickerEvent, _| {
-                events_sub.borrow_mut().push(ev.clone());
-            })
-            .detach();
-            store_out = Some(store);
-            view_out = Some(view.clone());
-            let host = cx.new(|_| SizedHost {
-                size: size(px(480.), px(200.)),
-                child: view,
-            });
-            Root::new(host, window, cx)
-        });
-        (store_out.unwrap(), view_out.unwrap(), events, cx)
+    fn teams() -> Vec<Team> {
+        let team = |id: &str, builtin: bool, agents: &[&str]| {
+            let members: Vec<_> = agents.iter().map(|agent| json!({ "id": agent, "name": agent, "agentId": agent })).collect();
+            let team = json!({ "id": id, "name": id, "builtin": builtin, "members": members, "maxParallel": 3, "isolation": "worktree" });
+            serde_json::from_value(team).unwrap()
+        };
+        vec![team("auto", true, &["claude"]), team("dsh-only", true, &["dsh"]), team("mine", false, &["claude"]), team("empty", false, &[])]
     }
 
     #[test]
     fn usable_teams_puts_custom_first_and_filters_builtins_by_installed_agents() {
-        let state = make_state(None);
-        let ids: Vec<&str> = usable_teams(&state.teams, &state.agents)
-            .into_iter()
-            .map(|t| t.id.as_str())
-            .collect();
-        assert_eq!(ids, vec!["custom-1", "custom-empty", "auto"]);
+        let state = crate::shell_demo::sample();
+        let teams = teams();
+        let ids: Vec<_> = usable_teams(&teams, &state.agents).iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, ["mine", "empty", "auto"]);
     }
 
     #[test]
-    fn redraws_only_for_meta_team_agent_or_list_changes() {
-        let mut chunk = Changes::default();
-        chunk.sessions.insert(
-            "claude:s1".to_owned(),
-            SessionChange {
-                meta: false,
-                items: ItemChange::One(0),
-            },
-        );
-        assert!(!should_redraw("claude:s1", &chunk));
+    fn redraws_only_for_what_it_shows() {
+        let changed = |key: &str, meta| {
+            let change = baton_model::SessionChange { meta, items: baton_model::ItemChange::One(0) };
+            Changes { sessions: [(key.to_owned(), change)].into(), ..Changes::default() }
+        };
+        assert!(!should_redraw("a", &changed("a", false)));
+        assert!(!should_redraw("a", &changed("b", true)));
+        assert!(should_redraw("a", &changed("a", true)));
+        assert!(should_redraw("a", &Changes { teams_changed: true, ..Changes::default() }));
+        assert!(should_redraw("a", &Changes { agents_changed: true, ..Changes::default() }));
+    }
 
-        let mut other_meta = Changes::default();
-        other_meta.sessions.insert(
-            "claude:s2".to_owned(),
-            SessionChange {
-                meta: true,
-                items: ItemChange::None,
-            },
-        );
-        assert!(!should_redraw("claude:s1", &other_meta));
+    struct Host(Entity<Store>, String, Entity<TeamPicker>);
 
-        let mut own_meta = Changes::default();
-        own_meta.sessions.insert(
-            "claude:s1".to_owned(),
-            SessionChange {
-                meta: true,
-                items: ItemChange::None,
-            },
-        );
-        assert!(should_redraw("claude:s1", &own_meta));
-        assert!(should_redraw(
-            "claude:s1",
-            &Changes {
-                teams_changed: true,
-                ..Default::default()
-            }
-        ));
-        assert!(should_redraw(
-            "claude:s1",
-            &Changes {
-                agents_changed: true,
-                ..Default::default()
-            }
-        ));
-        assert!(should_redraw(
-            "claude:s1",
-            &Changes {
-                session_list_changed: true,
-                ..Default::default()
-            }
-        ));
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let column = div().flex().flex_col().justify_end().size_full();
+            column.children(mode_switch(&self.0, &self.1, cx)).child(self.2.clone())
+        }
+    }
+
+    fn show(cx: &mut TestAppContext) -> (Rc<FakeApi>, Entity<Store>, String, &mut VisualTestContext) {
+        cx.update(gpui_component::init);
+        let api = fake();
+        *api.teams.borrow_mut() = teams();
+        let store = open(&api, None, cx);
+        let key = new_chat(&api, &store, "1", cx);
+        let (host_store, host_key) = (store.clone(), key.clone());
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let team = cx.new(|cx| TeamPicker::new(host_store.clone(), host_key.clone(), window, cx));
+            let host = cx.new(|cx| {
+                cx.observe(&host_store, |_, _, cx| cx.notify()).detach();
+                Host(host_store, host_key, team)
+            });
+            Root::new(host, window, cx)
+        });
+        cx.run_until_parked();
+        (api, store, key, cx)
+    }
+
+    fn click(selector: &'static str, cx: &mut VisualTestContext) {
+        let place = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not drawn")).center();
+        cx.simulate_click(place, Modifiers::default());
+        cx.run_until_parked();
     }
 
     #[gpui::test]
-    fn mode_and_team_menus_render_and_allow_team_switch_while_busy(cx: &mut TestAppContext) {
-        let state = make_state(Some(Lead {
-            team_id: "auto".to_owned(),
-        }));
-        let teams: Vec<Team> = usable_teams(&state.teams, &state.agents)
-            .into_iter()
-            .cloned()
-            .collect();
-        let (store, view, events, cx) = open(state, "claude:s1", cx);
+    fn the_switch_opens_an_unused_chat_again_as_a_lead(cx: &mut TestAppContext) {
+        let (api, _, _, cx) = show(cx);
+        assert!(cx.debug_bounds("composer-team").is_none());
+        click("mode-chat", cx);
+        assert!(!api.calls.borrow().iter().any(|call| call.starts_with("new lead")));
+        click("mode-agent", cx);
+        assert_eq!(api.calls.borrow().last().unwrap(), "new lead claude {} auto");
+    }
 
-        let weak = view.downgrade();
-        let mode_menu = cx.update(|window, cx| {
-            PopupMenu::build(window, cx, move |menu, _, _| {
-                build_mode_menu(menu, true, weak.clone())
-            })
-        });
-        assert!(!mode_menu.read_with(cx, |m, _| m.is_empty()));
-
-        let weak = view.downgrade();
-        let team_menu = cx.update(|window, cx| {
-            PopupMenu::build(window, cx, move |menu, _, _| {
-                build_team_menu(menu, &teams, "auto", weak.clone())
-            })
-        });
-        assert!(!team_menu.read_with(cx, |m, _| m.is_empty()));
-
-        view.update(cx, |v, cx| {
-            v.select_mode(false, cx);
-            v.select_team("custom-1".to_owned(), cx);
-        });
-        assert_eq!(
-            *events.borrow(),
-            vec![
-                TeamPickerEvent::ChangeMode {
-                    key: "claude:s1".to_owned(),
-                    lead: Some(false),
-                    team: None,
-                },
-                TeamPickerEvent::ChangeMode {
-                    key: "claude:s1".to_owned(),
-                    lead: None,
-                    team: Some("custom-1".to_owned()),
-                },
-            ]
-        );
-
-        // Busy lead keeps rendering cleanly (mode disabled, team switch still active).
-        store.update(cx, |store, cx| {
-            store.state.sessions[0].busy = true;
-            store.state.sessions[0].draft = false;
-            let mut changes = Changes::default();
-            changes.sessions.insert(
-                "claude:s1".to_owned(),
-                SessionChange {
-                    meta: true,
-                    items: ItemChange::None,
-                },
-            );
-            cx.emit(StoreEvent::Changed(changes));
-        });
+    #[gpui::test]
+    fn a_working_lead_keeps_its_mode_but_can_change_its_team(cx: &mut TestAppContext) {
+        let (api, store, key, cx) = show(cx);
+        store.update(cx, |store, _| store.state.sessions[0].lead = Some(baton_model::Lead { team_id: "auto".into() }));
+        send(&store, &key, "질문", cx);
         cx.run_until_parked();
-
-        // Task chats hide the picker without panicking.
-        store.update(cx, |store, cx| {
-            store.state.sessions[0].parent = Some(TaskParent {
-                key: "claude:lead".to_owned(),
-                task_id: "t1".to_owned(),
-            });
-            cx.emit(StoreEvent::Changed(Changes {
-                session_list_changed: true,
-                ..Default::default()
-            }));
-        });
-        cx.run_until_parked();
+        let before = api.calls.borrow().len();
+        click("mode-chat", cx);
+        assert_eq!(api.calls.borrow().len(), before);
+        click("composer-team", cx);
+        click("team-0", cx);
+        assert_eq!(api.calls.borrow().last().unwrap(), "team 1 mine");
+        assert!(cx.debug_bounds("team-0").is_none());
     }
 }

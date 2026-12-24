@@ -128,6 +128,7 @@ pub enum FileIconKind {
     Text,
 }
 
+/// `FileIcon` of `FileTree.tsx`: braces for JSON, a page of text for Markdown, brackets for code.
 pub fn file_icon_kind(path: &str) -> FileIconKind {
     let base = base_name(path).to_ascii_lowercase();
     if matches!(base.as_str(), "cargo.lock" | "dockerfile" | "makefile" | "gnumakefile") {
@@ -138,7 +139,7 @@ pub fn file_icon_kind(path: &str) -> FileIconKind {
     };
     match ext {
         "json" | "jsonc" | "webmanifest" => FileIconKind::Json,
-        "md" | "markdown" | "mdx" | "txt" => FileIconKind::Text,
+        "md" | "markdown" | "mdx" => FileIconKind::Text,
         "rs" | "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs" | "jsx" | "py" | "pyi" | "pyw" | "css"
         | "scss" | "html" | "htm" | "xhtml" | "svg" | "yaml" | "yml" | "toml" | "sh" | "bash" | "zsh" | "c"
         | "h" | "cpp" | "hpp" | "go" | "java" | "kt" | "swift" | "rb" | "php" | "sql" | "lua" | "zig" => {
@@ -154,6 +155,21 @@ pub enum TreeRow {
     Create { target_dir: String, kind: CreateKind, depth: usize },
     Loading { dir: String, depth: usize },
     EmptyDir { dir: String, depth: usize },
+    /// Why the name being typed in the row above was not taken.
+    InputError { depth: usize, message: String },
+}
+
+/// Width of one level of the tree, and of the chevron in front of a folder.
+const INDENT: f32 = 14.;
+
+/// Left padding of an entry: a file has no chevron and is moved in by its width instead.
+pub fn row_indent(depth: usize, dir: bool) -> f32 {
+    8. + depth as f32 * INDENT + if dir { 0. } else { INDENT }
+}
+
+/// Left padding of the "loading" and "empty" lines `depth` levels down.
+pub fn status_indent(depth: usize) -> f32 {
+    18. + depth as f32 * INDENT
 }
 
 /// Cached directory listings, expansion, selection, and Git marks for one workspace folder.
@@ -511,6 +527,7 @@ mod tests {
                 TreeRow::Create { target_dir, depth, .. } => format!("{depth}:create:{target_dir}"),
                 TreeRow::Loading { dir, depth } => format!("{depth}:loading:{dir}"),
                 TreeRow::EmptyDir { dir, depth } => format!("{depth}:empty:{dir}"),
+                TreeRow::InputError { depth, .. } => format!("{depth}:error"),
             })
             .collect();
         assert_eq!(
@@ -531,6 +548,21 @@ mod tests {
         let rows = flatten_rows(&data, Some((CreateKind::Folder, "empty")));
         assert!(rows.contains(&TreeRow::Create { target_dir: "empty".into(), kind: CreateKind::Folder, depth: 1 }));
         assert!(!rows.contains(&TreeRow::EmptyDir { dir: "empty".into(), depth: 1 }));
+    }
+
+    #[test]
+    fn rows_are_indented_and_files_iconed_as_in_the_web_tree() {
+        // A file's icon sits under the gap between a folder's chevron and its icon.
+        assert_eq!([row_indent(0, true), row_indent(0, false), row_indent(2, true), row_indent(2, false)], [8., 22., 36., 50.]);
+        // As under its folder `depth - 1` levels down: that folder's padding plus 24.
+        assert_eq!(status_indent(1), row_indent(0, true) + 24.);
+        assert_eq!(
+            ["a.rs", "b.json", "c.md", "d.txt", ".gitignore", "Cargo.lock"].map(file_icon_kind),
+            {
+                use FileIconKind::*;
+                [Code, Json, Text, File, File, Code]
+            }
+        );
     }
 
     #[test]

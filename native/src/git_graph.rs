@@ -6,7 +6,7 @@
 use baton_bridge::Commit;
 
 pub const GRAPH_PALETTE_SIZE: usize = 8;
-pub const LANE_GAP: f32 = 12.0;
+pub const LANE_GAP: f32 = 14.0;
 pub const LANE_PAD: f32 = 8.0;
 
 pub fn lane_x(lane: usize) -> f32 {
@@ -244,6 +244,18 @@ pub fn layout_commits(commits: &[Commit]) -> Vec<GraphRow> {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn the_text_starts_after_the_lanes_of_its_own_row() {
+        assert_eq!([lane_x(0), lane_x(1)], [8., 22.]);
+        assert_eq!([graph_width(0), graph_width(1), graph_width(2)], [16., 16., 30.]);
+        // The side branch joins its parent's lane in its own row, so the parent is narrow again.
+        let rows = layout_commit_graph(
+            &[c("M", &["A", "B"]), c("A", &["Base"]), c("B", &["Base"]), c("Base", &["Root"]), c("Root", &[])],
+            GRAPH_PALETTE_SIZE,
+        );
+        assert_eq!(rows.iter().map(|r| graph_width(r.width)).collect::<Vec<_>>(), [30., 30., 30., 16., 16.]);
+    }
 
     fn c(hash: &str, parents: &[&str]) -> GraphCommitInput {
         GraphCommitInput {

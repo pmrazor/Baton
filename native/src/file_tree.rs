@@ -1,6 +1,6 @@
 //! The folder's files as a lazily loaded, virtualised tree in the side bar.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, path::PathBuf};
 
 use baton_core::files::{FsEntry, FsError};
 use gpui::{prelude::*, *};
@@ -8,26 +8,28 @@ use gpui_component::{
     Icon, Sizable as _, WindowExt as _,
     button::ButtonVariant,
     input::{self, Input, InputEvent, InputState},
-    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
 };
 use gpui_kit_assets::IconName;
 
 use crate::{
     code::{Code, CodeEvent, Doc},
+    composer::attach_to_chat,
     file_tree_rows::{
         CreateKind, FileIconKind, GitMark, GitMarks, KeyMove, MoveOutcome, SelectedEntry, TreeData, TreeRow,
         ancestor_dirs, base_name, can_drop, file_icon_kind, flatten_rows, is_within, join_native_path, join_rel,
         navigate, normalize_rel, parent_dir, prune_after_delete, rename_selection_end, rewrite_after_move,
-        rewrite_prefix, target_folder_for_selection, validate_new_entry_name, validate_rename_name,
+        rewrite_prefix, row_indent, status_indent, target_folder_for_selection, validate_new_entry_name,
+        validate_rename_name,
     },
-    shell_menu::icon_button,
+    shell_frame::Frame,
+    shell_menu::{Trigger, folder_menu, icon_button},
     theme::{Tokens, tokens},
 };
 
 const MAC: bool = cfg!(target_os = "macos");
 const KEY_CONTEXT: &str = "FileTree";
 const ROW_HEIGHT: Pixels = px(24.);
-const INDENT: f32 = 14.;
 
 actions!(
     baton_file_tree,
@@ -70,6 +72,7 @@ pub fn bind_keys(cx: &mut App) {
     }
 }
 
+/// Shows an entry in its folder.
 fn reveal_label() -> &'static str {
     if cfg!(target_os = "macos") {
         "Finder에서 보기"
@@ -80,11 +83,56 @@ fn reveal_label() -> &'static str {
     }
 }
 
-fn file_icon(path: &str) -> IconName {
+/// The same for the folder that is open.
+fn open_folder_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Finder에서 열기"
+    } else if cfg!(target_os = "windows") {
+        "탐색기에서 열기"
+    } else {
+        "파일 관리자에서 열기"
+    }
+}
+
+/// A row of the side views' context menus (`.context-menu-item`): its label, the shortcut at the
+/// right, red for what destroys.
+pub(crate) fn menu_item(label: &'static str, shortcut: &'static str, danger: bool, disabled: bool) -> PopupMenuItem {
+    PopupMenuItem::element(move |_, cx| {
+        let t = tokens(cx);
+        div()
+            .flex()
+            .flex_1()
+            .items_center()
+            .justify_between()
+            .h(px(28.))
+            .px(px(5.))
+            .text_size(px(13.))
+            .text_color(if danger { t.danger } else { t.text })
+            .when(disabled, |d| d.opacity(0.45))
+            .child(div().whitespace_nowrap().child(label))
+            .child(div().pl(px(18.)).text_size(px(11.5)).text_color(t.muted).child(shortcut))
+    })
+    .accessibility_label(label)
+    .disabled(disabled)
+}
+
+/// A menu row that does something to the tree it was opened on.
+fn on_tree(
+    row: PopupMenuItem,
+    tree: &WeakEntity<FileTree>,
+    run: impl Fn(&mut FileTree, &mut Window, &mut Context<FileTree>) + 'static,
+) -> PopupMenuItem {
+    let tree = tree.clone();
+    row.on_click(move |_, window, cx| {
+        let _ = tree.update(cx, |tree, cx| run(tree, window, cx));
+    })
+}
+
+pub(crate) fn file_icon(path: &str) -> IconName {
     match file_icon_kind(path) {
         FileIconKind::Json => IconName::FileBraces,
         FileIconKind::Text => IconName::FileText,
-        FileIconKind::Code => IconName::FileCode,
+        FileIconKind::Code => IconName::FileCodeCorner,
         FileIconKind::File => IconName::File,
     }
 }
@@ -119,6 +167,8 @@ enum InlineKind {
 struct InlineEdit {
     kind: InlineKind,
     input: Entity<InputState>,
+    /// Shown under the input until the name changes.
+    error: Option<String>,
     _subscription: Subscription,
 }
 
@@ -159,6 +209,7 @@ impl Render for DragGhost {
 
 pub struct FileTree {
     code: Entity<Code>,
+    frame: Option<Entity<Frame>>,
     folder: Option<String>,
     front_file: Option<String>,
     folders: HashMap<String, TreeData>,
@@ -175,13 +226,15 @@ pub struct FileTree {
 }
 
 impl FileTree {
-    pub fn new(code: Entity<Code>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `frame`: whose folders the header's menu lists.
+    pub fn new(code: Entity<Code>, frame: Option<Entity<Frame>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let observed = cx.observe(&code, |this, _, cx| this.on_code_changed(cx));
         let events = cx.subscribe_in(&code, window, |this, _, event: &CodeEvent, _, cx| {
             this.on_code_event(event, cx);
         });
         let mut this = Self {
             code,
+            frame,
             folder: None,
             front_file: None,
             folders: HashMap::new(),
@@ -237,6 +290,20 @@ impl FileTree {
         self.rows = self.folder.as_ref().and_then(|f| self.folders.get(f)).map_or_else(Vec::new, |data| {
             flatten_rows(data, creating)
         });
+        self.add_error_row();
+    }
+
+    fn add_error_row(&mut self) {
+        let Some(InlineEdit { kind, error: Some(message), .. }) = &self.inline else { return };
+        let found = self.rows.iter().enumerate().find_map(|(ix, row)| match (kind, row) {
+            (InlineKind::Create { .. }, TreeRow::Create { depth, .. }) => Some((ix, *depth)),
+            (InlineKind::Rename { path, .. }, TreeRow::Entry { path: p, depth, .. }) if p == path => Some((ix, *depth)),
+            _ => None,
+        });
+        if let Some((ix, depth)) = found {
+            let message = message.clone();
+            self.rows.insert(ix + 1, TreeRow::InputError { depth, message });
+        }
     }
 
     fn scroll_to_path(&self, path: &str, strategy: ScrollStrategy) {
@@ -562,6 +629,14 @@ impl FileTree {
         cx.notify();
     }
 
+    /// A click or right click beside the rows: what follows goes to the folder itself.
+    fn deselect(&mut self, cx: &mut Context<Self>) {
+        let Some(data) = self.folder.as_ref().and_then(|folder| self.folders.get_mut(folder)) else { return };
+        if data.selected.take().is_some() {
+            cx.notify();
+        }
+    }
+
     fn select_row(&mut self, path: String, dir: bool, cx: &mut Context<Self>) {
         let Some(folder) = self.folder.clone() else { return };
         self.folders.entry(folder).or_default().selected = Some(SelectedEntry { path, dir });
@@ -596,6 +671,7 @@ impl FileTree {
         self.inline = Some(InlineEdit {
             kind: InlineKind::Create { kind, target_dir },
             input,
+            error: None,
             _subscription: subscription,
         });
         self.rebuild_rows();
@@ -622,6 +698,7 @@ impl FileTree {
         self.inline = Some(InlineEdit {
             kind: InlineKind::Rename { path: entry.path, dir: entry.dir },
             input,
+            error: None,
             _subscription: subscription,
         });
         self.rebuild_rows();
@@ -633,16 +710,30 @@ impl FileTree {
         cx.subscribe_in(input, window, |this, input, event: &InputEvent, window, cx| match event {
             // Enter that finishes an IME syllable must not commit the entry name.
             InputEvent::PressEnter { .. } if !input.read(cx).is_composing() => {
-                this.commit_inline(window, cx);
+                this.commit_inline(true, window, cx);
             }
-            InputEvent::Blur => this.cancel_inline_if_same(input, false, window, cx),
+            // Scrolled out of the list, the input loses its element but keeps the window's focus.
+            InputEvent::Blur if !input.focus_handle(cx).is_focused(window) => this.blur_inline(input, window, cx),
+            InputEvent::Change => {
+                if this.inline.as_mut().and_then(|inline| inline.error.take()).is_some() {
+                    this.rebuild_rows();
+                }
+                cx.notify();
+            }
             _ => {}
         })
     }
 
-    fn cancel_inline_if_same(&mut self, input: &Entity<InputState>, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.inline.as_ref().is_some_and(|inline| &inline.input == input) {
-            self.cancel_inline(refocus, window, cx);
+    /// Leaving the input takes the name, as Enter does; nothing new typed gives the edit up.
+    fn blur_inline(&mut self, input: &Entity<InputState>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(inline) = self.inline.as_ref().filter(|inline| &inline.input == input) else { return };
+        let value = input.read(cx).value();
+        let name = value.trim();
+        let unchanged = matches!(&inline.kind, InlineKind::Rename { path, .. } if name == base_name(path));
+        if name.is_empty() || unchanged {
+            self.cancel_inline(false, window, cx);
+        } else if inline.error.is_none() {
+            self.commit_inline(false, window, cx);
         }
     }
 
@@ -658,7 +749,32 @@ impl FileTree {
         }
     }
 
-    fn commit_inline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn show_inline_error(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        if let Some(inline) = &mut self.inline {
+            inline.error = Some(message.into());
+        }
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    /// The disk refused the name: the input comes back with the reason, unless something else is
+    /// being edited by now.
+    fn reopen_inline(&mut self, folder: &str, mut edit: InlineEdit, message: String, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.inline.is_some() || self.folder.as_deref() != Some(folder) {
+            self.report_problem(message, cx);
+            return;
+        }
+        edit.error = Some(message);
+        if refocus {
+            edit.input.update(cx, |input, cx| input.focus(window, cx));
+        }
+        self.inline = Some(edit);
+        self.rebuild_rows();
+        cx.notify();
+    }
+
+    /// `refocus`: the keyboard goes back to the tree; not when it has already gone elsewhere.
+    fn commit_inline(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(folder) = self.folder.clone() else {
             self.cancel_inline(false, window, cx);
             return;
@@ -666,34 +782,39 @@ impl FileTree {
         let Some(inline) = self.inline.as_ref() else { return };
         let raw = inline.input.read(cx).value().to_string();
         let work = self.code.read(cx).work.clone();
+        let focus = self.focus.clone();
+        let refocus_tree = move |window: &mut Window, cx: &mut Context<Self>| {
+            if refocus {
+                window.defer(cx, move |window, cx| focus.focus(window, cx));
+            }
+        };
 
         match &inline.kind {
             InlineKind::Create { kind, target_dir } => {
                 if raw.trim().is_empty() {
-                    self.cancel_inline(true, window, cx);
+                    self.cancel_inline(refocus, window, cx);
                     return;
                 }
                 let name = match validate_new_entry_name(&raw) {
                     Ok(name) => name,
                     Err(message) => {
-                        self.report_problem(message, cx);
+                        self.show_inline_error(message, cx);
                         return;
                     }
                 };
                 let kind = *kind;
                 let full_path = join_rel(target_dir, &name);
-                self.inline = None;
+                let Some(edit) = self.inline.take() else { return };
                 self.rebuild_rows();
                 cx.notify();
-                let focus = self.focus.clone();
-                window.defer(cx, move |window, cx| focus.focus(window, cx));
+                refocus_tree(window, cx);
 
-                cx.spawn(async move |this, cx| {
+                cx.spawn_in(window, async move |this, cx| {
                     let result = match kind {
                         CreateKind::File => work.create_file(&folder, &full_path).await,
                         CreateKind::Folder => work.create_dir(&folder, &full_path).await,
                     };
-                    let _ = this.update(cx, |this, cx| match result {
+                    let _ = this.update_in(cx, |this, window, cx| match result {
                         Ok(()) => {
                             if this.folder.as_deref() == Some(folder.as_str()) {
                                 let data = this.folders.entry(folder.clone()).or_default();
@@ -711,7 +832,7 @@ impl FileTree {
                                 }
                             });
                         }
-                        Err(err) => this.report_problem(err.message, cx),
+                        Err(err) => this.reopen_inline(&folder, edit, err.message, refocus, window, cx),
                     });
                 })
                 .detach();
@@ -721,26 +842,25 @@ impl FileTree {
                 let dir = *dir;
                 let trimmed = raw.trim();
                 if trimmed.is_empty() || trimmed == base_name(&path) {
-                    self.cancel_inline(true, window, cx);
+                    self.cancel_inline(refocus, window, cx);
                     return;
                 }
                 let name = match validate_rename_name(&raw) {
                     Ok(name) => name,
                     Err(message) => {
-                        self.report_problem(message, cx);
+                        self.show_inline_error(message, cx);
                         return;
                     }
                 };
                 let next_path = join_rel(parent_dir(&path), &name);
-                self.inline = None;
+                let Some(edit) = self.inline.take() else { return };
                 self.rebuild_rows();
                 cx.notify();
-                let focus = self.focus.clone();
-                window.defer(cx, move |window, cx| focus.focus(window, cx));
+                refocus_tree(window, cx);
 
-                cx.spawn(async move |this, cx| {
+                cx.spawn_in(window, async move |this, cx| {
                     let result = work.rename(&folder, &path, &next_path).await;
-                    let _ = this.update(cx, |this, cx| match result {
+                    let _ = this.update_in(cx, |this, window, cx| match result {
                         Ok(()) => {
                             this.code.update(cx, |code, cx| {
                                 if code.folder() == Some(folder.as_str()) {
@@ -756,7 +876,7 @@ impl FileTree {
                                 cx.notify();
                             }
                         }
-                        Err(err) => this.report_problem(err.message, cx),
+                        Err(err) => this.reopen_inline(&folder, edit, err.message, refocus, window, cx),
                     });
                 })
                 .detach();
@@ -846,6 +966,28 @@ impl FileTree {
                             data.expanded.insert(dir);
                         }
                         data.selected = Some(SelectedEntry { path: created, dir: clip.dir });
+                        this.rebuild_rows();
+                        cx.notify();
+                    }
+                    this.code.update(cx, |code, cx| code.disk_changed(&folder, cx));
+                }
+                Err(err) => this.report_problem(err.message, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// A copy beside the entry, under a free name.
+    fn duplicate(&mut self, entry: SelectedEntry, cx: &mut Context<Self>) {
+        let Some(folder) = self.folder.clone() else { return };
+        let work = self.code.read(cx).work.clone();
+        cx.spawn(async move |this, cx| {
+            let result = work.copy(&folder, &entry.path, parent_dir(&entry.path)).await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(created) => {
+                    if this.folder.as_deref() == Some(folder.as_str()) {
+                        this.folders.entry(folder.clone()).or_default().selected =
+                            Some(SelectedEntry { path: created, dir: entry.dir });
                         this.rebuild_rows();
                         cx.notify();
                     }
@@ -963,6 +1105,7 @@ impl FileTree {
         }
     }
 
+    /// `buildTreeMenuSections` of `codeHelpers.ts`, for a file or folder.
     fn row_menu(&self, menu: PopupMenu, entry: SelectedEntry, tree: WeakEntity<Self>) -> PopupMenu {
         let Some(folder) = self.folder.clone() else { return menu };
         let has_clip = self.has_clipboard_for_folder();
@@ -970,127 +1113,129 @@ impl FileTree {
         let abs = join_native_path(&folder, &entry.path);
         let abs_text = abs.display().to_string();
         let rel_text = entry.path.clone();
+        let [cut_key, copy_key, paste_key, delete_key] =
+            if MAC { ["⌘X", "⌘C", "⌘V", "⌘⌫"] } else { ["Ctrl+X", "Ctrl+C", "Ctrl+V", "Delete"] };
 
-        let item = |label: &'static str, run: Box<dyn Fn(&mut FileTree, &mut Window, &mut Context<FileTree>)>| {
-            let tree = tree.clone();
-            PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                let _ = tree.update(cx, |tree, cx| run(tree, window, cx));
-            })
-        };
+        let plain = |label| menu_item(label, "", false, false);
 
-        let (e_file, e_dir, e_copy, e_cut, e_paste, e_rename, e_trash) = (
+        let (e_file, e_dir, e_cut, e_copy, e_paste, e_double, e_rename, e_trash) = (
             create_dir.clone(),
             create_dir.clone(),
             entry.clone(),
             entry.clone(),
             create_dir,
             entry.clone(),
-            entry,
+            entry.clone(),
+            entry.clone(),
         );
 
-        menu.item(item("새 파일", Box::new(move |t, w, cx| t.start_create(CreateKind::File, Some(e_file.clone()), w, cx))))
-            .item(item("새 폴더", Box::new(move |t, w, cx| t.start_create(CreateKind::Folder, Some(e_dir.clone()), w, cx))))
+        let menu = menu
+            .min_w(px(210.))
+            .item(on_tree(plain("새 파일…"), &tree, move |t, w, cx| t.start_create(CreateKind::File, Some(e_file.clone()), w, cx)))
+            .item(on_tree(plain("새 폴더…"), &tree, move |t, w, cx| t.start_create(CreateKind::Folder, Some(e_dir.clone()), w, cx)))
             .separator()
-            .item(item("복사", Box::new(move |t, _, cx| t.set_clipboard(ClipMode::Copy, e_copy.clone(), cx))))
-            .item(item("잘라내기", Box::new(move |t, _, cx| t.set_clipboard(ClipMode::Cut, e_cut.clone(), cx))))
-            .item(
-                PopupMenuItem::new("붙여넣기").disabled(!has_clip).on_click({
-                    let tree = tree.clone();
-                    move |_, _, cx| {
-                        let _ = tree.update(cx, |t, cx| t.paste(e_paste.clone(), cx));
-                    }
-                }),
-            )
+            .item(on_tree(
+                menu_item("잘라내기", cut_key, false, false),
+                &tree,
+                move |t, _, cx| t.set_clipboard(ClipMode::Cut, e_cut.clone(), cx),
+            ))
+            .item(on_tree(
+                menu_item("복사", copy_key, false, false),
+                &tree,
+                move |t, _, cx| t.set_clipboard(ClipMode::Copy, e_copy.clone(), cx),
+            ))
+            .item(on_tree(
+                menu_item("붙여넣기", paste_key, false, !has_clip),
+                &tree,
+                move |t, _, cx| t.paste(e_paste.clone(), cx),
+            ))
+            .item(on_tree(plain("복제"), &tree, move |t, _, cx| t.duplicate(e_double.clone(), cx)))
             .separator()
-            .item(item("이름 바꾸기", Box::new(move |t, w, cx| t.start_rename(e_rename.clone(), w, cx))))
-            .item(PopupMenuItem::new("경로 복사").on_click(move |_, _, cx| {
+            .item(on_tree(
+                menu_item("이름 바꾸기…", "F2", false, false),
+                &tree,
+                move |t, w, cx| t.start_rename(e_rename.clone(), w, cx),
+            ))
+            .item(on_tree(
+                menu_item("삭제", delete_key, true, false),
+                &tree,
+                move |t, w, cx| t.confirm_trash(e_trash.clone(), w, cx),
+            ))
+            .separator()
+            .item(plain("경로 복사").on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(abs_text.clone()));
             }))
-            .item(PopupMenuItem::new("상대 경로 복사").on_click(move |_, _, cx| {
+            .item(plain("상대 경로 복사").on_click(move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(rel_text.clone()));
             }))
-            .item(PopupMenuItem::new(reveal_label()).on_click(move |_, _, cx| {
-                cx.reveal_path(&abs);
-            }))
-            .separator()
-            .item(PopupMenuItem::new("삭제").danger().on_click(move |_, window, cx| {
-                let _ = tree.update(cx, |t, cx| t.confirm_trash(e_trash.clone(), window, cx));
-            }))
-    }
-
-    fn empty_menu(&self, menu: PopupMenu, tree: WeakEntity<Self>) -> PopupMenu {
-        if self.folder.is_none() {
+            .item(plain(reveal_label()).on_click({
+                let abs = abs.clone();
+                move |_, _, cx| cx.reveal_path(&abs)
+            }));
+        if entry.dir {
             return menu;
         }
+        menu.item(plain("채팅에 첨부").on_click(move |_, _, cx| attach_to_chat(vec![abs.clone()], cx)))
+    }
+
+    /// The menu of the space beside the rows.
+    fn empty_menu(&self, menu: PopupMenu, tree: WeakEntity<Self>) -> PopupMenu {
+        let Some(folder) = self.folder.clone() else { return menu };
         let has_clip = self.has_clipboard_for_folder();
-        let (t1, t2, t3) = (tree.clone(), tree.clone(), tree);
-        menu.item(PopupMenuItem::new("새 파일").on_click(move |_, window, cx| {
-            let _ = t1.update(cx, |t, cx| t.start_create(CreateKind::File, Some(String::new()), window, cx));
-        }))
-        .item(PopupMenuItem::new("새 폴더").on_click(move |_, window, cx| {
-            let _ = t2.update(cx, |t, cx| t.start_create(CreateKind::Folder, Some(String::new()), window, cx));
-        }))
-        .separator()
-        .item(PopupMenuItem::new("붙여넣기").disabled(!has_clip).on_click(move |_, _, cx| {
-            let _ = t3.update(cx, |t, cx| t.paste(String::new(), cx));
-        }))
+        let plain = |label| menu_item(label, "", false, false);
+        let paste_key = if MAC { "⌘V" } else { "Ctrl+V" };
+        let (root, path_text) = (PathBuf::from(&folder), folder.clone());
+        menu.min_w(px(210.))
+            .item(on_tree(plain("새 파일…"), &tree, |t, w, cx| t.start_create(CreateKind::File, Some(String::new()), w, cx)))
+            .item(on_tree(plain("새 폴더…"), &tree, |t, w, cx| t.start_create(CreateKind::Folder, Some(String::new()), w, cx)))
+            .separator()
+            .item(on_tree(menu_item("붙여넣기", paste_key, false, !has_clip), &tree, |t, _, cx| t.paste(String::new(), cx)))
+            .separator()
+            .item(on_tree(plain("새로고침"), &tree, |t, _, cx| t.request_reload(cx)))
+            .item(on_tree(plain("모두 접기"), &tree, |t, _, cx| t.collapse_all(cx)))
+            .separator()
+            .item(plain(open_folder_label()).on_click(move |_, _, cx| cx.reveal_path(&root)))
+            .item(plain("경로 복사").on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(path_text.clone()));
+            }))
     }
 
-    fn render_guides(&self, depth: usize, t: Tokens) -> Vec<Div> {
-        (0..depth)
-            .map(|level| {
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(px(8. + level as f32 * INDENT + 6.))
-                    .w(px(1.))
-                    .bg(t.border)
-            })
-            .collect()
-    }
-
+    /// The row with the name being typed: a new entry, or one being renamed.
     fn render_inline_row(
         &self,
         id: SharedString,
         depth: usize,
+        chevron: Option<IconName>,
         dir: bool,
-        expanded: bool,
         icon: IconName,
         input: &Entity<InputState>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = tokens(cx);
         let escape_input = input.clone();
+        let error = self.inline.as_ref().is_some_and(|inline| inline.error.is_some());
         div()
             .id(id)
-            .relative()
             .flex()
             .items_center()
             .gap(px(5.))
             .w_full()
             .h(ROW_HEIGHT)
-            .pl(px(8. + depth as f32 * INDENT))
+            .pl(px(row_indent(depth, dir)))
             .pr(px(8.))
-            .children(self.render_guides(depth, t))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .w(px(14.))
-                    .text_color(t.muted)
-                    .when(dir, |d| {
-                        let chevron = if expanded { IconName::ChevronDown } else { IconName::ChevronRight };
-                        d.child(Icon::new(chevron).size(px(13.)))
-                    }),
-            )
+            .when(dir, |d| d.child(chevron_slot(chevron, t)))
             .child(Icon::new(icon).flex_none().size(px(14.)).text_color(if dir { t.accent } else { t.muted }))
             .child(
                 div()
+                    .flex()
+                    .items_center()
                     .flex_1()
                     .min_w_0()
+                    .h(px(22.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(if error { t.danger } else { t.accent })
+                    .bg(t.surface)
                     .capture_action(cx.listener(move |this, _: &input::Escape, window, cx| {
                         // While composing, Escape belongs to the input method.
                         if !escape_input.read(cx).is_composing() {
@@ -1098,7 +1243,7 @@ impl FileTree {
                             this.cancel_inline(true, window, cx);
                         }
                     }))
-                    .child(Input::new(input).xsmall()),
+                    .child(Input::new(input).appearance(false).xsmall().px(px(5.)).text_size(px(12.5))),
             )
             .into_any_element()
     }
@@ -1113,35 +1258,27 @@ impl FileTree {
                 let dir = kind == CreateKind::Folder;
                 let icon = if dir { IconName::Folder } else { file_icon(&input.read(cx).value()) };
                 let id = SharedString::from(format!("tree-create-{target_dir}"));
-                self.render_inline_row(id, depth, dir, false, icon, &input, cx)
+                self.render_inline_row(id, depth, None, dir, icon, &input, cx)
             }
-            TreeRow::Loading { dir, depth } => div()
-                .id(SharedString::from(format!("tree-loading-{dir}")))
-                .relative()
+            TreeRow::Loading { dir, depth } => {
+                status_row(format!("tree-loading-{dir}"), depth, t).child("불러오는 중...").into_any_element()
+            }
+            TreeRow::EmptyDir { dir, depth } => {
+                status_row(format!("tree-empty-{dir}"), depth, t).child("비어 있어요").into_any_element()
+            }
+            TreeRow::InputError { depth, message } => div()
+                .id("tree-input-error")
+                .debug_selector(|| "tree-input-error".into())
                 .flex()
                 .items_center()
                 .w_full()
                 .h(ROW_HEIGHT)
-                .pl(px(8. + depth as f32 * INDENT + 19.))
+                // `.code-tree-create-error` starts 24px right of its row.
+                .pl(px(row_indent(depth, true) + 24.))
                 .pr(px(8.))
-                .text_size(px(12.))
-                .text_color(t.muted)
-                .children(self.render_guides(depth, t))
-                .child("불러오는 중…")
-                .into_any_element(),
-            TreeRow::EmptyDir { dir, depth } => div()
-                .id(SharedString::from(format!("tree-empty-{dir}")))
-                .relative()
-                .flex()
-                .items_center()
-                .w_full()
-                .h(ROW_HEIGHT)
-                .pl(px(8. + depth as f32 * INDENT + 19.))
-                .pr(px(8.))
-                .text_size(px(12.))
-                .text_color(t.muted)
-                .children(self.render_guides(depth, t))
-                .child("비어 있어요")
+                .text_size(px(11.5))
+                .text_color(t.danger)
+                .child(div().min_w_0().truncate().child(message))
                 .into_any_element(),
             TreeRow::Entry { path, name, dir, depth, expanded } => {
                 let renaming = match &self.inline {
@@ -1150,14 +1287,16 @@ impl FileTree {
                     }
                     _ => None,
                 };
+                let chevron = if expanded { IconName::ChevronDown } else { IconName::ChevronRight };
                 if let Some(input) = renaming {
                     let icon = if dir {
                         if expanded { IconName::FolderOpen } else { IconName::Folder }
                     } else {
-                        file_icon(&input.read(cx).value())
+                        let value = input.read(cx).value();
+                        file_icon(if value.is_empty() { &path } else { &value })
                     };
                     let id = SharedString::from(format!("tree-rename-{path}"));
-                    return self.render_inline_row(id, depth, dir, expanded, icon, &input, cx);
+                    return self.render_inline_row(id, depth, Some(chevron), dir, icon, &input, cx);
                 }
 
                 let folder = self.folder.clone().unwrap_or_default();
@@ -1193,13 +1332,12 @@ impl FileTree {
                 div()
                     .id(row_id)
                     .debug_selector(move || selector)
-                    .relative()
                     .flex()
                     .items_center()
                     .gap(px(5.))
                     .w_full()
                     .h(ROW_HEIGHT)
-                    .pl(px(8. + depth as f32 * INDENT))
+                    .pl(px(row_indent(depth, dir)))
                     .pr(px(8.))
                     .cursor_pointer()
                     .text_size(px(12.5))
@@ -1207,11 +1345,13 @@ impl FileTree {
                     .when(active, |d| d.bg(t.accent_soft).font_weight(FontWeight::MEDIUM))
                     .when(!active && selected, |d| d.bg(t.hover))
                     .when(cut, |d| d.opacity(0.55))
-                    .hover(|style| style.bg(t.hover))
+                    // The open file keeps its colour under the pointer.
+                    .when(!active, |d| d.hover(|style| style.bg(t.hover)))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| {
                         this.select_row(right_path.clone(), dir, cx);
                     }))
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
                         this.focus(window, cx);
                         if dir {
                             this.toggle_dir(click_path.clone(), cx);
@@ -1249,20 +1389,7 @@ impl FileTree {
                         }
                     })
                     .occlude(true)
-                    .children(self.render_guides(depth, t))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .w(px(14.))
-                            .text_color(t.muted)
-                            .when(dir, |d| {
-                                let chevron = if expanded { IconName::ChevronDown } else { IconName::ChevronRight };
-                                d.child(Icon::new(chevron).size(px(13.)))
-                            }),
-                    )
+                    .when(dir, |d| d.child(chevron_slot(Some(chevron), t)))
                     .child(Icon::new(icon).flex_none().size(px(14.)).text_color(icon_color))
                     .child(div().flex_1().min_w_0().truncate().child(name))
                     .children(mark.map(|mark| {
@@ -1291,32 +1418,56 @@ impl FileTree {
 
     fn header(&self, cx: &mut Context<Self>) -> Div {
         let t = tokens(cx);
-        let btn = |id, icon, name| {
-            icon_button(id, icon, 13., 22., cx)
-                .rounded(px(5.))
-                .cursor_pointer()
-                .named(name)
+        // Nothing can be made in a folder that cannot be read.
+        let broken = self.current_data().is_some_and(|data| data.root_error.is_some());
+        let btn = |id, icon, name, off: bool| {
+            let mut button = icon_button(id, icon, 13., 22., cx).rounded(px(5.)).named(name);
+            if off {
+                button.hovered = None;
+                button.opacity(0.5)
+            } else {
+                button.cursor_pointer()
+            }
         };
-        let new_file = btn("tree-new-file", IconName::FilePlus, "새 파일")
-            .on_click(cx.listener(|this, _, window, cx| this.start_create(CreateKind::File, None, window, cx)));
-        let new_folder = btn("tree-new-folder", IconName::FolderPlus, "새 폴더")
-            .on_click(cx.listener(|this, _, window, cx| this.start_create(CreateKind::Folder, None, window, cx)));
-        let refresh = btn("tree-refresh", IconName::RefreshCw, "새로고침")
+        let new_file = btn("tree-new-file", IconName::FilePlus, "새 파일", broken).when(!broken, |d| {
+            d.on_click(cx.listener(|this, _, window, cx| this.start_create(CreateKind::File, None, window, cx)))
+        });
+        let new_folder = btn("tree-new-folder", IconName::FolderPlus, "새 폴더", broken).when(!broken, |d| {
+            d.on_click(cx.listener(|this, _, window, cx| this.start_create(CreateKind::Folder, None, window, cx)))
+        });
+        let refresh = btn("tree-refresh", IconName::RefreshCw, "새로고침", false)
             .on_click(cx.listener(|this, _, _, cx| this.request_reload(cx)));
-        let collapse = btn("tree-collapse-all", IconName::ChevronsDownUp, "모두 접기")
-            .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx)));
+        let name = self.folder.as_deref().map(|path| base_name(path).to_owned()).unwrap_or("파일".into());
+        let mut title = Trigger::new("folders").min_w_0().h(px(22.)).px(px(6.)).gap(px(3.)).rounded(px(5.));
+        title.hovered = Some((t.hover.into(), t.text.into()));
+        let title = title
+            .flex_shrink(1.)
+            .cursor_pointer()
+            .text_size(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.text_2)
+            .named("폴더 바꾸기")
+            .child(div().min_w_0().truncate().child(name))
+            .child(Icon::new(IconName::ChevronDown).size(px(12.)).flex_none().text_color(t.muted));
+        let title = match self.frame.clone() {
+            Some(frame) => title
+                .dropdown_menu(move |menu, window, cx| folder_menu(&frame, menu.min_w(px(220.)), window, cx))
+                .into_any_element(),
+            None => title.into_any_element(),
+        };
         div()
             .flex()
             .flex_none()
             .items_center()
             .justify_between()
             .h(px(30.))
-            .pl(px(10.))
+            // With the trigger's own padding the name starts 10px in.
+            .pl(px(4.))
             .pr(px(6.))
             .border_b_1()
             .border_color(t.border)
-            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_2).child("익스플로러"))
-            .child(div().flex().flex_none().items_center().gap(px(2.)).child(new_file).child(new_folder).child(refresh).child(collapse))
+            .child(div().flex().flex_1().min_w_0().child(title))
+            .child(div().flex().flex_none().items_center().gap(px(2.)).child(new_file).child(new_folder).child(refresh))
     }
 
     fn body(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1331,7 +1482,7 @@ impl FileTree {
             return status(error.clone(), t.danger);
         }
         if !data.children.contains_key("") {
-            return status("불러오는 중…".into(), t.muted);
+            return status("불러오는 중...".into(), t.muted);
         }
         if self.rows.is_empty() {
             return status("표시할 파일이 없어요.".into(), t.muted);
@@ -1348,6 +1499,31 @@ impl FileTree {
         .py(px(4.))
         .into_any_element()
     }
+}
+
+/// `.code-tree-chev`; empty for a folder that does not exist yet.
+fn chevron_slot(chevron: Option<IconName>, t: Tokens) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(px(14.))
+        .text_color(t.muted)
+        .children(chevron.map(|chevron| Icon::new(chevron).size(px(13.))))
+}
+
+fn status_row(id: String, depth: usize, t: Tokens) -> Stateful<Div> {
+    div()
+        .id(SharedString::from(id))
+        .flex()
+        .items_center()
+        .w_full()
+        .h(ROW_HEIGHT)
+        .pl(px(status_indent(depth)))
+        .pr(px(8.))
+        .text_size(px(12.))
+        .text_color(t.muted)
 }
 
 impl Render for FileTree {
@@ -1408,6 +1584,8 @@ impl Render for FileTree {
             .size_full()
             .min_w_0()
             .min_h_0()
+            // Inside the card's corners: GPUI does not clip children to them.
+            .rounded_b(px(9.))
             .bg(t.sidebar)
             .text_color(t.text)
             .child(header)
@@ -1427,9 +1605,16 @@ impl Render for FileTree {
                             this.move_entry(drag.path.clone(), String::new(), cx);
                         }
                     }))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.focus(window, cx);
+                        this.deselect(cx);
+                    }))
                     .context_menu(move |menu, _, cx| {
                         match tree.upgrade() {
-                            Some(open) => open.read(cx).empty_menu(menu, tree.clone()),
+                            Some(open) => {
+                                open.update(cx, |tree, cx| tree.deselect(cx));
+                                open.read(cx).empty_menu(menu, tree.clone())
+                            }
                             None => menu,
                         }
                     })
@@ -1454,7 +1639,7 @@ mod tests {
         cx.update(bind_keys);
         let mut tree = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| FileTree::new(code.clone(), window, cx));
+            let view = cx.new(|cx| FileTree::new(code.clone(), None, window, cx));
             tree = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -1749,15 +1934,75 @@ mod tests {
         assert_eq!(code.read_with(cx, |c, _| c.front().cloned()), Some(Doc::file("a.txt")));
     }
 
+    fn new_name(tree: &Entity<FileTree>, name: &str, cx: &mut VisualTestContext) -> Entity<InputState> {
+        tree.update_in(cx, |tree, window, cx| tree.start_create(CreateKind::File, Some(String::new()), window, cx));
+        cx.run_until_parked();
+        let input = tree.read_with(cx, |tree, _| tree.inline.as_ref().unwrap().input.clone());
+        input.update_in(cx, |input, window, cx| input.replace_text_in_range(None, name, window, cx));
+        cx.run_until_parked();
+        input
+    }
+
+    #[gpui::test]
+    fn a_refused_name_says_why_under_the_input_and_leaving_it_takes_a_good_one(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("tree-inline", &[("taken.txt", "1")]);
+        let code = code_on(&folder, cx);
+        let (tree, cx) = mount(code, cx);
+        // Without an active window nothing is focused or blurred.
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        let error = |cx: &mut VisualTestContext| {
+            tree.read_with(cx, |tree, _| tree.inline.as_ref().and_then(|inline| inline.error.clone()))
+        };
+
+        let input = new_name(&tree, "taken.txt", cx);
+        input.update(cx, |_, cx| cx.emit(InputEvent::PressEnter { secondary: false, shift: false }));
+        cx.run_until_parked();
+        assert!(error(cx).is_some(), "the disk refused it");
+        assert!(cx.debug_bounds("tree-input-error").is_some());
+
+        input.update_in(cx, |input, window, cx| input.set_value("a/../b", window, cx));
+        input.update(cx, |_, cx| cx.emit(InputEvent::Change));
+        cx.run_until_parked();
+        assert_eq!(error(cx), None, "typing clears it");
+        input.update(cx, |_, cx| cx.emit(InputEvent::PressEnter { secondary: false, shift: false }));
+        cx.run_until_parked();
+        assert_eq!(error(cx).as_deref(), Some("'.'이나 '..'은 사용할 수 없어요."));
+        tree.update_in(cx, |tree, window, cx| tree.cancel_inline(true, window, cx));
+        cx.run_until_parked();
+
+        new_name(&tree, "left.txt", cx);
+        tree.update_in(cx, |tree, window, cx| tree.focus(window, cx));
+        cx.run_until_parked();
+        assert!(folder.0.join("left.txt").is_file());
+        assert!(tree.read_with(cx, |tree, _| tree.inline.is_none()));
+    }
+
+    #[gpui::test]
+    fn duplicating_from_the_menu_and_deselecting(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("tree-duplicate", &[("a.txt", "1")]);
+        let code = code_on(&folder, cx);
+        let (tree, cx) = mount(code, cx);
+
+        tree.update(cx, |tree, cx| tree.duplicate(SelectedEntry { path: "a.txt".into(), dir: false }, cx));
+        cx.run_until_parked();
+        assert!(folder.0.join("a copy.txt").is_file());
+        assert_eq!(
+            tree.read_with(cx, |t, _| t.selected_entry()),
+            Some(SelectedEntry { path: "a copy.txt".into(), dir: false })
+        );
+        tree.update(cx, |tree, cx| tree.deselect(cx));
+        assert_eq!(tree.read_with(cx, |t, _| t.selected_entry()), None);
+    }
+
     #[test]
     fn every_tree_icon_is_bundled() {
         for icon in [
             IconName::ChevronDown,
             IconName::ChevronRight,
-            IconName::ChevronsDownUp,
             IconName::File,
             IconName::FileBraces,
-            IconName::FileCode,
+            IconName::FileCodeCorner,
             IconName::FilePlus,
             IconName::FileText,
             IconName::Folder,

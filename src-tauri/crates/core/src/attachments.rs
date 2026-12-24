@@ -114,7 +114,12 @@ pub fn prompt_blocks(text: &str, paths: &[String], caps: &Value) -> Result<Vec<V
 /// `.baton/attachments`, so it can be attached by path like any other file.
 pub fn save_attachment(workspace: String, name: String, data: String) -> Result<String, String> {
     let bytes = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()).map_err(|e| e.to_string())?;
-    let dir = crate::history::baton_subdir(Path::new(&workspace), "attachments")?;
+    save_attachment_bytes(&workspace, &name, &bytes)
+}
+
+/// Like [`save_attachment`], for a front end that has the image itself.
+pub fn save_attachment_bytes(workspace: &str, name: &str, bytes: &[u8]) -> Result<String, String> {
+    let dir = crate::history::baton_subdir(Path::new(workspace), "attachments")?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())

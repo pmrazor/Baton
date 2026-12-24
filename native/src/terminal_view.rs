@@ -22,7 +22,7 @@ use crate::{
 
 const MAC: bool = cfg!(target_os = "macos");
 /// Around the grid.
-const PADDING: Point<Pixels> = point(px(8.), px(4.));
+const PADDING: Edges<Pixels> = Edges { top: px(12.), right: px(8.), bottom: px(10.), left: px(20.) };
 const BLINK: Duration = Duration::from_millis(530);
 const AUTOSCROLL: Duration = Duration::from_millis(50);
 const MIN_THUMB: Pixels = px(24.);
@@ -186,9 +186,9 @@ impl Layout {
     fn new(bounds: Bounds<Pixels>, metrics: &Metrics, window: &Window) -> Option<Self> {
         let cell = metrics.cell;
         let count = |space: Pixels, cell: Pixels| (f32::from(space) / f32::from(cell) + 0.001).floor().max(0.) as u16;
-        let cols = count(bounds.size.width - PADDING.x * 2., cell.width);
-        let rows = count(bounds.size.height - PADDING.y * 2., cell.height);
-        let origin = window.pixel_snap_point(bounds.origin + PADDING);
+        let cols = count(bounds.size.width - PADDING.left - PADDING.right, cell.width);
+        let rows = count(bounds.size.height - PADDING.top - PADDING.bottom, cell.height);
+        let origin = window.pixel_snap_point(bounds.origin + point(PADDING.left, PADDING.top));
         (cols >= 2 && rows >= 1).then_some(Self { bounds, origin, cell, cols, rows })
     }
 
@@ -236,7 +236,7 @@ impl Layout {
     }
 
     fn on_thumb_track(&self, at: Point<Pixels>) -> bool {
-        self.bounds.contains(&at) && at.x >= self.bounds.right() - PADDING.x
+        self.bounds.contains(&at) && at.x >= self.bounds.right() - PADDING.right
     }
 }
 
@@ -1193,7 +1193,8 @@ mod tests {
         let (view, cx) = open("", cx);
         let size_now = |cx: &mut VisualTestContext| view.read_with(cx, |view, cx| view.terminal.read(cx).emulator.size());
         let cell = view.read_with(cx, |view, _| view.layout.unwrap().cell);
-        let window = |cols: f32, rows: f32| size(cell.width * cols + PADDING.x * 2., cell.height * rows + PADDING.y * 2.);
+        let (width, height) = (PADDING.left + PADDING.right, PADDING.top + PADDING.bottom);
+        let window = |cols: f32, rows: f32| size(cell.width * cols + width, cell.height * rows + height);
         cx.simulate_resize(window(50.5, 20.9));
         cx.run_until_parked();
         assert_eq!(size_now(cx), (50, 20));

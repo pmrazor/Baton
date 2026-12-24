@@ -1,4 +1,4 @@
-//! One conversation: transcript, pending cards, composer.
+//! One conversation: banners, transcript, pending cards; what is below them is the [`Composer`].
 
 use std::{
     collections::HashMap,
@@ -8,34 +8,35 @@ use std::{
 
 use baton_model::{
     Attachment, Changes, ChatItem, ItemChange, NoticeTone, PlanEntry, Session, TaskInfo, Turn, group_turns,
-    regroup_from,
+    regroup_from, session_key,
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    ActiveTheme as _, Icon, Sizable as _,
     clipboard::Clipboard,
     h_flex,
-    input::{Escape, InputEvent, Textarea, TextareaState},
+    input::Escape,
     message_scroller::{MessageScroller, MessageScrollerState},
-    text::{TextView, TextViewState},
+    spinner::Spinner,
+    text::{TextView, TextViewState, TextViewStyle},
     v_flex,
 };
+use gpui_kit_assets::IconName;
 
 use crate::{
     chat_banners::ChatBanners,
     chat_rows::{Row, difference, tasks_by_turn, turn_rows},
+    chat_tool::{Details, ToolHost, chevron, details, duration_label, first_line, has_details, tool_row},
     code::Doc,
-    chat_tool::{Block, Details, Mark, details, duration_label, has_details, is_last_level, status_label},
+    composer::{Composer, DROP_AREA, Sent},
     pending::PendingCards,
-    pickers::ComposerPickers,
     store::{Store, StoreEvent},
     task_card::{CardEvent, TaskCard},
-    team_picker::TeamPicker,
+    theme::tokens,
 };
 
-/// Width of the text column, as in the desktop app.
-const COLUMN: f32 = 820.;
+/// Width of the text column, matching Pro mode's `820px - 2 * 28px` padding.
+pub const COLUMN: f32 = 764.;
 
 /// Parsed markdown of one item. Kept once made: a text view parses more than 4 KB in the background, so
 /// building it on scroll would show an empty row first.
@@ -45,10 +46,69 @@ struct Markdown {
     len: usize,
 }
 
-/// A changed file of a task was clicked.
+/// A file of a task or tool call was clicked.
 pub struct OpenDiff(pub Doc);
 
 impl EventEmitter<OpenDiff> for ChatPane {}
+
+/// Spins the atom icon and ticks the elapsed time on its own so the transcript doesn't redraw with it.
+struct RunningHead {
+    started: Option<u64>,
+    _timer: Option<Task<()>>,
+}
+
+impl RunningHead {
+    fn new(started: Option<u64>, cx: &mut Context<Self>) -> Self {
+        let _timer = started.map(|started| {
+            cx.spawn(async move |this, cx| {
+                loop {
+                    let wait = if now_ms().saturating_sub(started) < 60_000 {
+                        Duration::from_millis(100)
+                    } else {
+                        Duration::from_secs(1)
+                    };
+                    cx.background_executor().timer(wait).await;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        return;
+                    }
+                }
+            })
+        });
+        Self { started, _timer }
+    }
+}
+
+impl Render for RunningHead {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        let label = match self.started {
+            Some(started) => format!("작업 중 · {}", duration_label(now_ms().saturating_sub(started))),
+            None => "작업 중".into(),
+        };
+        h_flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                Icon::new(IconName::Atom)
+                    .size(px(15.))
+                    .flex_none()
+                    .text_color(t.accent)
+                    .with_animation(
+                        "running-atom",
+                        Animation::new(Duration::from_millis(2400))
+                            .repeat()
+                            .with_easing(linear)
+                            .with_max_fps(30.),
+                        |icon, delta| icon.transform(Transformation::rotate(percentage(delta))),
+                    ),
+            )
+            .child(div().flex_none().child(label))
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
 
 pub struct ChatPane {
     store: Entity<Store>,
@@ -58,7 +118,7 @@ pub struct ChatPane {
     /// How many items `turns` covers.
     items: usize,
     running: bool,
-    /// Answers, and process notes that were on screen, by item.
+    /// Answers, process notes, briefs and compaction summaries that were on screen, by item.
     texts: HashMap<usize, Markdown>,
     /// What the user opened or closed: processes by turn key; steps, thoughts and summaries by item.
     open_turns: HashMap<String, bool>,
@@ -71,47 +131,47 @@ pub struct ChatPane {
     turn_tasks: Vec<Vec<String>>,
     cards: HashMap<String, (Entity<TaskCard>, Subscription)>,
     scroller: Entity<MessageScrollerState>,
-    composer: Entity<TextareaState>,
+    composer: Entity<Composer>,
     /// The Escape being handled belongs to the input method.
     escape_composing: bool,
     pending: Entity<PendingCards>,
+    pending_count: usize,
+    pending_sub: Subscription,
     banners: Entity<ChatBanners>,
-    team_picker: Entity<TeamPicker>,
-    pickers: Entity<ComposerPickers>,
-    /// Redraws the elapsed time while the agent works.
-    clock: Option<Task<()>>,
+    /// Present only while the agent works; owns the icon animation and elapsed-time timer.
+    running_head: Option<Entity<RunningHead>>,
     _subscriptions: [Subscription; 2],
 }
 
 impl ChatPane {
     pub fn new(store: Entity<Store>, key: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let composer = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 8)
-                .submit_on_enter(true)
-                .placeholder("에이전트에게 메시지 보내기")
-        });
-        let typed = cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
-            // With `submit_on_enter`, Shift+Enter has already inserted its newline.
-            InputEvent::PressEnter { shift: false, .. } => this.submit(window, cx),
-            InputEvent::Change => cx.notify(),
-            _ => {}
+        let composer = cx.new(|cx| Composer::new(store.clone(), key.clone(), window, cx));
+        let sent = cx.subscribe(&composer, |this, _, _: &Sent, cx| {
+            this.scroller.update(cx, |scroller, cx| scroller.scroll_to_end(cx));
         });
         let changed = cx.subscribe_in(&store, window, |this, _, event, window, cx| {
             let StoreEvent::Changed(changes) = event;
+            if !changes.beyond_logs() {
+                return;
+            }
             this.follow_key(window, cx);
             let items = changes.sessions.get(&this.key).map_or(ItemChange::None, |change| change.items);
             this.update_items(items, cx);
             if this.touches_tasks(changes, cx) {
                 this.update_tasks(cx);
             }
+            if changes.permissions_changed || changes.elicitations_changed {
+                this.update_pending(cx);
+            }
             cx.notify();
         });
+        let pending = cx.new(|cx| PendingCards::new(store.clone(), key.clone(), window, cx));
+        let pending_sub = Self::observe_pending(&pending, cx);
         let mut this = Self {
-            pending: cx.new(|cx| PendingCards::new(store.clone(), key.clone(), window, cx)),
+            pending,
+            pending_count: 0,
+            pending_sub,
             banners: cx.new(|cx| ChatBanners::new(store.clone(), key.clone(), window, cx)),
-            team_picker: cx.new(|cx| TeamPicker::new(store.clone(), key.clone(), window, cx)),
-            pickers: cx.new(|cx| ComposerPickers::new(store.clone(), key.clone(), window, cx)),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             store,
             key,
@@ -128,10 +188,11 @@ impl ChatPane {
             cards: HashMap::new(),
             composer,
             escape_composing: false,
-            clock: None,
-            _subscriptions: [typed, changed],
+            running_head: None,
+            _subscriptions: [sent, changed],
         };
         this.update_items(ItemChange::None, cx);
+        this.update_pending(cx);
         this
     }
 
@@ -141,20 +202,76 @@ impl ChatPane {
 
     // ---- following the store ----
 
-    /// The conversation may go on under a new key; what was typed stays.
+    /// The conversation may go on under a new key. The composer follows by itself.
     fn follow_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.store.read(cx).current_key(&self.key);
         if key != self.key {
             let key = key.to_owned();
             self.pending = cx.new(|cx| PendingCards::new(self.store.clone(), key.clone(), window, cx));
+            self.pending_sub = Self::observe_pending(&self.pending, cx);
+            self.pending_count = 0;
             self.banners = cx.new(|cx| ChatBanners::new(self.store.clone(), key.clone(), window, cx));
-            self.team_picker = cx.new(|cx| TeamPicker::new(self.store.clone(), key.clone(), window, cx));
-            self.pickers = cx.new(|cx| ComposerPickers::new(self.store.clone(), key.clone(), window, cx));
             self.key = key;
             // The cards act for the conversation they were made for.
             self.cards.clear();
             self.turn_tasks.clear();
             self.update_tasks(cx);
+            self.update_pending(cx);
+        }
+    }
+
+    fn observe_pending(pending: &Entity<PendingCards>, cx: &mut Context<Self>) -> Subscription {
+        cx.observe(pending, |this, _, cx| {
+            if let Some(row) = this.rows.iter().position(|&row| row == Row::Pending) {
+                this.remeasure(row, cx);
+            }
+        })
+    }
+
+    /// `(total, has_blocking)` requests belonging to this conversation. Late questions don't block.
+    fn pending_counts(&self, cx: &App) -> (usize, bool) {
+        let state = &self.store.read(cx).state;
+        let here = |agent: &str, session: &str| session_key(agent, session) == self.key;
+        let perms = state.permissions.iter().filter(|p| here(&p.agent_id, &p.session_id)).count();
+        let (mut q_count, mut q_blocking) = (0, false);
+        for q in state.elicitations.iter().filter(|q| here(&q.agent_id, &q.session_id)) {
+            q_count += 1;
+            q_blocking |= !q.late;
+        }
+        (perms + q_count, perms > 0 || q_blocking)
+    }
+
+    fn update_pending(&mut self, cx: &mut Context<Self>) {
+        let (count, _) = self.pending_counts(cx);
+        let prev = self.pending_count;
+        self.pending_count = count;
+        let first = if self.running { self.turns.len().saturating_sub(1) } else { self.turns.len() };
+        self.sync_rows(first, cx);
+        if count > 0
+            && prev > 0
+            && let Some(row) = self.rows.iter().position(|&row| row == Row::Pending)
+        {
+            self.remeasure(row, cx);
+        }
+        if count > prev {
+            self.scroller.update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+        }
+    }
+
+    fn sync_running_head(&mut self, cx: &mut Context<Self>) {
+        if !self.running {
+            self.running_head = None;
+            return;
+        }
+        let started = self.turns.last().and_then(|turn| {
+            let session = self.session(cx)?;
+            match turn.user_item(&session.items) {
+                Some(ChatItem::User { started_at, .. } | ChatItem::Brief { started_at, .. }) => *started_at,
+                _ => None,
+            }
+        });
+        if self.running_head.as_ref().is_none_or(|head| head.read(cx).started != started) {
+            self.running_head = Some(cx.new(|cx| RunningHead::new(started, cx)));
         }
     }
 
@@ -190,19 +307,8 @@ impl ChatPane {
         for ix in self.turns[first_turn..].iter().filter_map(|turn| turn.answer).collect::<Vec<_>>() {
             self.text(ix, cx);
         }
-        if running != self.running {
-            self.running = running;
-            self.clock = running.then(|| {
-                cx.spawn(async move |this, cx| {
-                    loop {
-                        cx.background_executor().timer(Duration::from_secs(1)).await;
-                        if this.update(cx, |_, cx| cx.notify()).is_err() {
-                            return;
-                        }
-                    }
-                })
-            });
-        }
+        self.running = running;
+        self.sync_running_head(cx);
         let regrouped = self.group_tasks(cx).unwrap_or(first_turn);
         self.sync_rows(first_turn.min(regrouped), cx);
     }
@@ -270,10 +376,17 @@ impl ChatPane {
         first
     }
 
+    fn item_markdown(item: &ChatItem) -> Option<&str> {
+        match item {
+            ChatItem::Compaction { summary, .. } => Some(summary.as_str()),
+            other => other.text(),
+        }
+    }
+
     /// Hands what an item's text gained to its parsed markdown.
     fn sync_text(&mut self, ix: usize, cx: &mut Context<Self>) {
         let store = self.store.clone();
-        let text = store.read(cx).state.session(&self.key).and_then(|s| s.items.get(ix)?.text());
+        let text = store.read(cx).state.session(&self.key).and_then(|s| Self::item_markdown(s.items.get(ix)?));
         let (Some(text), Some(parsed)) = (text, self.texts.get_mut(&ix)) else { return };
         // Agents only ever append to a text.
         let added = text.get(parsed.len..).unwrap_or_default().to_owned();
@@ -286,7 +399,7 @@ impl ChatPane {
     /// The parsed markdown of an item, made the first time.
     fn text(&mut self, ix: usize, cx: &mut Context<Self>) -> Option<Entity<TextViewState>> {
         if !self.texts.contains_key(&ix) {
-            let text = self.session(cx)?.items.get(ix)?.text()?.to_owned();
+            let text = Self::item_markdown(self.session(cx)?.items.get(ix)?)?.to_owned();
             let state = cx.new(|cx| TextViewState::markdown(&text, cx));
             self.texts.insert(ix, Markdown { state, len: text.len() });
         }
@@ -307,9 +420,16 @@ impl ChatPane {
         let start = self.rows.partition_point(|row| row.turn() < first_turn);
         let turns = self.turns.iter().enumerate().skip(first_turn);
         let has_tasks = |ix: usize| self.turn_tasks.get(ix).is_some_and(|ids| !ids.is_empty());
-        let new: Vec<Row> = turns
-            .flat_map(|(ix, turn)| turn_rows(ix, turn, self.is_running(ix), self.is_open(ix), has_tasks(ix)))
+        let (pending_count, blocking) = self.pending_counts(cx);
+        let mut new: Vec<Row> = turns
+            .flat_map(|(ix, turn)| {
+                let running = self.is_running(ix);
+                turn_rows(ix, turn, running, self.is_open(ix), has_tasks(ix), running && blocking)
+            })
             .collect();
+        if pending_count > 0 {
+            new.push(Row::Pending);
+        }
         let Some((old, new_part)) = difference(&self.rows[start..], &new) else { return };
         let (old, count) = (start + old.start..start + old.end, new_part.len());
         self.rows.splice(old.clone(), new[new_part].iter().copied());
@@ -323,21 +443,6 @@ impl ChatPane {
         self.sync_rows(turn, cx);
     }
 
-    fn toggle_item(&mut self, row: usize, item: usize, open: bool, cx: &mut Context<Self>) {
-        self.open_items.insert(item, open);
-        if !open {
-            self.details.remove(&item);
-            self.levels.remove(&item);
-        }
-        self.remeasure(row, cx);
-    }
-
-    fn show_more(&mut self, row: usize, item: usize, cx: &mut Context<Self>) {
-        *self.levels.entry(item).or_default() += 1;
-        self.details.remove(&item);
-        self.remeasure(row, cx);
-    }
-
     fn remeasure(&mut self, row: usize, cx: &mut Context<Self>) {
         self.scroller.update(cx, |scroller, cx| scroller.remeasure_items(row..row + 1, cx));
         cx.notify();
@@ -345,37 +450,14 @@ impl ChatPane {
 
     // ---- composer ----
 
-    /// Whether a message would go anywhere. While the agent connects it is queued.
-    fn can_send(&self, cx: &App) -> bool {
-        let ready = |s: &Session| s.attach_error.is_none() && !Store::is_read_only(s);
-        self.store.read(cx).is_online() && self.session(cx).is_some_and(ready)
-    }
-
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // The input method gets Enter first; if it still holds marked text, Enter belongs to it.
-        let text = self.composer.update(cx, |composer, cx| {
-            let composing = composer.marked_text_range(window, cx).is_some();
-            (!composing).then(|| composer.value().trim().to_owned())
-        });
-        let Some(text) = text.filter(|t| !t.is_empty() && self.can_send(cx)) else { return };
-        self.composer.update(cx, |composer, cx| composer.set_value("", window, cx));
-        self.scroller.update(cx, |scroller, cx| scroller.scroll_to_end(cx));
-        self.store.update(cx, |store, cx| store.send(&self.key, text, vec![], cx));
-        cx.notify();
-    }
-
-    fn cancel(&mut self, cx: &mut Context<Self>) {
-        self.store.update(cx, |store, cx| store.cancel(&self.key, cx));
-    }
-
     /// Runs before the input, which commits marked text on Escape.
     fn before_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
-        self.escape_composing = self.composer.update(cx, |c, cx| c.marked_text_range(window, cx).is_some());
+        self.escape_composing = self.composer.update(cx, |composer, cx| composer.is_composing(window, cx));
     }
 
     fn on_escape(&mut self, _: &Escape, _: &mut Window, cx: &mut Context<Self>) {
         if self.running && !self.escape_composing {
-            self.cancel(cx);
+            self.store.update(cx, |store, cx| store.cancel(&self.key, cx));
         } else {
             cx.propagate();
         }
@@ -404,31 +486,52 @@ impl ChatPane {
             let text = match row {
                 Row::Answer(t) => self.turns[t].answer.and_then(|ix| self.text(ix, cx)),
                 Row::Step(_, ix) if self.is_note(ix, cx) => self.text(ix, cx),
+                Row::User(t) if self.is_brief(self.turns[t].start, cx) => self.text(self.turns[t].start, cx),
+                Row::Marker(_, ix) if self.open_items.get(&ix) == Some(&true) => self.text(ix, cx),
                 _ => None,
             };
+            let t_tok = tokens(cx);
             let Some(session) = store.read(cx).state.session(&self.key) else { return Empty.into_any_element() };
             match row {
-                Row::User(t) => session.items.get(self.turns[t].start).map(|item| self.render_user(item, cx)),
-                Row::Marker(_, ix) => session.items.get(ix).map(|item| self.render_marker(row_ix, ix, item, cx)),
+                Row::User(t) => {
+                    let ix = self.turns[t].start;
+                    session.items.get(ix).map(|item| self.render_user(ix, item, text, cx))
+                }
+                Row::Marker(_, ix) => session.items.get(ix).map(|item| self.render_marker(row_ix, ix, item, text, cx)),
                 Row::ProcessHead(t) => Some(self.render_process_head(t, session, cx)),
                 Row::Step(t, ix) => session.items.get(ix).map(|item| {
                     let live = self.is_running(t) && self.turns[t].answer.is_none() && self.turns[t].process.last() == Some(&ix);
+                    let cwd = session.cwd.clone();
                     let step = match text {
-                        Some(text) => markdown(TextView::new(&text)).text_size(px(13.5)).into_any_element(),
-                        None => self.render_step(row_ix, ix, item, live, cx),
+                        Some(text) => markdown(TextView::new(&text), px(13.5), cx).text_color(t_tok.text_2).into_any_element(),
+                        None => self.render_step(row_ix, ix, item, live, &cwd, cx),
                     };
-                    let line = div().ml_2().pl_4().border_l_2().border_color(cx.theme().border);
-                    line.child(step).into_any_element()
+                    let prev_is_step = row_ix > 0 && matches!(self.rows.get(row_ix - 1), Some(Row::Step(pt, _)) if *pt == t);
+                    let next_is_step = matches!(self.rows.get(row_ix + 1), Some(Row::Step(nt, _)) if *nt == t);
+                    div()
+                        .when(!prev_is_step, |d| d.mt(px(6.)))
+                        .when(!next_is_step, |d| d.mb(px(2.)))
+                        .ml(px(7.))
+                        .pl(px(16.))
+                        .border_l_2()
+                        .border_color(t_tok.border)
+                        .when(prev_is_step, |d| d.pt(px(6.)))
+                        .child(step)
+                        .into_any_element()
                 }),
-                Row::Tasks(t) => {
-                    let card = self.cards.get(&self.turns[t].key);
-                    card.map(|(card, _)| div().py_2().child(card.clone()).into_any_element())
-                }
-                Row::Answer(t) => text.map(|text| self.render_answer(t, &text, session, cx)),
+                Row::Tasks(t) => self.cards.get(&self.turns[t].key).map(|(card, _)| card.clone().into_any_element()),
+                Row::Answer(t) => text.map(|text| self.render_answer(t, &text, cx)),
                 Row::Notice(_, ix) => session.items.get(ix).map(|item| self.render_notice(ix, item, cx)),
+                Row::Typing(_) => Some(div().text_size(px(13.)).text_color(t_tok.muted).child("응답 중…").into_any_element()),
+                Row::Pending => Some(self.pending.clone().into_any_element()),
             }
         };
-        let column = div().w_full().max_w(px(COLUMN)).children(element);
+        let is_step = matches!(row, Row::Step(..));
+        let column = div()
+            .w_full()
+            .max_w(px(COLUMN))
+            .when(row_ix > 0 && !is_step, |d| d.pt(px(14.)))
+            .children(element);
         h_flex().w_full().justify_center().child(column).into_any_element()
     }
 
@@ -437,367 +540,395 @@ impl ChatPane {
         self.session(cx).is_some_and(|s| matches!(s.items.get(ix), Some(ChatItem::Assistant { .. })))
     }
 
-    fn render_user(&self, item: &ChatItem, cx: &App) -> AnyElement {
-        let theme = cx.theme();
-        let (label, text, files): (_, _, &[Attachment]) = match item {
-            ChatItem::User { text, tag, attachments, .. } => (tag.as_ref(), text, attachments),
-            ChatItem::Brief { text, label, attachments, .. } => (Some(label), text, attachments),
-            _ => return Empty.into_any_element(),
-        };
-        let small = |text: String| div().text_size(px(12.)).text_color(theme.muted_foreground).child(text);
-        let bubble = div()
-            .max_w(relative(0.78))
-            .px_4()
-            .py(px(10.))
-            .rounded(px(20.))
-            .bg(theme.secondary)
-            .text_size(px(15.))
-            .child(text.clone());
+    fn is_brief(&self, ix: usize, cx: &App) -> bool {
+        self.session(cx).is_some_and(|s| matches!(s.items.get(ix), Some(ChatItem::Brief { .. })))
+    }
+
+    fn render_user(&self, ix: usize, item: &ChatItem, brief_text: Option<Entity<TextViewState>>, cx: &App) -> AnyElement {
+        let t = tokens(cx);
         let file = |a: &Attachment| {
+            let icon = if a.video == Some(true) {
+                IconName::Film
+            } else if a.image {
+                IconName::Image
+            } else {
+                IconName::FileText
+            };
             h_flex()
-                .max_w_full()
-                .gap_1()
-                .px_2()
-                .py_1()
+                .items_center()
+                .max_w(px(240.))
+                .gap(px(5.))
+                .pl(px(8.))
+                .pr(px(6.))
+                .py(px(3.))
+                .border_1()
+                .border_color(t.border)
                 .rounded(px(8.))
-                .bg(theme.muted)
-                .text_size(px(12.))
-                .text_color(theme.muted_foreground)
-                .child(Icon::new(IconName::File).size(px(13.)))
+                .bg(t.surface_2)
+                .text_size(px(12.5))
+                .text_color(t.text_2)
+                .child(Icon::new(icon).size(px(13.)).flex_none())
                 .child(div().min_w_0().truncate().child(a.name.clone()))
         };
-        v_flex()
-            .items_end()
-            .gap_1()
-            .pt_6()
-            .pb_3()
-            .children(label.map(|l| small(l.clone())))
-            .when(!text.is_empty(), |d| d.child(bubble))
-            .when(!files.is_empty(), |d| d.child(h_flex().flex_wrap().justify_end().gap_1().children(files.iter().map(file))))
-            .into_any_element()
-    }
-
-    fn render_marker(&self, row: usize, ix: usize, item: &ChatItem, cx: &Context<Self>) -> AnyElement {
-        let ChatItem::Compaction { status, summary, error, .. } = item else { return Empty.into_any_element() };
-        let label = match (status.as_str(), error) {
-            ("in_progress", _) => "대화가 길어져서 앞부분을 요약하고 있어요".into(),
-            ("completed", _) => "대화가 길어져서 앞부분을 요약했어요".into(),
-            ("cancelled", _) => "요약을 중단했어요".into(),
-            (_, Some(error)) => format!("앞부분을 요약하지 못했어요: {error}"),
-            _ => "앞부분을 요약하지 못했어요".into(),
-        };
-        let open = self.open_items.get(&ix) == Some(&true);
-        let muted = cx.theme().muted_foreground;
-        let head = h_flex().id(("marker", ix)).gap_1().py_1().text_size(px(13.)).text_color(muted).child(label);
-        let head = match summary.trim() {
-            "" => head,
-            _ => head
-                .cursor_pointer()
-                .child(chevron(open))
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_item(row, ix, !open, cx))),
-        };
-        v_flex()
-            .child(head)
-            .when(open, |d| d.child(markdown(TextView::markdown(("summary", ix), summary.clone())).text_size(px(13.5))))
-            .into_any_element()
-    }
-
-    fn render_process_head(&self, t: usize, session: &Session, cx: &Context<Self>) -> AnyElement {
-        let turn = &self.turns[t];
-        let (running, open) = (self.is_running(t), self.is_open(t));
-        let (started, took) = match turn.user_item(&session.items) {
-            Some(ChatItem::User { started_at, duration_ms, .. } | ChatItem::Brief { started_at, duration_ms, .. }) => {
-                (*started_at, *duration_ms)
-            }
-            _ => (None, None),
-        };
-        let label = if running {
-            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-            match started.map(|started| now.saturating_sub(started) / 1000) {
-                Some(seconds @ 0..60) => format!("작업 중 · {seconds}초"),
-                Some(seconds) => format!("작업 중 · {}분 {}초", seconds / 60, seconds % 60),
-                None => "작업 중".into(),
-            }
-        } else {
-            // The duration is under the answer, if there is one.
-            let took = took.filter(|_| turn.answer.is_none()).map(|ms| format!(" · {}", duration_label(ms)));
-            format!("작업 과정 · {}단계{}", turn.process.len(), took.unwrap_or_default())
-        };
-        // Closed while running: still tell what the agent is doing.
-        let current = turn.process.last().filter(|_| running && !open && turn.answer.is_none());
-        let current = current.and_then(|&ix| session.items.get(ix)).map(step_title);
-        let theme = cx.theme();
-        let head = h_flex()
-            .id(("process", t))
-            .gap_2()
-            .py_1()
-            .text_color(theme.muted_foreground)
-            .child(div().flex_none().child(label))
-            .children(current.map(|title| div().min_w_0().truncate().child(title)));
-        if turn.process.is_empty() {
-            return head.into_any_element();
-        }
-        head.hover(|s| s.text_color(theme.foreground))
-            .cursor_pointer()
-            .child(chevron(open))
-            .on_click(cx.listener(move |this, _, _, cx| this.toggle_process(t, cx)))
-            .into_any_element()
-    }
-
-    /// `live`: the agent is on this step right now.
-    fn render_step(&mut self, row: usize, ix: usize, item: &ChatItem, live: bool, cx: &Context<Self>) -> AnyElement {
-        let (muted, danger) = (cx.theme().muted_foreground, cx.theme().danger);
-        let open = self.open_items.get(&ix).copied();
-        let line = || h_flex().id(("step", ix)).gap_2().py_1().text_size(px(13.)).text_color(muted);
         match item {
-            ChatItem::Tool { title, status, .. } => {
-                let (open, more) = (open == Some(true), has_details(item));
-                let failed = status == "failed";
-                let head = line()
-                    .child(div().flex_1().min_w_0().truncate().child(first_line(title)))
-                    .child(div().flex_none().when(failed, |d| d.text_color(danger)).child(status_label(status)));
-                if !more {
-                    return head.into_any_element();
-                }
-                let head = head
-                    .cursor_pointer()
-                    .child(chevron(open))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_item(row, ix, !open, cx)));
-                if !open {
-                    return head.into_any_element();
-                }
-                let level = self.levels.get(&ix).copied().unwrap_or_default();
-                let shown = self.details.entry(ix).or_insert_with(|| Rc::new(details(item, level))).clone();
-                v_flex().child(head).child(self.render_details(row, ix, level, &shown, cx)).into_any_element()
-            }
-            ChatItem::Thought { text, .. } => {
-                let open = open.unwrap_or(live);
-                let text = text.trim();
-                let label = if live { "생각하고 있어요" } else { "생각" };
-                let head = line()
-                    .cursor_pointer()
-                    .child(div().flex_none().child(label))
-                    .when(!open, |d| d.child(div().flex_1().min_w_0().truncate().child(first_line(text))))
-                    .child(chevron(open))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_item(row, ix, !open, cx)));
-                let body = || div().pb_1().text_size(px(13.)).text_color(muted).child(text.to_owned());
-                v_flex().child(head).when(open, |d| d.child(body())).into_any_element()
-            }
-            ChatItem::Plan { entries, .. } => {
-                let done = entries.iter().filter(|e| e.status == "completed").count();
-                let entry = |e: &PlanEntry| {
-                    let mark = match e.status.as_str() {
-                        "completed" => "✓",
-                        "in_progress" => "›",
-                        _ => "·",
-                    };
-                    let text = div().flex_1().min_w_0().child(e.content.clone());
-                    h_flex().items_start().gap_2().child(div().w(px(10.)).child(mark)).child(text)
-                };
+            ChatItem::Brief { label, attachments, .. } => v_flex()
+                .w_full()
+                .px(px(14.))
+                .py(px(12.))
+                .rounded(px(14.))
+                .border_1()
+                .border_color(t.brand)
+                .bg(t.brand_soft)
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .mb(px(4.))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.brand)
+                        .child(Icon::new(IconName::Workflow).size(px(14.)))
+                        .child(label.clone()),
+                )
+                .children(brief_text.map(|md| markdown(TextView::new(&md), px(14.5), cx)))
+                .when(!attachments.is_empty(), |d| {
+                    d.child(h_flex().flex_wrap().justify_start().gap(px(6.)).mt(px(8.)).children(attachments.iter().map(file)))
+                })
+                .into_any_element(),
+            ChatItem::User { text, tag, attachments, .. } => {
+                let group = SharedString::from(format!("user-{ix}"));
+                let bubble = div()
+                    .max_w(relative(0.78))
+                    .px(px(16.))
+                    .py(px(10.))
+                    .rounded(px(20.))
+                    .bg(t.surface_2)
+                    .text_size(px(15.))
+                    .line_height(relative(1.6))
+                    .text_color(t.text)
+                    .child(text.clone());
                 v_flex()
-                    .py_1()
-                    .text_size(px(13.))
-                    .text_color(muted)
-                    .child(format!("계획 {done}/{}", entries.len()))
-                    .children(entries.iter().map(entry))
+                    .w_full()
+                    .items_end()
+                    .gap(px(4.))
+                    .group(group.clone())
+                    .children(tag.as_ref().map(|tag| div().text_size(px(12.)).text_color(t.muted).child(tag.clone())))
+                    .when(!text.is_empty(), |d| d.child(bubble))
+                    .when(!attachments.is_empty(), |d| {
+                        d.child(h_flex().flex_wrap().justify_end().gap(px(6.)).children(attachments.iter().map(file)))
+                    })
+                    .child(
+                        h_flex()
+                            .h(px(26.))
+                            .items_center()
+                            .gap(px(4.))
+                            .opacity(0.)
+                            .group_hover(group, |s| s.opacity(1.))
+                            .text_color(t.muted)
+                            .child(Clipboard::new(("copy-user", ix)).small().tooltip("복사").value(text.clone())),
+                    )
                     .into_any_element()
             }
             _ => Empty.into_any_element(),
         }
     }
 
-    fn render_details(&self, row: usize, ix: usize, level: usize, shown: &Details, cx: &Context<Self>) -> Div {
-        let theme = cx.theme();
-        let block = |block: &Block| {
-            let code = |text: &SharedString| div().px_2().w_full().child(text.clone());
-            match block {
-                Block::Label(text) => div().pt_1().text_color(theme.muted_foreground).child(text.clone()),
-                Block::Text(text) => code(text).py_1().rounded(px(6.)).bg(theme.muted),
-                Block::Lines(Mark::Same, text) => code(text).bg(theme.muted),
-                Block::Lines(Mark::Removed, text) => code(text).bg(theme.danger.opacity(0.12)),
-                Block::Lines(Mark::Added, text) => code(text).bg(theme.success.opacity(0.12)),
-            }
+    fn render_marker(
+        &self,
+        row: usize,
+        ix: usize,
+        item: &ChatItem,
+        summary_text: Option<Entity<TextViewState>>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let ChatItem::Compaction { status, summary, error, .. } = item else { return Empty.into_any_element() };
+        let t = tokens(cx);
+        let running = status == "in_progress";
+        let failed = status == "failed";
+        let label = match (status.as_str(), error) {
+            ("in_progress", _) => "대화가 길어져서 앞부분을 요약하는 중…".into(),
+            ("completed", _) => "대화가 길어져서 앞부분을 요약했어요".into(),
+            ("cancelled", _) => "요약을 중단했어요".into(),
+            (_, Some(error)) => format!("앞부분을 요약하지 못했어요: {error}"),
+            _ => "앞부분을 요약하지 못했어요".into(),
         };
-        let body = v_flex()
-            .pb_2()
-            .font_family(theme.mono_font_family.clone())
-            .text_size(theme.mono_font_size)
-            .children(shown.blocks.iter().map(block));
-        match (shown.cut, is_last_level(level)) {
-            (false, _) => body,
-            (true, true) => {
-                body.child(div().pt_1().text_color(theme.muted_foreground).child("너무 길어서 여기까지만 보여 줘요"))
-            }
-            (true, false) => body.child(
-                h_flex().pt_1().child(
-                    Button::new(("more", ix))
-                        .ghost()
-                        .xsmall()
-                        .label("더 보기")
-                        .on_click(cx.listener(move |this, _, _, cx| this.show_more(row, ix, cx))),
-                ),
-            ),
-        }
+        let can_open = !summary.trim().is_empty();
+        let open = can_open && self.open_items.get(&ix) == Some(&true);
+        let line = || div().flex_1().h(px(1.)).bg(t.border);
+        let center = h_flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .text_size(px(12.5))
+            .text_color(if failed { t.danger } else { t.muted })
+            .child(if running {
+                Spinner::new().xsmall().color(t.accent.into()).into_any_element()
+            } else {
+                Icon::new(IconName::Layers).size(px(13.)).into_any_element()
+            })
+            .child(label)
+            .when(can_open, |d| {
+                d.child(Icon::new(if open { IconName::ChevronUp } else { IconName::ChevronDown }).size(px(13.)))
+            });
+        let head = h_flex()
+            .id(("marker", ix))
+            .w_full()
+            .items_center()
+            .gap(px(10.))
+            .py(px(4.))
+            .when(can_open, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.text_color(t.text_2))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_item(row, ix, !open, cx)))
+            })
+            .child(line())
+            .child(center)
+            .child(line());
+        v_flex()
+            .w_full()
+            .child(head)
+            .when(open, |d| {
+                d.children(summary_text.map(|md| {
+                    div()
+                        .mt(px(6.))
+                        .mb(px(2.))
+                        .px(px(14.))
+                        .py(px(10.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.surface_2)
+                        .text_color(t.text_2)
+                        .child(markdown(TextView::new(&md), px(13.5), cx))
+                }))
+            })
+            .into_any_element()
     }
 
-    fn render_answer(&self, t: usize, text: &Entity<TextViewState>, session: &Session, cx: &App) -> AnyElement {
-        let turn = &self.turns[t];
+    fn render_process_head(&self, t_ix: usize, session: &Session, cx: &Context<Self>) -> AnyElement {
+        let turn = &self.turns[t_ix];
+        let (running, open) = (self.is_running(t_ix), self.is_open(t_ix));
         let took = match turn.user_item(&session.items) {
             Some(ChatItem::User { duration_ms, .. } | ChatItem::Brief { duration_ms, .. }) => *duration_ms,
             _ => None,
         };
-        let (store, key, ix) = (self.store.clone(), self.key.clone(), turn.answer.unwrap_or_default());
+        let t = tokens(cx);
+        let head = h_flex()
+            .id(("process", t_ix))
+            .items_center()
+            .gap(px(8.))
+            .py(px(3.))
+            .text_size(px(14.))
+            .text_color(t.muted)
+            .hover(|s| s.text_color(t.text_2))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_process(t_ix, cx)));
+        let head = match (running, &self.running_head) {
+            (true, Some(running_head)) => head.child(running_head.clone()),
+            _ => head.child(Icon::new(IconName::Atom).size(px(15.)).flex_none()).child(
+                took.map_or_else(|| "작업 과정".to_owned(), |ms| format!("{} 동안 작업", duration_label(ms))),
+            ),
+        };
+        h_flex().child(head.child(chevron(open))).into_any_element()
+    }
+
+    /// `live`: the agent is on this step right now.
+    fn render_step(
+        &mut self,
+        row: usize,
+        ix: usize,
+        item: &ChatItem,
+        live: bool,
+        cwd: &str,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let t = tokens(cx);
+        let open = self.open_items.get(&ix).copied();
+        match item {
+            ChatItem::Tool { .. } => {
+                let opened = (open == Some(true) && has_details(item)).then(|| {
+                    let level = self.levels.get(&ix).copied().unwrap_or_default();
+                    let shown = self.details.entry(ix).or_insert_with(|| Rc::new(details(item, level, cwd)));
+                    (level, shown.clone())
+                });
+                tool_row(row, ix, item, opened, cx)
+            }
+            ChatItem::Thought { text, .. } => {
+                let open = open.unwrap_or(live);
+                let text = text.trim();
+                let head = h_flex()
+                    .id(("step", ix))
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .py(px(2.))
+                    .text_size(px(14.))
+                    .text_color(t.muted)
+                    .hover(|s| s.text_color(t.text_2))
+                    .cursor_pointer()
+                    .child(Icon::new(IconName::Atom).size(px(15.)).flex_none())
+                    .child(div().flex_none().text_color(t.text_2).child(if live { "생각 중" } else { "Think" }))
+                    .when(!open, |d| d.child(div().flex_1().min_w_0().truncate().child(format!("· {}", first_line(text)))))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_item(row, ix, !open, cx)));
+                let body = || {
+                    let base = div()
+                        .mt(px(6.))
+                        .mb(px(4.))
+                        .ml(px(7.))
+                        .pl(px(16.))
+                        .border_l_2()
+                        .border_color(t.border)
+                        .text_size(px(13.5))
+                        .text_color(if live { t.text_2 } else { t.muted })
+                        .child(text.to_owned());
+                    if live {
+                        base.id(("thought-live", ix)).max_h(px(155.)).overflow_y_scroll().into_any_element()
+                    } else {
+                        base.into_any_element()
+                    }
+                };
+                v_flex().w_full().child(head).when(open, |d| d.child(body())).into_any_element()
+            }
+            ChatItem::Plan { entries, .. } => {
+                let done = entries.iter().filter(|e| e.status == "completed").count();
+                let entry = |e: &PlanEntry| {
+                    let checkbox = div().flex_none().size(px(12.)).rounded(px(4.)).border(px(1.5));
+                    let checkbox = match e.status.as_str() {
+                        "completed" => checkbox.border_color(t.ok).bg(t.ok),
+                        "in_progress" => checkbox.border_color(t.accent).bg(t.accent_soft),
+                        _ => checkbox.border_color(t.muted),
+                    };
+                    let label = div()
+                        .flex_1()
+                        .min_w_0()
+                        .when(e.status == "completed", |d| d.line_through())
+                        .child(e.content.clone());
+                    h_flex().items_center().gap(px(8.)).py(px(2.)).text_size(px(14.)).text_color(t.muted).child(checkbox).child(label)
+                };
+                v_flex()
+                    .w_full()
+                    .px(px(14.))
+                    .py(px(12.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.muted)
+                            .child(Icon::new(IconName::ListChecks).size(px(15.)))
+                            .child("계획")
+                            .child(format!("{done}/{}", entries.len())),
+                    )
+                    .child(v_flex().mt(px(8.)).children(entries.iter().map(entry)))
+                    .into_any_element()
+            }
+            _ => Empty.into_any_element(),
+        }
+    }
+
+    fn render_answer(&self, t_ix: usize, text: &Entity<TextViewState>, cx: &App) -> AnyElement {
+        let t = tokens(cx);
+        let ix = self.turns[t_ix].answer.unwrap_or_default();
+        let is_last_done = t_ix + 1 == self.turns.len() && !self.running;
+        let (store, key) = (self.store.clone(), self.key.clone());
         let source = move |_: &mut Window, cx: &mut App| {
             let session = store.read(cx).state.session(&key);
             session.and_then(|s| s.items.get(ix)?.text()).unwrap_or_default().to_owned().into()
         };
+        let group = SharedString::from(format!("ans-{ix}"));
         let footer = h_flex()
-            .gap_1()
-            .text_size(px(12.))
-            .text_color(cx.theme().muted_foreground)
-            .child(Clipboard::new(("copy", ix)).tooltip("복사").value_fn(source))
-            .children(took.map(duration_label));
+            .mt(px(8.))
+            .ml(px(-4.))
+            .h(px(26.))
+            .items_center()
+            .gap(px(4.))
+            .text_color(t.muted)
+            .when(!is_last_done, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
+            .child(
+                div()
+                    .id(("copy-wrap", ix))
+                    .opacity(0.6)
+                    .hover(|s| s.opacity(1.))
+                    .child(Clipboard::new(("copy", ix)).small().tooltip("복사").value_fn(source)),
+            );
         v_flex()
-            .py_2()
-            .gap_1()
-            .child(markdown(TextView::new(text)).text_size(px(15.)))
-            .when(!self.is_running(t), |d| d.child(footer))
+            .w_full()
+            .group(group)
+            .child(markdown(TextView::new(text), px(15.), cx).font_weight(FontWeight::NORMAL))
+            .child(footer)
             .into_any_element()
     }
 
     /// A notice may lead to another conversation.
     fn render_notice(&self, ix: usize, item: &ChatItem, cx: &Context<Self>) -> AnyElement {
         let ChatItem::Notice { text, tone, link, .. } = item else { return Empty.into_any_element() };
-        let theme = cx.theme();
-        let color = if *tone == NoticeTone::Error { theme.danger } else { theme.muted_foreground };
+        let t = tokens(cx);
         let link = link.clone().map(|link| {
-            Button::new(("notice-link", ix)).link().small().label(link.label).on_click(cx.listener(
-                move |this, _, _, cx| this.store.update(cx, |store, cx| store.activate(link.key.clone(), cx)),
-            ))
+            div()
+                .id(("notice-link", ix))
+                .ml(px(8.))
+                .text_color(t.accent)
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .hover(|s| s.underline())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.store.update(cx, |store, cx| store.activate(link.key.clone(), cx));
+                }))
+                .child(link.label)
         });
-        h_flex()
+        let pill = h_flex()
             .flex_wrap()
-            .gap_2()
-            .py_1()
-            .text_size(px(13.))
-            .text_color(color)
+            .items_center()
+            .max_w_full()
+            .px(px(12.))
+            .py(px(3.))
+            .text_size(px(12.))
+            .map(|d| match tone {
+                NoticeTone::Error => d.rounded(px(10.)).bg(t.danger_soft).text_color(t.danger),
+                NoticeTone::Info => d.rounded(px(999.)).bg(t.surface_2).text_color(t.muted),
+            })
             .child(div().min_w_0().child(text.clone()))
-            .children(link)
-            .into_any_element()
+            .children(link);
+        h_flex().w_full().justify_center().child(pill).into_any_element()
     }
 
     // ---- around the transcript ----
 
-    fn render_empty(&self, session: &Session, cx: &App) -> Div {
-        let folder = session.cwd.rsplit(['/', '\\']).next().unwrap_or_default().to_owned();
-        let agent = self.store.read(cx).state.agents.iter().find(|a| a.id == session.agent_id);
-        let agent = agent.map_or(session.agent_id.clone(), |a| a.name.clone());
+    fn render_empty(&self, session: &Session, window: &Window, cx: &App) -> Div {
+        let top = px(28.) + window.viewport_size().height * 0.18;
         v_flex()
             .size_full()
+            .overflow_hidden()
             .items_center()
-            .justify_center()
-            .gap_2()
-            .child(div().text_size(px(20.)).child("무엇을 도와드릴까요?"))
-            .child(div().text_color(cx.theme().muted_foreground).child(format!("{agent} · {folder}")))
+            .px_6()
+            .pt(top)
+            .gap(px(18.))
+            .text_center()
+            .line_height(relative(1.6))
+            .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child("무엇을 도와드릴까요?"))
+            .child(div().text_size(px(14.)).text_color(cx.theme().muted_foreground).child(session.cwd.clone()))
     }
+}
 
-    fn render_queue(&self, session: &Session, cx: &Context<Self>) -> Div {
-        let theme = cx.theme();
-        let row = |(n, message): (usize, &baton_model::QueuedMessage)| {
-            let id = message.id.clone();
-            let names = || message.attachments.iter().map(|a| a.name.as_str()).collect::<Vec<_>>().join(", ");
-            let text = if message.text.is_empty() { names() } else { first_line(&message.text) };
-            h_flex()
-                .gap_2()
-                .px_3()
-                .py_1()
-                .rounded(px(10.))
-                .bg(theme.muted)
-                .text_size(px(13.))
-                .child(div().flex_none().text_color(theme.muted_foreground).child("대기 중"))
-                .child(div().flex_1().min_w_0().truncate().child(text))
-                .child(
-                    Button::new(("unqueue", n))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .tooltip("대기열에서 빼기")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.store.update(cx, |store, cx| store.unqueue(&this.key, &id, cx));
-                        })),
-                )
-        };
-        v_flex().gap_1().children(session.queued.iter().enumerate().map(row))
-    }
-
-    fn render_composer(&self, session: &Session, cx: &Context<Self>) -> Div {
-        let theme = cx.theme();
-        let is_empty = self.composer.read(cx).value().trim().is_empty();
-        let button = Button::new("send").small().rounded(px(999.));
-        let button = if session.busy && is_empty {
-            let stop = button.icon(IconName::Square).tooltip("중단 (Esc)");
-            stop.on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
-        } else {
-            button
-                .primary()
-                .icon(IconName::ArrowUp)
-                .tooltip(if session.busy { "대기열에 추가 (Enter)" } else { "전송 (Enter)" })
-                .disabled(is_empty || !self.can_send(cx))
-                .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
-        };
-        v_flex()
-            .gap_1()
-            .p_2()
-            .rounded(px(18.))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.popover)
-            .child(Textarea::new(&self.composer).appearance(false).bordered(false).text_size(px(15.)))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_1()
-                            .when(session.parent.is_none(), |d| d.child(self.team_picker.clone()))
-                            .child(div().flex_1().min_w_0().child(self.pickers.clone())),
-                    )
-                    .child(button),
-            )
-    }
-
-    /// Everything below the transcript.
-    fn render_bottom(&self, session: &Session, cx: &Context<Self>) -> Div {
-        let muted = cx.theme().muted_foreground;
-        let line = |text: &'static str| div().px_2().text_size(px(13.)).text_color(muted).child(text);
-        let area = v_flex().w_full().max_w(px(COLUMN)).gap_2().child(self.banners.clone());
-        if session.archived || Store::is_read_only(session) {
-            return area.child(line("끝난 작업이에요. 기록만 볼 수 있어요"));
+impl ToolHost for ChatPane {
+    fn toggle_item(&mut self, row: usize, item: usize, open: bool, cx: &mut Context<Self>) {
+        self.open_items.insert(item, open);
+        if !open {
+            self.details.remove(&item);
+            self.levels.remove(&item);
         }
-        let failed = session.attach_error.as_ref().map(|error| {
-            let text = v_flex()
-                .flex_1()
-                .min_w_0()
-                .child("대화를 다시 연결하지 못했어요")
-                .child(div().text_color(muted).child(error.clone()));
-            let retry = Button::new("retry").small().label("다시 시도").on_click(cx.listener(|this, _, _, cx| {
-                this.store.update(cx, |store, cx| store.retry_attach(&this.key, cx));
-            }));
-            h_flex().gap_3().px_3().py_2().rounded(px(10.)).bg(cx.theme().muted).text_size(px(13.)).child(text).child(retry)
-        });
-        let connecting = self.store.read(cx).is_attaching(&self.key);
-        area.children(failed)
-            .when(connecting, |d| d.child(line("연결하고 있어요")))
-            .child(self.pending.clone())
-            .when(!session.queued.is_empty(), |d| d.child(self.render_queue(session, cx)))
-            .when(session.parent.is_some(), |d| {
-                d.child(div().px_2().text_size(px(12.)).text_color(muted).child("여기에 쓴 내용은 총괄에게도 전달돼요"))
-            })
-            .child(self.render_composer(session, cx))
+        self.remeasure(row, cx);
+    }
+
+    fn show_more(&mut self, row: usize, item: usize, cx: &mut Context<Self>) {
+        *self.levels.entry(item).or_default() += 1;
+        self.details.remove(&item);
+        self.remeasure(row, cx);
     }
 }
 
@@ -808,55 +939,127 @@ impl Focusable for ChatPane {
 }
 
 impl Render for ChatPane {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let composer = self.composer.clone();
         let pane = v_flex()
             .size_full()
             .bg(cx.theme().background)
             .capture_action(cx.listener(Self::before_escape))
-            .on_action(cx.listener(Self::on_escape));
+            .on_action(cx.listener(Self::on_escape))
+            .group(DROP_AREA)
+            .on_drop(move |files: &ExternalPaths, _, cx| {
+                composer.update(cx, |composer, cx| composer.attach(files.paths().iter().cloned(), cx));
+            });
         let (this, store) = (cx.entity(), self.store.clone());
+        let t = tokens(cx);
         let Some(session) = store.read(cx).state.session(&self.key) else { return pane };
         let transcript = if self.rows.is_empty() {
-            self.render_empty(session, cx).into_any_element()
+            self.render_empty(session, window, cx).into_any_element()
         } else {
             MessageScroller::new("chat", self.scroller.clone(), move |ix, _, cx| {
                 this.update(cx, |this, cx| this.render_row(ix, cx))
             })
-            .with_row_style(StyleRefinement::default().px(px(24.)).pb(px(0.)))
+            .with_list_style(StyleRefinement::default().pt(px(28.)).pb(px(20.)).px(px(28.)))
+            .with_row_style(StyleRefinement::default().pb(px(0.)))
             .with_jump_button_label("맨 아래로")
+            .with_jump_button_style(
+                StyleRefinement::default()
+                    .size(px(32.))
+                    .bg(t.surface)
+                    .border_color(t.border)
+                    .text_color(t.text_2)
+                    .shadow_md(),
+            )
             .into_any_element()
         };
-        let bottom = self.render_bottom(session, cx);
-        pane.child(div().flex_1().min_h_0().child(transcript))
-            .child(h_flex().w_full().justify_center().px_6().pt_2().pb_3().child(bottom))
+        pane.child(self.banners.clone())
+            .child(div().flex_1().min_h_0().child(transcript))
+            .child(self.composer.clone())
     }
 }
 
 /// Selectable markdown whose links open in the system browser; other schemes are ignored.
-fn markdown(view: TextView) -> TextView {
-    view.selectable(true).line_height(relative(1.7)).on_link_click(|url, _, _, cx| {
-        if ["https://", "http://", "mailto:"].iter().any(|scheme| url.starts_with(scheme)) {
-            cx.open_url(url);
-        }
-    })
-}
+fn markdown(view: TextView, body: Pixels, cx: &App) -> TextView {
+    let t = tokens(cx);
+    let mut style = TextViewStyle::default()
+        .paragraph_gap(rems(9. / 14.))
+        .heading_font_size(|level, base| {
+            base * match level {
+                1 => 2.0,
+                2 => 1.5,
+                3 => 1.17,
+                4 => 1.0,
+                5 => 0.83,
+                _ => 0.67,
+            }
+        })
+        .code_block(
+            StyleRefinement::default()
+                .pt(px(12.))
+                .pb(px(12.))
+                .pl(px(14.))
+                .pr(px(44.))
+                .rounded(px(10.))
+                // `.md code` is 0.88em of the block's 12.5 px, on lines of 1.55 of the block's own size.
+                .text_size(px(11.))
+                .line_height(px(19.375)),
+        )
+        .table(
+            StyleRefinement::default()
+                .bg(transparent_black())
+                .rounded(px(0.))
+                .text_size(body),
+        )
+        .table_head(
+            StyleRefinement::default()
+                .bg(transparent_black())
+                .text_color(t.text)
+                .font_weight(FontWeight::BOLD),
+        )
+        .table_cell(StyleRefinement::default().px(px(10.)).py(px(5.)));
+    style.heading_base_font_size = body;
+    // Leave `style.highlight_theme` at its default (`HighlightTheme::default_light()`): `compat.rs`
+    // checks `Arc::ptr_eq` against that static Arc and keeps `TextViewDefaults`'s active theme highlighter.
 
-fn chevron(open: bool) -> Icon {
-    Icon::new(if open { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(14.))
-}
-
-/// What a step is about, in one line.
-fn step_title(item: &ChatItem) -> String {
-    match item {
-        ChatItem::Tool { title, .. } => first_line(title),
-        ChatItem::Plan { .. } => "계획".into(),
-        ChatItem::Thought { .. } => "생각하고 있어요".into(),
-        other => first_line(other.text().unwrap_or_default().trim()),
-    }
-}
-
-fn first_line(text: &str) -> String {
-    text.lines().next().unwrap_or_default().to_owned()
+    view.style(style)
+        .text_size(body)
+        .line_height(relative(1.75))
+        .font_weight(FontWeight::NORMAL)
+        .inline_code_style(
+            StyleRefinement::default()
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(6.))
+                .bg(t.surface_2),
+        )
+        .blockquote_style(
+            StyleRefinement::default()
+                .border_l(px(3.))
+                .border_color(t.border)
+                .pl(px(12.))
+                .text_color(t.muted),
+        )
+        .list_style(
+            StyleRefinement::default()
+                .text_color(t.text)
+                .min_w(px(36.))
+                .pr(px(8.)),
+        )
+        // Setting `code_block_actions` also suppresses TextView's built-in language label.
+        .code_block_actions(|block, _, cx| {
+            let code = block.code();
+            let t = tokens(cx);
+            div()
+                .opacity(0.6)
+                .text_color(t.muted)
+                .child(Clipboard::new("copy").small().tooltip("복사").value(code))
+        })
+        .selectable(true)
+        .on_link_click(|url, _, _, cx| {
+            if ["https://", "http://", "mailto:"].iter().any(|scheme| url.starts_with(scheme)) {
+                cx.open_url(url);
+            }
+        })
 }
 
 #[cfg(test)]

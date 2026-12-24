@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use baton_model::{AppState, ElicitationRequest, PermissionRequest, session_key};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
@@ -22,6 +22,7 @@ use crate::{
         initial_answers, late_questions, parse_questions, shown_message,
     },
     store::{Store, StoreEvent},
+    theme::{Tokens, tokens},
 };
 
 #[cfg(test)]
@@ -286,12 +287,7 @@ impl PendingCards {
     }
 
     fn card_shell(cx: &App) -> Div {
-        let theme = cx.theme();
-        let bg = if theme.is_dark() {
-            theme.ring.opacity(0.14)
-        } else {
-            theme.ring.opacity(0.10)
-        };
+        let t = tokens(cx);
         v_flex()
             .w_full()
             .min_w_0()
@@ -299,9 +295,32 @@ impl PendingCards {
             .py(px(12.))
             .rounded(px(12.))
             .border_1()
-            .border_color(theme.ring)
-            .bg(bg)
-            .text_color(theme.foreground)
+            .border_color(t.accent)
+            .bg(t.accent_soft)
+            .text_color(t.text)
+    }
+
+    fn action_button(
+        id: SharedString,
+        label: impl Into<SharedString>,
+        primary: bool,
+        tab_index: isize,
+        t: Tokens,
+    ) -> Button {
+        // The button sets its own size on `label`.
+        let label: SharedString = label.into();
+        let btn = Button::new(id)
+            .tab_index(tab_index)
+            .h(px(34.))
+            .px(px(14.))
+            .rounded(px(9.))
+            .accessibility_label(label.clone())
+            .child(div().text_size(px(14.)).child(label));
+        if primary {
+            btn.primary()
+        } else {
+            btn.bg(t.surface).border_color(t.border).text_color(t.text)
+        }
     }
 
     fn render_permission(
@@ -312,6 +331,7 @@ impl PendingCards {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
+        let t = tokens(cx);
         let title = req
             .tool_call
             .as_ref()
@@ -321,38 +341,37 @@ impl PendingCards {
         let req_key = req.key.clone();
         let scroll_id = SharedString::from(format!("perm-title-{}", req.key));
 
-        let mut actions = h_flex().flex_wrap().gap_1p5();
+        let mut actions = h_flex().flex_wrap().gap(px(6.));
         for (i, opt) in req.options.iter().enumerate() {
             let key = req_key.clone();
             let option_id = opt.option_id.clone();
             let ti = *tab_index;
             *tab_index += 1;
-            let mut btn = Button::new(SharedString::from(format!("perm-{}-{i}", req.key)))
-                .small()
-                .tab_index(ti)
-                .label(opt.name.clone())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.answer_permission(key.clone(), Some(option_id.clone()), cx);
-                }));
-            if opt.kind.starts_with("allow") {
-                btn = btn.primary();
-            }
+            let btn = Self::action_button(
+                SharedString::from(format!("perm-{}-{i}", req.key)),
+                opt.name.clone(),
+                opt.kind.starts_with("allow"),
+                ti,
+                t,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.answer_permission(key.clone(), Some(option_id.clone()), cx);
+            }));
             actions = actions.child(btn);
         }
 
         Self::card_shell(cx)
-            .gap_2()
             .child(
                 h_flex()
                     .items_center()
-                    .gap_1p5()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .text_color(t.text_2)
                     .child(Icon::new(gpui_kit_assets::IconName::Lock).size(px(13.)))
                     .child(
                         h_flex()
                             .gap_1()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(agent_name))
+                            .child(div().font_weight(FontWeight::BOLD).child(agent_name))
                             .child("권한 요청"),
                     ),
             )
@@ -361,6 +380,8 @@ impl PendingCards {
                     .id(scroll_id)
                     .w_full()
                     .min_w_0()
+                    .mt(px(6.))
+                    .mb(px(10.))
                     .max_h(px(160.))
                     .overflow_y_scrollbar()
                     .font_family(theme.mono_font_family.clone())
@@ -378,7 +399,7 @@ impl PendingCards {
         tab_index: &mut isize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = cx.theme();
+        let t = tokens(cx);
         let all = parse_questions(req);
         let questions = if req.late { late_questions(req) } else { all };
         let Some(form) = self.forms.get(&req.key) else {
@@ -389,17 +410,17 @@ impl PendingCards {
         let message = shown_message(req);
         let req_key = req.key.clone();
 
-        let mut card = Self::card_shell(cx).gap_2p5().child(
+        let mut card = Self::card_shell(cx).gap(px(10.)).child(
             h_flex()
                 .items_center()
-                .gap_1p5()
-                .text_xs()
-                .text_color(theme.muted_foreground)
+                .gap(px(6.))
+                .text_size(px(12.))
+                .text_color(t.text_2)
                 .child(Icon::new(gpui_kit_assets::IconName::MessageCircleQuestionMark).size(px(13.)))
                 .child(
                     h_flex()
                         .gap_1()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(agent_name))
+                        .child(div().font_weight(FontWeight::BOLD).child(agent_name))
                         .child("질문"),
                 ),
         );
@@ -407,13 +428,13 @@ impl PendingCards {
         if req.late {
             card = card.child(
                 div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .text_size(px(12.))
+                    .text_color(t.muted)
                     .child("에이전트가 기다리지 않고 넘어갔어요. 답변은 메시지로 보내요."),
             );
         }
         if !message.is_empty() {
-            card = card.child(div().w_full().min_w_0().child(message));
+            card = card.child(div().w_full().min_w_0().text_size(px(14.)).child(message));
         }
 
         for q in &questions {
@@ -429,26 +450,31 @@ impl PendingCards {
 
         let actions = h_flex()
             .flex_wrap()
-            .gap_1p5()
+            .gap(px(6.))
             .child(
-                Button::new(SharedString::from(format!("q-submit-{}", req.key)))
-                    .primary()
-                    .small()
-                    .tab_index(submit_ti)
-                    .disabled(!valid)
-                    .label(if confirm_only { "확인" } else { "답변 보내기" })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.submit_question(&submit_key, window, cx);
-                    })),
+                Self::action_button(
+                    SharedString::from(format!("q-submit-{}", req.key)),
+                    if confirm_only { "확인" } else { "답변 보내기" },
+                    true,
+                    submit_ti,
+                    t,
+                )
+                .disabled(!valid)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.submit_question(&submit_key, window, cx);
+                })),
             )
             .child(
-                Button::new(SharedString::from(format!("q-decline-{}", req.key)))
-                    .small()
-                    .tab_index(decline_ti)
-                    .label("건너뛰기")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.decline_question(decline_key.clone(), cx);
-                    })),
+                Self::action_button(
+                    SharedString::from(format!("q-decline-{}", req.key)),
+                    "건너뛰기",
+                    false,
+                    decline_ti,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.decline_question(decline_key.clone(), cx);
+                })),
             );
 
         card.child(actions).into_any_element()
@@ -463,22 +489,28 @@ impl PendingCards {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
+        let t = tokens(cx);
         let answer = form.answers.get(&q.field).cloned().unwrap_or_default();
         let has_choices = !q.choices.is_empty();
-        let mut field = v_flex().w_full().min_w_0().gap_1();
+        let mut field = v_flex().w_full().min_w_0();
 
-        let mut legend = h_flex().flex_wrap().items_baseline().gap_x_2().gap_y_0p5();
+        let mut legend = h_flex().flex_wrap().items_baseline().gap_x(px(8.)).gap_y(px(2.)).mb(px(6.));
         if !q.header.is_empty() {
-            legend = legend.child(div().font_weight(FontWeight::SEMIBOLD).child(q.header.clone()));
+            legend = legend.child(
+                div()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(q.header.clone()),
+            );
         }
         if !q.text.is_empty() {
-            legend = legend.child(div().min_w_0().child(q.text.clone()));
+            legend = legend.child(div().min_w_0().text_size(px(14.)).child(q.text.clone()));
         }
         if !q.required && q.custom.is_none() {
             legend = legend.child(
                 div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .text_size(px(12.))
+                    .text_color(t.muted)
                     .child("선택 사항"),
             );
         }
@@ -486,7 +518,7 @@ impl PendingCards {
 
         for (i, choice) in q.choices.iter().enumerate() {
             let checked = answer.selected.iter().any(|v| v == &choice.value);
-            let border = if checked { theme.ring } else { theme.border };
+            let border = if checked { t.accent } else { t.border };
             let req_key = req.key.clone();
             let q_clone = q.clone();
             let value = choice.value.clone();
@@ -497,6 +529,7 @@ impl PendingCards {
             let control: AnyElement = if q.kind == QuestionKind::Multi {
                 let mut cb = Checkbox::new(control_id)
                     .w_full()
+                    .text_size(px(14.))
                     .tab_index(ti)
                     .checked(checked)
                     .label(choice.label.clone())
@@ -506,8 +539,8 @@ impl PendingCards {
                 if let Some(desc) = &choice.description {
                     cb = cb.child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .text_size(px(12.))
+                            .text_color(t.muted)
                             .child(desc.clone()),
                     );
                 }
@@ -515,6 +548,7 @@ impl PendingCards {
             } else {
                 let mut radio = Radio::new(control_id)
                     .w_full()
+                    .text_size(px(14.))
                     .tab_index(ti)
                     .checked(checked)
                     .label(choice.label.clone())
@@ -524,8 +558,8 @@ impl PendingCards {
                 if let Some(desc) = &choice.description {
                     radio = radio.child(
                         div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .text_size(px(12.))
+                            .text_color(t.muted)
                             .child(desc.clone()),
                     );
                 }
@@ -535,13 +569,14 @@ impl PendingCards {
             let mut box_el = v_flex()
                 .w_full()
                 .min_w_0()
+                .mb(px(4.))
                 .px(px(10.))
                 .py(px(7.))
                 .gap_2()
                 .rounded(px(8.))
                 .border_1()
                 .border_color(border)
-                .bg(theme.popover)
+                .bg(t.surface)
                 .child(control);
 
             if checked
@@ -559,9 +594,9 @@ impl PendingCards {
                         .px(px(10.))
                         .py(px(8.))
                         .rounded(px(6.))
-                        .bg(theme.muted)
+                        .bg(t.code_bg)
                         .font_family(theme.mono_font_family.clone())
-                        .text_xs()
+                        .text_size(px(12.))
                         .child(preview.clone()),
                 );
             }
@@ -587,7 +622,9 @@ impl PendingCards {
             };
             let mut input = Input::new(input_state)
                 .tab_index(ti)
-                .aria_label(aria_label);
+                .aria_label(aria_label)
+                .rounded(px(8.))
+                .bg(t.surface);
             if q.secret {
                 input = input
                     .content_type(InputContentType::Password)
@@ -627,7 +664,7 @@ impl Render for PendingCards {
         }
 
         let mut tab_index = 0;
-        let mut container = v_flex().w_full().min_w_0().gap_2().tab_group();
+        let mut container = v_flex().w_full().min_w_0().gap(px(14.)).tab_group();
         for (perm, agent_name) in &perms {
             container = container.child(self.render_permission(perm, agent_name.clone(), &mut tab_index, cx));
         }

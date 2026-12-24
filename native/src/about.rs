@@ -269,7 +269,7 @@ mod tests {
         let rows = rows(LICENSES).unwrap();
         let notices: Vec<_> = rows.iter().filter(|row| matches!(row.target, Target::Text(_))).collect();
         let names: Vec<_> = notices.iter().map(|row| row.name.as_ref()).collect();
-        assert_eq!(names, ["Pretendard", "D2Coding", "Lucide"]);
+        assert_eq!(names, ["Pretendard", "JetBrains Mono", "D2Coding", "Lucide"]);
         for row in notices {
             let Target::Text(text) = &row.target else { unreachable!() };
             assert!(text.contains("Copyright"), "{}", row.name);

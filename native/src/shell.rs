@@ -23,16 +23,17 @@ use crate::{
     code_view::CodeView,
     file_tree::FileTree,
     git_panel::GitPanel,
+    panel_views::{HEAD_HEIGHT, PanelHead, PanelPage},
     search_panel::SearchPanel,
     shell_demo,
-    shell_frame::{FocusSide, Frame, Problem, SIDE_MAX, SIDE_MIN, SIDE_WIDTH, SideView},
+    shell_frame::{FocusSide, Frame, PanelTab, Problem, SIDE_MAX, SIDE_MIN, SIDE_WIDTH, SideView},
     shell_menu::{self, ShellAssets},
     shell_rail::{self, Rail},
     shell_saved::{self, Writer},
     shell_strip::{self, TabStrip},
     shell_title::{TRAFFIC_LIGHTS, Title},
     store::Store,
-    terminal_panel::{CONTENT_MIN, DEFAULT_HEIGHT, GAP, HEAD_HEIGHT, MIN_HEIGHT, TerminalPanel, clamp_height},
+    terminal_panel::{CONTENT_MIN, DEFAULT_HEIGHT, GAP, MIN_HEIGHT, TABS_HEIGHT, TerminalPanel, clamp_height},
     terminals::TerminalsEvent,
     theme::{self, tokens},
     update,
@@ -74,8 +75,12 @@ struct Shell {
     title: Entity<Title>,
     rail: Entity<Rail>,
     strip: Entity<TabStrip>,
+    panel_head: Entity<PanelHead>,
+    /// The body of the panel's 터미널 tab and that of the others.
     panel: Entity<TerminalPanel>,
+    page: Entity<PanelPage>,
     panel_open: bool,
+    panel_tab: PanelTab,
     code: Entity<CodeView>,
     files: Entity<FileTree>,
     search: Entity<SearchPanel>,
@@ -136,10 +141,13 @@ impl Shell {
             title: cx.new(|cx| Title::new(frame.clone(), cx)),
             rail: cx.new(|cx| Rail::new(frame.clone(), cx)),
             strip: cx.new(|cx| TabStrip::new(frame.clone(), cx)),
+            panel_head: cx.new(|cx| PanelHead::new(frame.clone(), cx)),
             panel: cx.new(|cx| TerminalPanel::new(frame.clone(), cx)),
+            page: cx.new(|cx| PanelPage::new(frame.clone(), cx)),
             panel_open: frame.read(cx).panel_open,
+            panel_tab: frame.read(cx).panel_tab,
             code: cx.new(|cx| CodeView::new(code.clone(), window, cx)),
-            files: cx.new(|cx| FileTree::new(code.clone(), window, cx)),
+            files: cx.new(|cx| FileTree::new(code.clone(), Some(frame.clone()), window, cx)),
             search: cx.new(|cx| SearchPanel::new(code.clone(), window, cx)),
             git: cx.new(|cx| GitPanel::new(code, window, cx)),
             side: frame.read(cx).side,
@@ -196,7 +204,7 @@ impl Shell {
             (title, agent, prompt)
         });
         let store = frame.store.clone();
-        let (panel_open, side) = (frame.panel_open, frame.side);
+        let (panel_open, panel_tab, side) = (frame.panel_open, frame.panel_tab, frame.side);
 
         // A conversation that got a new key keeps its pane, and with it the text being typed.
         for old in self.panes.keys().cloned().collect::<Vec<_>>() {
@@ -223,17 +231,19 @@ impl Shell {
             self.panes.insert(key.clone(), pane);
         }
         let moved = content != self.content;
-        if panel_open != self.panel_open {
-            self.panel_open = panel_open;
-            self.resizing = None;
+        if (panel_open, panel_tab) != (self.panel_open, self.panel_tab) {
+            if panel_open != self.panel_open {
+                self.resizing = None;
+            }
             // A conversation that opens at the same time keeps the keys.
             if !moved {
-                if panel_open {
+                if panel_open && panel_tab == PanelTab::Terminal {
                     self.focus_panel(window, cx);
-                } else {
+                } else if (!panel_open && panel_tab == PanelTab::Terminal) || self.panel_has_focus(window, cx) {
                     self.focus_content(window, cx);
                 }
             }
+            (self.panel_open, self.panel_tab) = (panel_open, panel_tab);
             cx.notify();
         }
         if side != self.side {
@@ -275,6 +285,12 @@ impl Shell {
             SideView::Search => search.update(cx, |search, cx| search.focus(window, cx)),
             SideView::Git => git.update(cx, |git, cx| git.focus(window, cx)),
         });
+    }
+
+    /// Whether the keys go to something in the panel that is about to be hidden.
+    fn panel_has_focus(&self, window: &Window, cx: &App) -> bool {
+        let panel = self.panel.read(cx);
+        panel.has_focus(window, cx) || panel.tabs().read(cx).is_renaming() || self.page.read(cx).has_focus(window)
     }
 
     fn focus_panel(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -392,8 +408,13 @@ impl Shell {
             .occlude()
             .cursor_row_resize()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, event, _, cx| this.grab_splitter(Splitter::Panel, event, cx)));
-        let mut head = StyleRefinement::default().flex_none();
-        (head.size.width, head.size.height) = (Some(relative(1.).into()), Some(HEAD_HEIGHT.into()));
+        let row = |height: Pixels| {
+            let mut style = StyleRefinement::default().flex_none();
+            (style.size.width, style.size.height) = (Some(relative(1.).into()), Some(height.into()));
+            style
+        };
+        let terminals = (self.panel_tab == PanelTab::Terminal).then(|| self.panel.read(cx).tabs().clone());
+        let body: AnyView = if terminals.is_some() { self.panel.clone().into() } else { self.page.clone().into() };
         // Flexbox keeps the wanted height within what the conversation leaves.
         div()
             .debug_selector(|| "terminal-panel".into())
@@ -405,8 +426,9 @@ impl Shell {
             .child(
                 card.flex_1()
                     .min_h_0()
-                    .child(self.panel.read(cx).head().clone().cached(head))
-                    .child(div().flex_1().min_h_0().child(self.panel.clone().cached(StyleRefinement::default().size_full()))),
+                    .child(self.panel_head.clone().cached(row(HEAD_HEIGHT)))
+                    .children(terminals.map(|tabs| tabs.cached(row(TABS_HEIGHT))))
+                    .child(div().flex_1().min_h_0().child(body.cached(StyleRefinement::default().size_full()))),
             )
             .child(splitter)
     }
@@ -429,6 +451,27 @@ impl Shell {
             SideView::Search => self.search.clone().into(),
             SideView::Git => self.git.clone().into(),
         };
+        let t = tokens(cx);
+        // Lines up with the tabs beside it, like `.pro-pane-head`.
+        let head = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(30.))
+            .pl(px(12.))
+            .pr(px(8.))
+            .border_b_1()
+            .border_color(t.border)
+            .bg(t.sidebar)
+            .text_size(px(12.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(t.text_2)
+            .child(match view {
+                SideView::Files => "익스플로러",
+                SideView::Search => "찾기",
+                SideView::Git => "깃",
+            });
+        let view = div().flex_1().min_h_0().child(shown.cached(StyleRefinement::default().size_full()));
         // Flexbox keeps the wanted width within what the content leaves.
         div()
             .debug_selector(|| "side-bar".into())
@@ -438,7 +481,7 @@ impl Shell {
             .h_full()
             .w(self.frame.read(cx).side_width)
             .min_w(SIDE_MIN)
-            .child(card.flex_1().min_h_0().child(shown.cached(StyleRefinement::default().size_full())))
+            .child(card.flex().flex_col().flex_1().min_h_0().child(head).child(view))
             .child(splitter)
     }
 
@@ -1083,6 +1126,7 @@ mod tests {
     #[gpui::test]
     fn the_folder_button_opens_its_menu(cx: &mut TestAppContext) {
         let (app, cx) = open(sample(), cx);
+        app.click("side-files", MouseButton::Left, cx);
         let before = cx.update(|window, cx| window.focused(cx));
         app.click("folders", MouseButton::Left, cx);
         let menu = cx.update(|window, cx| window.focused(cx));
@@ -1260,6 +1304,57 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_panel_keeps_its_tab_and_only_terminals_take_the_focus(cx: &mut TestAppContext) {
+        let (app, cx) = show_sample(Saved::default(), cx);
+        let tab = |cx: &mut VisualTestContext| app.frame.read_with(cx, |frame, _| (frame.panel_open, frame.panel_tab));
+        cx.simulate_keystrokes(toggle_key());
+        cx.run_until_parked();
+        assert_eq!((tab(cx), app.focus(cx)), ((true, PanelTab::Terminal), (false, true)));
+        let [head, row, view] = ["panel-terminal", "terminal-tabs", "terminal-panel"].map(|part| cx.debug_bounds(part).unwrap());
+        assert_eq!((row.top(), row.size.height), (head.bottom(), TABS_HEIGHT));
+        assert!(row.bottom() < view.bottom());
+
+        app.click("panel-activity", MouseButton::Left, cx);
+        assert_eq!((tab(cx), app.focus(cx)), ((true, PanelTab::Activity), (true, false)));
+        assert!(cx.debug_bounds("terminal-tabs").is_none());
+        for open in [false, true] {
+            cx.simulate_keystrokes(toggle_key());
+            cx.run_until_parked();
+            assert_eq!((tab(cx), app.focus(cx)), ((open, PanelTab::Activity), (true, false)));
+        }
+        app.click("panel-logs", MouseButton::Left, cx);
+        let saved = app.frame.read_with(cx, |frame, _| frame.saved()["panel"].clone());
+        assert_eq!(saved, serde_json::json!({ "open": true, "tab": "logs" }));
+        app.click("panel-terminal", MouseButton::Left, cx);
+        assert_eq!((app.focus(cx), app.terminals(cx).len()), ((false, true), 1), "the same shell");
+    }
+
+    #[gpui::test]
+    fn without_a_conversation_only_the_terminals_can_be_chosen(cx: &mut TestAppContext) {
+        let api = backend::fake();
+        let saved = Saved { panel_open: true, panel_tab: PanelTab::Logs, ..Saved::default() };
+        let (app, _, cx) = open_with_backend(&api, saved, cx);
+        let tab = |cx: &mut VisualTestContext| app.frame.read_with(cx, |frame, _| frame.panel_tab);
+        assert!(cx.debug_bounds("panel-no-chat").is_some());
+        assert!(app.terminals(cx).is_empty(), "no shell starts for another tab");
+        app.click("panel-activity", MouseButton::Left, cx);
+        assert_eq!(tab(cx), PanelTab::Logs);
+
+        // A draft has nothing to show either.
+        app.frame.update(cx, |frame, cx| frame.new_chat(None, cx));
+        cx.run_until_parked();
+        api.opens.borrow()[0].give(backend::opened("1"));
+        cx.run_until_parked();
+        app.click("panel-activity", MouseButton::Left, cx);
+        assert_eq!(tab(cx), PanelTab::Logs);
+
+        let login = LoginRequest { agent_id: "codex".into(), profile_id: "default".into(), args: None };
+        app.frame.update(cx, |frame, cx| frame.login(login, "로그인".into(), cx));
+        cx.run_until_parked();
+        assert_eq!((tab(cx), app.terminals(cx).len()), (PanelTab::Terminal, 1));
+    }
+
+    #[gpui::test]
     fn tabs_are_added_closed_and_replaced_by_the_empty_state(cx: &mut TestAppContext) {
         let api = backend::fake();
         let (app, _, cx) = open_with_backend(&api, Saved::default(), cx);
@@ -1313,7 +1408,7 @@ mod tests {
 
         // Enter that only finishes a syllable leaves the field open.
         rename(cx);
-        let head = app.shell.read_with(cx, |shell, cx| shell.panel.read(cx).head().clone());
+        let head = app.shell.read_with(cx, |shell, cx| shell.panel.read(cx).tabs().clone());
         let input = head.read_with(cx, |head, _| head.rename_input()).expect("renaming");
         input.update_in(cx, |input, window, cx| input.replace_and_mark_text_in_range(None, "한", None, window, cx));
         // The action alone: the test platform would also type "\n" over the syllable.
@@ -1356,7 +1451,7 @@ mod tests {
         let saved = Saved { panel_open: true, ..Saved::default() };
         let (app, cx) = show_sample(saved, cx);
         app.click("new-terminal", MouseButton::Left, cx);
-        let head = app.shell.read_with(cx, |shell, cx| shell.panel.read(cx).head().clone());
+        let head = app.shell.read_with(cx, |shell, cx| shell.panel.read(cx).tabs().clone());
         cx.update(|window, cx| head.update(cx, |head, cx| head.close_all(window, cx)));
         cx.run_until_parked();
         assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
@@ -1371,8 +1466,11 @@ mod tests {
         cx.run_until_parked();
         shells.opens.borrow()[0].give(Ok(()));
         cx.run_until_parked();
-        let head = app.shell.read_with(cx, |shell, cx| shell.panel.read(cx).head().clone());
-        let renders = |cx: &mut VisualTestContext| (head.read_with(cx, |head, _| head.renders), app.renders(cx));
+        let head = app.shell.read_with(cx, |shell, cx| shell.panel.read(cx).tabs().clone());
+        let panel_head = app.shell.read_with(cx, |shell, _| shell.panel_head.clone());
+        let renders = |cx: &mut VisualTestContext| {
+            (head.read_with(cx, |head, _| head.renders), panel_head.read_with(cx, |head, _| head.renders), app.renders(cx))
+        };
         let output = |cx: &mut VisualTestContext| {
             app.send_to_terminals(vec![TermEvent::Output { id: shells.id(0), data: "hello".into() }], cx);
         };
@@ -1390,7 +1488,7 @@ mod tests {
         let (app, cx) = show_sample(saved, cx);
         cx.simulate_resize(size(px(1000.), px(700.)));
         cx.run_until_parked();
-        assert_eq!(app.height(cx), (px(260.), px(260.)));
+        assert_eq!(app.height(cx), (DEFAULT_HEIGHT, DEFAULT_HEIGHT));
         let column = px(700. - 38. - 5.);
         let tallest = column - CONTENT_MIN - GAP;
         let drag = |by: f32, cx: &mut VisualTestContext| {
@@ -1406,7 +1504,7 @@ mod tests {
             cx.run_until_parked();
         };
         drag(40., cx);
-        assert_eq!(app.height(cx), (px(300.), px(300.)));
+        assert_eq!(app.height(cx), (px(280.), px(280.)));
         drag(1000., cx);
         assert_eq!(app.height(cx), (tallest, tallest));
         drag(-1000., cx);

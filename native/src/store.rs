@@ -60,6 +60,8 @@ pub struct Store {
     next_chat: Option<NewChat>,
     /// New key by old key, for conversations that got a new agent session.
     renamed: HashMap<String, String>,
+    /// Written in an unused conversation that was replaced, e.g. to change its agent; the next one takes it over.
+    unsent: Option<(String, Vec<Attachment>)>,
     queue_seq: u64,
     /// Conversations with a turn started here. A task's chat also has turns the backend starts.
     turns: HashSet<String>,
@@ -117,6 +119,7 @@ impl Store {
             attaching: None,
             next_chat: None,
             renamed: HashMap::new(),
+            unsent: None,
             queue_seq: 0,
             turns: HashSet::new(),
             working: HashSet::new(),
@@ -222,7 +225,8 @@ impl Store {
         if changes.is_empty() {
             return;
         }
-        if self.api.is_some() {
+        // Logs aren't saved.
+        if self.api.is_some() && changes.beyond_logs() {
             let now = cx.background_executor().now();
             for (key, change) in &changes.sessions {
                 let Some(session) = self.state.session(key).filter(|s| !s.draft && home_of(&self.state, s).is_some())
@@ -641,6 +645,21 @@ impl Store {
     }
 
     // ---- talking ----
+
+    /// Keeps what was being written for the next unused conversation.
+    pub fn keep_unsent(&mut self, text: String, attachments: Vec<Attachment>) {
+        self.unsent = Some((text, attachments));
+    }
+
+    pub fn take_unsent(&mut self) -> Option<(String, Vec<Attachment>)> {
+        self.unsent.take()
+    }
+
+    /// Writes a pasted image into the conversation's folder; `None` without a backend.
+    pub fn save_attachment(&self, key: &str, name: &str, bytes: Vec<u8>) -> Option<Reply<Result<String, String>>> {
+        let folder = &self.state.session(key)?.cwd;
+        Some(self.api.as_ref()?.save_attachment(folder, name, bytes))
+    }
 
     /// Sends now, or queues while the agent is working.
     pub fn send(&mut self, key: &str, text: String, attachments: Vec<Attachment>, cx: &mut Context<Self>) {

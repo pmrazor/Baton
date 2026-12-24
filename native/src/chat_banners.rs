@@ -1,4 +1,5 @@
-//! Banners drawn above the composer: lead usage limit, unmerged work, and other work in folder.
+//! Banners above a conversation (unmerged work, a finished task, a failed reconnect, a lead's usage limit), and
+//! [`OtherWork`], the warning right above the message box.
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -8,12 +9,13 @@ use baton_model::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
+    Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariant, ButtonVariants as _},
     h_flex, v_flex,
 };
 
 use crate::{
+    shell_menu::{Trigger, tip},
     store::{Store, StoreEvent},
     theme::tokens,
 };
@@ -25,7 +27,6 @@ const MAX_OTHER_WORK_CHIPS: usize = 3;
 pub(crate) enum ChatBannerEvent {
     Handoff { key: String, to_agent: String },
     DismissLimit { key: String },
-    OpenSession { key: String },
     ApplyUnmerged { folder: String, file: String },
     DeleteUnmerged { folder: String, file: String },
 }
@@ -33,7 +34,7 @@ pub(crate) enum ChatBannerEvent {
 #[cfg(test)]
 impl EventEmitter<ChatBannerEvent> for ChatBanners {}
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -143,7 +144,6 @@ pub struct ChatBanners {
     unmerged_result: Option<String>,
     unmerged_seq: u64,
     busy_patch: Option<String>,
-    dismissed_work: Option<String>,
     _subscriptions: [Subscription; 3],
 }
 
@@ -185,7 +185,6 @@ impl ChatBanners {
             unmerged_result: None,
             unmerged_seq: 0,
             busy_patch: None,
-            dismissed_work: None,
             _subscriptions: [store_sub, connecting_sub, activation_sub],
         };
         this.refresh_unmerged(cx);
@@ -363,12 +362,6 @@ impl ChatBanners {
             .update(cx, |store, cx| store.dismiss_limit(&self.key, cx));
     }
 
-    fn open_session(&mut self, key: String, cx: &mut Context<Self>) {
-        #[cfg(test)]
-        cx.emit(ChatBannerEvent::OpenSession { key: key.clone() });
-        self.store.update(cx, |store, cx| store.activate(key, cx));
-    }
-
     fn render_limit(
         &self,
         limit: AccountLimit,
@@ -378,7 +371,6 @@ impl ChatBanners {
         now: u64,
         cx: &mut Context<Self>,
     ) -> Div {
-        let t = tokens(cx);
         let heading = match limit.resets_at {
             Some(at) => format!(
                 "총괄({agent_name})이 사용량 한도에 걸렸어요 · {}",
@@ -386,54 +378,20 @@ impl ChatBanners {
             ),
             None => format!("총괄({agent_name})이 사용량 한도에 걸렸어요"),
         };
-        let mut actions = h_flex().flex_wrap().gap_1p5();
-        for (i, (id, name)) in candidates.into_iter().enumerate() {
-            actions = actions.child(
-                Button::new(("handoff", i))
-                    .primary()
-                    .small()
-                    .disabled(connecting)
-                    .label(format!("{name}로 이어서 하기"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.handoff(id.clone(), cx);
-                    })),
-            );
-        }
-        actions = actions.child(
-            Button::new("dismiss-limit")
-                .small()
-                .label("닫기")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.dismiss_limit(cx);
-                })),
-        );
-
-        h_flex()
-            .w_full()
-            .min_w_0()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2p5()
-            .px(px(14.))
-            .py(px(10.))
-            .rounded(px(12.))
-            .border_1()
-            .border_color(t.warn)
-            .bg(cx.theme().popover)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(heading))
-                    .child(
-                        div().text_xs().text_color(t.muted).child(
-                            "지금까지 대화를 정리해서 다른 에이전트에게 넘길 수 있어요. 정리한 내용만 넘어가서 세세한 맥락은 빠질 수 있어요.",
-                        ),
-                    ),
-            )
-            .child(actions)
+        let candidates = candidates.into_iter().enumerate().map(|(i, (id, name))| {
+            banner_button(("handoff", i))
+                .primary()
+                .disabled(connecting)
+                .label(format!("{name}로 이어서 하기"))
+                .on_click(cx.listener(move |this, _, _, cx| this.handoff(id.clone(), cx)))
+        });
+        let candidates: Vec<_> = candidates.collect();
+        let close = banner_button("dismiss-limit")
+            .label("닫기")
+            .on_click(cx.listener(|this, _, _, cx| this.dismiss_limit(cx)));
+        let text = "지금까지 대화를 정리해서 다른 에이전트에게 넘길 수 있어요. 정리한 내용만 넘어가서 세세한 맥락은 빠질 수 있어요.";
+        let actions = h_flex().flex_wrap().gap(px(6.)).children(candidates).child(close);
+        banner(cx).child(banner_text(heading, text, cx)).child(actions)
     }
 
     fn render_unmerged(&self, now: u64, cx: &mut Context<Self>) -> Div {
@@ -491,7 +449,6 @@ impl ChatBanners {
             .rounded(px(12.))
             .border_1()
             .border_color(t.warn)
-            .bg(cx.theme().popover)
             .child(header);
 
         if open {
@@ -565,135 +522,159 @@ impl ChatBanners {
         card
     }
 
-    fn render_other_work(
-        &self,
-        items: Vec<(String, String)>,
-        sig: String,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let t = tokens(cx);
-        let mut body = h_flex()
-            .flex_1()
-            .min_w_0()
-            .flex_wrap()
-            .items_center()
-            .gap_x_2()
-            .gap_y_1()
-            .child("같은 폴더에서 다른 대화가 작업 중이에요 · 같은 파일을 고치면 서로 덮어쓸 수 있어요");
-
-        for (i, (key, title)) in items.iter().take(MAX_OTHER_WORK_CHIPS).enumerate() {
-            let label = if title.is_empty() {
-                "새 대화".to_owned()
-            } else {
-                title.clone()
-            };
-            let key = key.clone();
-            body = body.child(
-                Button::new(("other-work", i))
-                    .xsmall()
-                    .outline()
-                    .max_w(px(160.))
-                    .label(label.clone())
-                    .tooltip(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_session(key.clone(), cx);
-                    })),
-            );
-        }
-        if items.len() > MAX_OTHER_WORK_CHIPS {
-            body = body.child(
-                div()
-                    .text_color(t.muted)
-                    .child(format!("외 {}개", items.len() - MAX_OTHER_WORK_CHIPS)),
-            );
-        }
-
-        h_flex()
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .gap_2()
-            .px_2p5()
-            .py_1p5()
-            .rounded(px(12.))
-            .border_1()
-            .border_color(t.border)
-            .bg(t.surface_2)
-            .text_xs()
-            .text_color(t.text_2)
-            .child(
-                Icon::new(IconName::TriangleAlert)
-                    .size(px(14.))
-                    .flex_none()
-                    .text_color(t.warn),
-            )
-            .child(body)
-            .child(
-                Button::new("dismiss-other-work")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Close)
-                    .tooltip("닫기")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.dismissed_work = Some(sig.clone());
-                        cx.notify();
-                    })),
-            )
+    /// A finished task: its worktree is gone, so its chat can only be read.
+    fn render_archived(&self, cx: &App) -> Div {
+        let text = "작업 폴더가 정리돼서 기록만 볼 수 있어요. 이어서 할 일은 총괄 대화에서 새로 맡겨 주세요.";
+        banner(cx).border_color(tokens(cx).border).child(banner_text("끝난 작업이에요", text, cx))
     }
+
+    fn render_failed(&self, error: String, cx: &mut Context<Self>) -> Div {
+        let retry = banner_button("retry-attach").primary().label("다시 시도").on_click(cx.listener(|this, _, _, cx| {
+            this.store.update(cx, |store, cx| store.retry_attach(&this.key, cx));
+        }));
+        banner(cx).child(banner_text("대화를 다시 연결하지 못했어요", error, cx)).child(retry)
+    }
+}
+
+/// The frame of a banner (`.auth-banner`).
+fn banner(cx: &App) -> Div {
+    let frame = h_flex().w_full().flex_wrap().items_center().justify_between().gap(px(10.));
+    frame.px(px(14.)).py(px(10.)).rounded(px(12.)).border_1().border_color(tokens(cx).warn).line_height(relative(1.6))
+}
+
+fn banner_text(title: impl Into<SharedString>, text: impl Into<SharedString>, cx: &App) -> Div {
+    let small = div().text_size(px(12.)).text_color(tokens(cx).muted).child(text.into());
+    v_flex().flex_1().min_w_0().child(div().font_weight(FontWeight::BOLD).child(title.into())).child(small)
+}
+
+/// `.btn`
+fn banner_button(id: impl Into<ElementId>) -> Button {
+    Button::new(id).h(px(36.)).px(px(14.)).rounded(px(9.)).text_size(px(14.))
 }
 
 impl Render for ChatBanners {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = now_ms();
-        let (limit_info, other_work) = {
-            let store = self.store.read(cx);
-            let Some(session) = store.state.session(&self.key) else {
-                return Empty.into_any_element();
-            };
-            let limit = handoff::lead_limit(&store.state, session, now);
-            let limit_info = limit.map(|l| {
-                let name = agent_name(&store.state, &session.agent_id);
-                let candidates = handoff_candidates(&store.state, &session.agent_id, now)
-                    .into_iter()
-                    .map(|a| (a.id.clone(), a.name.clone()))
-                    .collect::<Vec<_>>();
-                (l, name, candidates, store.connecting.is_some())
-            });
+        let store = self.store.read(cx);
+        let Some(session) = store.state.session(&self.key) else { return Empty.into_any_element() };
+        let limit = handoff::lead_limit(&store.state, session, now).map(|limit| {
+            let name = agent_name(&store.state, &session.agent_id);
+            let candidates = handoff_candidates(&store.state, &session.agent_id, now);
+            let candidates: Vec<_> = candidates.into_iter().map(|a| (a.id.clone(), a.name.clone())).collect();
+            (limit, name, candidates, store.connecting.is_some())
+        });
+        let (archived, failed) = (Store::is_read_only(session), session.attach_error.clone());
+        let unmerged = self.folder.is_some() && (!self.patches.is_empty() || self.unmerged_result.is_some());
 
-            let other = if session.parent.is_none() {
-                let list: Vec<(String, String)> = handoff::other_work_in_folder(&store.state, session)
-                    .into_iter()
-                    .map(|s| (s.key.clone(), s.title.clone()))
-                    .collect();
-                list
-            } else {
-                Vec::new()
-            };
-            (limit_info, other)
-        };
+        let mut stack: Vec<Div> = Vec::new();
+        if unmerged {
+            stack.push(self.render_unmerged(now, cx));
+        }
+        if archived {
+            stack.push(self.render_archived(cx));
+        }
+        if let Some(error) = failed {
+            stack.push(self.render_failed(error, cx));
+        }
+        if let Some((limit, name, candidates, connecting)) = limit {
+            stack.push(self.render_limit(limit, name, candidates, connecting, now, cx));
+        }
+        let each = stack.into_iter().map(|banner| h_flex().w_full().justify_center().mt(px(12.)).px(px(28.)).child(banner.max_w(px(820.))));
+        v_flex().w_full().children(each).into_any_element()
+    }
+}
 
-        let show_unmerged =
-            self.folder.is_some() && (!self.patches.is_empty() || self.unmerged_result.is_some());
-        let work_sig = (!other_work.is_empty()).then(|| work_signature(&other_work));
-        let show_other_work = work_sig
-            .as_deref()
-            .is_some_and(|sig| self.dismissed_work.as_deref() != Some(sig));
+/// Other conversations working in the same folder: they may overwrite each other's files.
+pub struct OtherWork {
+    store: Entity<Store>,
+    key: String,
+    /// Closed for these conversations; another one brings the warning back.
+    dismissed: Option<String>,
+    _store_sub: Subscription,
+}
 
-        if limit_info.is_none() && !show_unmerged && !show_other_work {
-            return Empty.into_any_element();
-        }
+impl OtherWork {
+    pub fn new(store: Entity<Store>, key: String, cx: &mut Context<Self>) -> Self {
+        let store_sub = cx.subscribe(&store, |_, _, event, cx| {
+            let StoreEvent::Changed(changes) = event;
+            if changes.session_list_changed || changes.sessions.values().any(|c| c.meta) {
+                cx.notify();
+            }
+        });
+        Self { store, key, dismissed: None, _store_sub: store_sub }
+    }
 
-        let mut stack = v_flex().w_full().min_w_0().gap_2();
-        if let Some((limit, name, candidates, connecting)) = limit_info {
-            stack = stack.child(self.render_limit(limit, name, candidates, connecting, now, cx));
-        }
-        if show_unmerged {
-            stack = stack.child(self.render_unmerged(now, cx));
-        }
-        if show_other_work && let Some(sig) = work_sig {
-            stack = stack.child(self.render_other_work(other_work, sig, cx));
-        }
-        stack.into_any_element()
+    /// Key and title of each, and what tells this list from another.
+    fn shown(&self, cx: &App) -> Option<(Vec<(String, String)>, String)> {
+        let state = &self.store.read(cx).state;
+        let session = state.session(&self.key).filter(|s| s.parent.is_none())?;
+        let others = handoff::other_work_in_folder(state, session).into_iter();
+        let others: Vec<_> = others.map(|s| (s.key.clone(), s.title.clone())).collect();
+        let signature = work_signature(&others);
+        (!others.is_empty() && self.dismissed.as_ref() != Some(&signature)).then_some((others, signature))
+    }
+}
+
+impl Render for OtherWork {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some((others, signature)) = self.shown(cx) else { return Empty.into_any_element() };
+        let t = tokens(cx);
+        let chips = others.iter().take(MAX_OTHER_WORK_CHIPS).enumerate().map(|(i, (key, title))| {
+            let label = if title.is_empty() { "새 대화".to_owned() } else { title.clone() };
+            let (store, key) = (self.store.clone(), key.clone());
+            div()
+                .id(("other-work", i))
+                .debug_selector(move || format!("other-work-{i}"))
+                .max_w(px(160.))
+                .truncate()
+                .px(px(6.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(t.border)
+                .text_size(px(11.))
+                .hover(|d| d.bg(t.surface))
+                .tooltip(tip(label.clone()))
+                .child(label)
+                .on_click(move |_, _, cx| store.update(cx, |store, cx| store.activate(key.clone(), cx)))
+        });
+        let more = others.len().saturating_sub(MAX_OTHER_WORK_CHIPS);
+        let list = h_flex()
+            .flex_wrap()
+            .gap(px(4.))
+            .children(chips)
+            .when(more > 0, |d| d.child(div().text_color(t.muted).child(format!("외 {more}개"))));
+        let body = h_flex()
+            .flex_1()
+            .min_w_0()
+            .flex_wrap()
+            .gap_x(px(8.))
+            .gap_y(px(2.))
+            .child("같은 폴더에서 다른 대화가 작업 중이에요 · 같은 파일을 고치면 서로 덮어쓸 수 있어요")
+            .child(list);
+        let mut close = Trigger::new("dismiss-other-work").p(px(2.)).text_color(t.muted).named("닫기");
+        close.hovered = Some((transparent_black(), t.text_2.into()));
+        let close = close.child(Icon::new(IconName::Close).size(px(12.))).on_click(cx.listener(move |this, _, _, cx| {
+            this.dismissed = Some(signature.clone());
+            cx.notify();
+        }));
+        h_flex()
+            .items_start()
+            .gap(px(8.))
+            .mb(px(8.))
+            .pl(px(10.))
+            .pr(px(8.))
+            .py(px(7.))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface_2)
+            .text_size(px(12.))
+            .line_height(relative(1.45))
+            .text_color(t.text_2)
+            .child(Icon::new(IconName::TriangleAlert).size(px(14.)).flex_none().mt(px(2.)).text_color(t.warn))
+            .child(body)
+            .child(close)
+            .into_any_element()
     }
 }
 
@@ -945,7 +926,8 @@ mod tests {
             files: vec!["src/main.rs".to_owned()],
         };
 
-        // Populate all three banners and render them cleanly at 640px.
+        store.update(cx, |store, _| store.state.sessions[0].attach_error = Some("없는 세션".to_owned()));
+        // Limit, failed reconnect and unmerged work at 640px.
         view.update(cx, |v, cx| {
             let seq = v.unmerged_seq;
             v.apply_unmerged_reply("/work", seq, Ok(vec![patch("one.patch")]), cx);
@@ -975,7 +957,6 @@ mod tests {
         view.update(cx, |v, cx| {
             v.handoff("codex".to_owned(), cx);
             v.dismiss_limit(cx);
-            v.open_session("codex:2".to_owned(), cx);
             v.apply_patch("one.patch".to_owned(), cx);
             v.delete_patch("one.patch".to_owned(), cx);
         });
@@ -989,9 +970,6 @@ mod tests {
                 ChatBannerEvent::DismissLimit {
                     key: "claude:s1".to_owned(),
                 },
-                ChatBannerEvent::OpenSession {
-                    key: "codex:2".to_owned(),
-                },
                 ChatBannerEvent::ApplyUnmerged {
                     folder: "/work".to_owned(),
                     file: "one.patch".to_owned(),
@@ -1002,5 +980,38 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[gpui::test]
+    fn the_warning_about_other_work_comes_back_for_another_conversation(cx: &mut TestAppContext) {
+        struct Host(Entity<OtherWork>);
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone())
+            }
+        }
+        cx.update(gpui_component::init);
+        let busy = |id: u32| Session { key: format!("codex:{id}"), cwd: "/work".to_owned(), busy: true, ..Session::default() };
+        let mut state = make_state();
+        state.sessions.push(busy(2));
+        let store = cx.new(|_| Store::offline(state));
+        let host_store = store.clone();
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| OtherWork::new(host_store, "claude:s1".to_owned(), cx));
+            let host = cx.new(|_| Host(view));
+            Root::new(host, window, cx)
+        });
+        cx.run_until_parked();
+        let close = cx.debug_bounds("dismiss-other-work").unwrap().center();
+        cx.simulate_click(close, Modifiers::default());
+        assert!(cx.debug_bounds("other-work-0").is_none());
+        store.update(cx, |store, cx| {
+            store.state.sessions.push(busy(3));
+            cx.emit(StoreEvent::Changed(Changes { session_list_changed: true, ..Default::default() }));
+        });
+        cx.run_until_parked();
+        let chip = cx.debug_bounds("other-work-1").unwrap().center();
+        cx.simulate_click(chip, Modifiers::default());
+        assert_eq!(store.read_with(cx, |s, _| s.state.active_key.clone()).as_deref(), Some("codex:3"));
     }
 }

@@ -18,6 +18,10 @@ pub enum Row {
     Tasks(usize),
     Answer(usize),
     Notice(usize, usize),
+    /// "응답 중…": the agent works and has nothing to show yet.
+    Typing(usize),
+    /// The permission requests and questions that wait, at the end of the transcript.
+    Pending,
 }
 
 impl Row {
@@ -25,6 +29,9 @@ impl Row {
         match self {
             Self::User(t) | Self::ProcessHead(t) | Self::Tasks(t) | Self::Answer(t) => t,
             Self::Marker(t, _) | Self::Step(t, _) | Self::Notice(t, _) => t,
+            Self::Typing(t) => t,
+            // After every turn.
+            Self::Pending => usize::MAX,
         }
     }
 }
@@ -44,12 +51,12 @@ pub fn tasks_by_turn(turns: &[Turn], items: &[ChatItem], tasks: &[TaskInfo]) -> 
 }
 
 /// `running`: the agent is working on this turn. `open`: its steps are listed. `tasks`: it has a task card.
-pub fn turn_rows(ix: usize, turn: &Turn, running: bool, open: bool, tasks: bool) -> Vec<Row> {
+/// `waiting`: a permission prompt or non-late question blocks this turn.
+pub fn turn_rows(ix: usize, turn: &Turn, running: bool, open: bool, tasks: bool, waiting: bool) -> Vec<Row> {
     let mut rows = Vec::new();
     rows.extend(turn.user.map(|_| Row::User(ix)));
     rows.extend(turn.markers.iter().map(|&item| Row::Marker(ix, item)));
-    // A running turn shows that something happens even before its first step.
-    if !turn.process.is_empty() || (running && turn.answer.is_none()) {
+    if !turn.process.is_empty() {
         rows.push(Row::ProcessHead(ix));
         if open {
             rows.extend(turn.process.iter().map(|&item| Row::Step(ix, item)));
@@ -58,6 +65,8 @@ pub fn turn_rows(ix: usize, turn: &Turn, running: bool, open: bool, tasks: bool)
     rows.extend(tasks.then_some(Row::Tasks(ix)));
     rows.extend(turn.answer.map(|_| Row::Answer(ix)));
     rows.extend(turn.notices.iter().map(|&item| Row::Notice(ix, item)));
+    // A running turn shows that something happens even before its first step, unless a card waits.
+    rows.extend((running && !waiting && turn.process.is_empty() && turn.answer.is_none()).then_some(Row::Typing(ix)));
     rows
 }
 
@@ -75,18 +84,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_running_turn_has_a_header_before_its_first_step() {
+    fn a_running_turn_says_it_is_answering_until_it_has_something_to_show() {
         let mut turn = Turn { user: Some(0), ..Turn::default() };
-        assert_eq!(turn_rows(0, &turn, false, false, false), [Row::User(0)]);
-        assert_eq!(turn_rows(0, &turn, true, true, false), [Row::User(0), Row::ProcessHead(0)]);
+        assert_eq!(turn_rows(0, &turn, false, false, false, false), [Row::User(0)]);
+        assert_eq!(turn_rows(0, &turn, true, true, false, false), [Row::User(0), Row::Typing(0)]);
+        assert_eq!(turn_rows(0, &turn, true, true, false, true), [Row::User(0)]);
+        turn.process = vec![1];
+        assert_eq!(turn_rows(0, &turn, true, true, false, false), [Row::User(0), Row::ProcessHead(0), Row::Step(0, 1)]);
+        turn.process.clear();
         turn.answer = Some(1);
-        assert_eq!(turn_rows(0, &turn, true, true, false), [Row::User(0), Row::Answer(0)]);
+        assert_eq!(turn_rows(0, &turn, true, true, false, false), [Row::User(0), Row::Answer(0)]);
+        assert_eq!(Row::Pending.turn(), usize::MAX);
     }
 
     #[test]
     fn the_task_card_sits_between_the_process_and_the_answer() {
         let turn = Turn { user: Some(0), process: vec![1], answer: Some(2), notices: vec![3], ..Turn::default() };
-        let rows = turn_rows(0, &turn, false, true, true);
+        let rows = turn_rows(0, &turn, false, true, true, false);
         let expected =
             [Row::User(0), Row::ProcessHead(0), Row::Step(0, 1), Row::Tasks(0), Row::Answer(0), Row::Notice(0, 3)];
         assert_eq!(rows, expected);

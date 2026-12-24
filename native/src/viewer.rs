@@ -103,7 +103,7 @@ pub fn run() {
         .unwrap_or_else(|error| fail(&format!("대화 파일을 해석할 수 없어요: {error}")));
     let source = args.file.as_ref().map(read).unwrap_or_default();
 
-    gpui_platform::application().with_assets(gpui_kit_assets::Assets).run(move |cx: &mut App| {
+    gpui_platform::application().with_assets(crate::shell_menu::ShellAssets).run(move |cx: &mut App| {
         gpui_component::init(cx);
         theme::register_fonts(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());

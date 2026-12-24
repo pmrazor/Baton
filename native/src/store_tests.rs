@@ -70,7 +70,8 @@ pub struct FakeApi {
     /// When set, saves wait for the test.
     slow_disk: Cell<bool>,
     saves: RefCell<Vec<Later<Result<(), String>>>>,
-    withdrawn: Cell<bool>,
+    /// Answering a question or saving an attachment fails.
+    pub withdrawn: Cell<bool>,
     /// Queued messages the backend holds, whoever they are for.
     pub inbox: RefCell<Vec<InboxItem>>,
     pub merges: RefCell<Vec<Later<Result<MergeReport, HubError>>>>,
@@ -175,6 +176,10 @@ impl Api for FakeApi {
         self.disk.borrow_mut().push(format!("delete {key}"));
         self.files.borrow_mut().remove(key);
         now(Ok(()))
+    }
+    fn save_attachment(&self, folder: &str, name: &str, _: Vec<u8>) -> Reply<Result<String, String>> {
+        assert_eq!(folder, self.dir.to_string_lossy());
+        now(if self.withdrawn.get() { Err("디스크가 꽉 찼어요".into()) } else { Ok(format!("/saved/{name}")) })
     }
     fn flush_sessions(&self, saves: Vec<SessionSave>, deletes: Vec<(String, String)>, _: Duration) -> bool {
         for (folder, key, data) in saves {
@@ -1051,8 +1056,9 @@ fn a_batch_of_events_is_announced_once(cx: &mut TestAppContext) {
     };
     store.update(cx, |store, cx| store.receive((0..5).map(|_| chunk()).collect(), cx));
     store.update(cx, |store, cx| store.receive(vec![("agent-log".into(), json!({ "agentId": "claude", "line": "x" }))], cx));
-    assert_eq!(seen.borrow().len(), 1);
+    assert_eq!(seen.borrow().len(), 2);
     assert_eq!(seen.borrow()[0].sessions[&key].items, ItemChange::From(1));
+    assert!(seen.borrow()[1].logs["claude"] == 1 && !seen.borrow()[1].beyond_logs());
 }
 
 #[gpui::test]

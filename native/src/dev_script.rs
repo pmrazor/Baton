@@ -1,10 +1,10 @@
 //! Development aid (feature `snapshot`, macOS): runs the steps in the file named by
 //! `BATON_NATIVE_SCRIPT` and saves pictures of the window without needing screen recording rights.
 //!
-//! One step per line: `open <folder>`, `new <agent id>`, `type <text>`, `key <keystroke>`,
+//! One step per line: `open <folder>`, `show <chat key>`, `new <agent id>`, `type <text>`, `key <keystroke>`,
 //! `mode <id>`, `config <option> <value>`, `team <id>` (agent mode with that team), `chat` (back to a plain chat),
 //! `lead` / `task` (show the first lead or task chat), `merge` (the first task with changes), `allow` (first option of the first permission request), `idle` (until no agent works or one asks something),
-//! `side files|search|git`, `file <path>`, `diff <path>` (unstaged changes), `front` (closes the front document),
+//! `panel terminal|activity|logs`, `side files|search|git`, `file <path>`, `diff <path>` (unstaged changes), `front` (closes the front document),
 //! `wait <ms>`, `gap <ms>` (waits and prints how long the main thread was blocked at most), `click <x> <y>`,
 //! `right <x> <y>` (right click), `about` (the about dialog), `snap <file.png>`, `quit`.
 
@@ -16,7 +16,7 @@ use gpui::{
 
 use crate::{
     code::Doc,
-    shell_frame::{Frame, SideView},
+    shell_frame::{Frame, PanelTab, SideView},
 };
 
 pub fn run(frame: Entity<Frame>, window: &mut Window, cx: &mut App) {
@@ -39,6 +39,7 @@ async fn run_step(frame: &Entity<Frame>, step: &str, arg: &str, cx: &mut AsyncWi
     let pause = |ms| Duration::from_millis(ms);
     match step {
         "open" => cx.update(|_, cx| store.update(cx, |s, cx| s.open_workspace(arg.to_owned(), cx)))?,
+        "show" => cx.update(|_, cx| store.update(cx, |s, cx| s.activate(arg.to_owned(), cx)))?,
         "new" => cx.update(|_, cx| store.update(cx, |s, cx| s.new_chat(Some(arg.to_owned()), cx)))?,
         "type" => {
             for char in arg.chars() {
@@ -103,6 +104,10 @@ async fn run_step(frame: &Entity<Frame>, step: &str, arg: &str, cx: &mut AsyncWi
         "side" => {
             let view = SideView::from_id(arg).ok_or("files, search or git")?;
             cx.update(|_, cx| frame.update(cx, |frame, cx| frame.reveal_side(view, cx)))?;
+        }
+        "panel" => {
+            let tab = PanelTab::from_id(arg).ok_or("terminal, activity or logs")?;
+            cx.update(|_, cx| frame.update(cx, |frame, cx| frame.open_panel(tab, cx)))?;
         }
         "file" | "diff" | "front" => cx.update(|_, cx| {
             let code = frame.read(cx).code.clone();

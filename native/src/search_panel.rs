@@ -3,25 +3,34 @@
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
+    rc::Rc,
     time::Duration,
 };
 
 use baton_bridge::{FsError, LineMatch, SearchOptions, SearchResult};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Icon, Sizable as _,
-    input::{Enter, Input, InputEvent, InputState, MoveDown, MoveUp},
+    Icon, Sizable as _, VirtualListScrollHandle,
+    input::{self, Enter, Input, InputEvent, InputState, MoveDown, MoveUp},
+    menu::ContextMenuExt as _,
+    v_virtual_list,
 };
 use gpui_kit_assets::IconName;
 
 use crate::{
     code::{Code, CodeEvent, Doc, Place},
+    composer::attach_to_chat,
+    file_tree::{file_icon, menu_item},
+    file_tree_rows::join_native_path,
     shell_menu::Trigger,
     theme::{Tokens, tokens},
 };
 
-const DEBOUNCE: Duration = Duration::from_millis(250);
-const ROW_HEIGHT: Pixels = px(22.);
+const DEBOUNCE: Duration = Duration::from_millis(300);
+/// Typing searches by itself once the query is this long (in UTF-16 units, as in `searchHelpers.ts`).
+const AUTO_SEARCH_MIN_CHARS: usize = 2;
+const FILE_ROW: Pixels = px(24.);
+const LINE_ROW: Pixels = px(22.);
 /// A first match further into the line than this has the head of the line cut off.
 const HEAD_LIMIT: usize = 24;
 const HEAD_KEPT: usize = 12;
@@ -38,6 +47,11 @@ struct Request {
 }
 
 impl Request {
+    /// Too short to be searched without Enter.
+    fn is_short(&self) -> bool {
+        self.query.encode_utf16().count() < AUTO_SEARCH_MIN_CHARS
+    }
+
     fn options(&self) -> SearchOptions {
         SearchOptions {
             case_sensitive: self.case_sensitive,
@@ -56,6 +70,15 @@ enum Row {
     Line(usize, usize),
 }
 
+/// Where the list of one folder is scrolled to.
+struct Scroll(VirtualListScrollHandle);
+
+impl Default for Scroll {
+    fn default() -> Self {
+        Self(VirtualListScrollHandle::new())
+    }
+}
+
 /// A row by what it shows, to find it again in new results.
 type RowId = (String, Option<usize>);
 
@@ -69,8 +92,10 @@ struct Folder {
     reply: Option<Result<SearchResult, FsError>>,
     collapsed: HashSet<String>,
     rows: Vec<Row>,
+    /// The height of each row, for the virtual list.
+    sizes: Rc<Vec<Size<Pixels>>>,
     selected: Option<usize>,
-    scroll: UniformListScrollHandle,
+    scroll: Scroll,
 }
 
 impl Folder {
@@ -89,7 +114,14 @@ impl Folder {
             }
         }
         self.selected = self.selected.filter(|&at| at < rows.len());
+        let height = |row: &Row| if matches!(row, Row::File(_)) { FILE_ROW } else { LINE_ROW };
+        self.sizes = Rc::new(rows.iter().map(|row| size(px(0.), height(row))).collect());
         self.rows = rows;
+    }
+
+    fn all_collapsed(&self) -> bool {
+        let files = self.result().map_or(&[][..], |result| &result.files);
+        !files.is_empty() && files.iter().all(|file| self.collapsed.contains(&file.path))
     }
 
     fn id(&self, row: Row) -> Option<RowId> {
@@ -107,6 +139,7 @@ impl Folder {
         (self.answered, self.reply, self.selected) = (None, None, None);
         self.collapsed.clear();
         self.rows.clear();
+        self.sizes = Rc::default();
     }
 }
 
@@ -133,7 +166,7 @@ impl SearchPanel {
         let mut input = |placeholder: &'static str| cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let query = input("검색");
         let include = input("예: src/**, *.ts");
-        let exclude = input("예: dist, *.lock");
+        let exclude = input("예: dist, *.test.ts");
         let mut subscriptions = vec![
             cx.observe_in(&code, window, |this, _, window, cx| this.sync_folder(window, cx)),
             cx.subscribe(&code, |this, _, event: &CodeEvent, cx| {
@@ -149,13 +182,14 @@ impl SearchPanel {
             subscriptions.push(cx.subscribe_in(state, window, move |this, state, event: &InputEvent, window, cx| {
                 match event {
                     InputEvent::Change => this.edited(cx),
+                    // The box around the input shows the focus.
+                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
                     InputEvent::PressEnter { .. } => {
                         // Enter belongs to the input method while it is composing.
                         if state.update(cx, |state, cx| state.marked_text_range(window, cx).is_none()) {
                             this.submit(is_query, cx);
                         }
                     }
-                    _ => {}
                 }
             }));
         }
@@ -222,6 +256,12 @@ impl SearchPanel {
             self.run(cx);
             return;
         }
+        if data.request.is_short() {
+            // The results of the last search stay until Enter or a longer query.
+            self.typing = None;
+            cx.notify();
+            return;
+        }
         self.typing = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(DEBOUNCE).await;
             let _ = this.update(cx, |this, cx| this.run(cx));
@@ -252,6 +292,11 @@ impl SearchPanel {
 
     /// Searches again without clearing anything: the files changed.
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        // A short query that was never entered stays unsearched.
+        let waiting = self.current().is_some_and(|d| d.request.is_short() && d.answered.as_ref() != Some(&d.request));
+        if waiting {
+            return;
+        }
         if self.running.is_some() {
             self.again = true;
         } else if self.typing.is_none() {
@@ -300,7 +345,7 @@ impl SearchPanel {
         let selected = data.selected.and_then(|at| data.id(*data.rows.get(at)?)).filter(|_| same);
         if !same {
             data.collapsed.clear();
-            data.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            data.scroll.0.scroll_to_item(0, ScrollStrategy::Top);
         }
         data.answered = Some(request);
         data.reply = Some(reply);
@@ -323,7 +368,20 @@ impl SearchPanel {
             Some(at) => at.saturating_sub(1),
         };
         data.selected = Some(at);
-        data.scroll.scroll_to_item(at, ScrollStrategy::Nearest);
+        data.scroll.0.scroll_to_item(at, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn toggle_all(&mut self, cx: &mut Context<Self>) {
+        let Some(data) = self.current_mut() else { return };
+        if data.all_collapsed() {
+            data.collapsed.clear();
+        } else {
+            let paths: Vec<String> = data.result().map_or_else(Vec::new, |r| r.files.iter().map(|f| f.path.clone()).collect());
+            data.collapsed.extend(paths);
+        }
+        data.selected = None;
+        data.rebuild_rows();
         cx.notify();
     }
 
@@ -376,49 +434,52 @@ impl SearchPanel {
         .detach();
     }
 
-    fn form(&self, data: &Folder, cx: &mut Context<Self>) -> Div {
+    fn form(&self, data: &Folder, window: &Window, cx: &mut Context<Self>) -> Div {
         let t = tokens(cx);
-        let toggle = |id, label: &'static str, name: &'static str, on: bool| {
+        let toggle = |id, icon: IconName, name: &'static str, on: bool| {
             let mut button = Trigger::new(id)
                 .justify_center()
-                .h(px(18.))
-                .min_w(px(20.))
-                .px(px(2.))
+                .w(px(22.))
+                .h(px(20.))
                 .rounded(px(4.))
-                .text_size(px(11.))
+                .border_1()
+                .border_color(if on { t.accent } else { transparent_black().into() })
                 .cursor_pointer()
                 .text_color(if on { t.accent } else { t.muted })
                 .when(on, |d| d.bg(t.accent_soft))
                 .named(name)
-                .child(label);
+                .child(Icon::new(icon).size(px(15.)));
             button.hovered = (!on).then(|| (t.hover.into(), t.text.into()));
             button
         };
         let request = &data.request;
-        let toggles = div()
-            .flex()
-            .flex_none()
-            .gap(px(1.))
-            .child(
-                toggle("search-case", "Aa", "대소문자 구분", request.case_sensitive)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle(|r| r.case_sensitive = !r.case_sensitive, cx))),
-            )
-            .child(
-                toggle("search-word", "ab", "단어 단위", request.whole_word)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle(|r| r.whole_word = !r.whole_word, cx))),
-            )
-            .child(
-                toggle("search-regex", ".*", "정규식", request.regex)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle(|r| r.regex = !r.regex, cx))),
-            );
+        let case = toggle("search-case", IconName::CaseSensitive, "대소문자 구분", request.case_sensitive)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle(|r| r.case_sensitive = !r.case_sensitive, cx)));
+        let word = toggle("search-word", IconName::WholeWord, "단어 단위", request.whole_word)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle(|r| r.whole_word = !r.whole_word, cx)));
+        let regex = toggle("search-regex", IconName::Regex, "정규식", request.regex)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle(|r| r.regex = !r.regex, cx)));
+
         let filtered = !request.include.trim().is_empty() || !request.exclude.trim().is_empty();
         let name = if data.globs { "파일 조건 숨기기" } else { "파일 조건 보기" };
-        let more = toggle("search-globs", "…", name, data.globs || filtered).on_click(cx.listener(|this, _, _, cx| {
+        let color = if filtered { t.accent } else if data.globs { t.text } else { t.muted };
+        let mut more = Trigger::new("search-globs")
+            .justify_center()
+            .size(px(22.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .text_color(color)
+            .when(data.globs, |d| d.bg(t.hover))
+            .named(name)
+            .child(Icon::new(IconName::Ellipsis).size(px(15.)));
+        more.hovered = Some((t.hover.into(), if filtered { t.accent } else { t.text }.into()));
+        let more = more.on_click(cx.listener(|this, _, _, cx| {
             if let Some(data) = this.current_mut() {
                 data.globs = !data.globs;
                 cx.notify();
             }
         }));
+
         let query = div()
             .flex()
             .items_center()
@@ -433,69 +494,134 @@ impl SearchPanel {
                 cx.stop_propagation();
                 this.step(true, cx);
             }))
-            .child(div().flex_1().min_w_0().child(Input::new(&self.query).small().suffix(toggles)))
+            // Escape empties the query.
+            .capture_action(cx.listener(|this, _: &input::Escape, window, cx| {
+                let keeps = this.query.update(cx, |query, cx| {
+                    query.marked_text_range(window, cx).is_some() || query.value().is_empty()
+                });
+                if !keeps {
+                    cx.stop_propagation();
+                    this.query.update(cx, |query, cx| query.set_value("", window, cx));
+                    this.edited(cx);
+                }
+            }))
+            .child(
+                input_box(&self.query, window, t, cx)
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(26.))
+                    .gap(px(1.))
+                    .pr(px(3.))
+                    .child(case)
+                    .child(word)
+                    .child(regex),
+            )
             .child(more);
-        let glob = |label: &'static str, input: &Entity<InputState>| {
+        let glob = |label: &'static str, input: &Entity<InputState>, cx: &App| {
             div()
                 .on_action(|_: &Enter, _, _| {})
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(div().text_size(px(11.)).text_color(t.muted).child(label))
-                .child(Input::new(input).small())
+                .child(div().text_size(px(11.5)).line_height(px(18.)).text_color(t.muted).child(label))
+                .child(input_box(input, window, t, cx).h(px(24.)))
         };
-        let error = data.reply.as_ref().and_then(|reply| reply.as_ref().err());
-        let error = error.filter(|error| error.kind == "invalid_query");
+        let filters = data.globs.then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                // As wide as the query's box, not under the "…" button.
+                .mr(px(26.))
+                .child(glob("포함할 파일", &self.include, cx))
+                .child(glob("제외할 파일", &self.exclude, cx))
+        });
         div()
             .flex()
             .flex_col()
             .flex_none()
             .gap(px(6.))
-            .px(px(8.))
-            .py(px(6.))
-            .text_size(px(12.))
+            .pt(px(8.))
+            .pr(px(8.))
+            .pb(px(6.))
+            .pl(px(10.))
             .child(query)
-            .when_some(error, |d, error| {
-                let line = div().debug_selector(|| "search-query-error".into()).text_color(t.danger);
-                d.child(line.child(error.message.clone()))
-            })
-            .when(data.globs, |d| d.child(glob("포함할 파일", &self.include)).child(glob("제외할 파일", &self.exclude)))
+            .children(filters)
+    }
+
+    /// Whether a search whose results are not on screen yet is on its way. Looking again after a
+    /// change on disk is not shown.
+    fn loading(&self, data: &Folder) -> bool {
+        self.running.as_ref().is_some_and(|running| data.answered.as_ref() != Some(running))
+    }
+
+    fn summary_line(&self, data: &Folder, cx: &mut Context<Self>) -> Option<Div> {
+        let t = tokens(cx);
+        let loading = self.loading(data);
+        let (text, color, invalid) = match &data.reply {
+            _ if data.request.query.is_empty() => return None,
+            _ if loading => ("찾는 중...".into(), t.muted, false),
+            Some(Ok(result)) => (summary(result).into(), t.muted, false),
+            Some(Err(error)) => (SharedString::from(error.message.clone()), t.danger, error.kind == "invalid_query"),
+            None => return None,
+        };
+        let text = div().min_w_0().line_height(px(16.)).text_color(color).child(text);
+        let text = if invalid { text.debug_selector(|| "search-query-error".into()) } else { text };
+        let button = data.result().filter(|result| !loading && !result.files.is_empty()).map(|_| {
+            let all = data.all_collapsed();
+            let (icon, name) = if all {
+                (IconName::ChevronsUpDown, "모두 펼치기")
+            } else {
+                (IconName::ChevronsDownUp, "모두 접기")
+            };
+            let mut button = Trigger::new("search-collapse")
+                .justify_center()
+                .size(px(20.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_color(t.muted)
+                .named(name)
+                .child(Icon::new(icon).size(px(13.)));
+            button.hovered = Some((t.hover.into(), t.text.into()));
+            button.on_click(cx.listener(|this, _, _, cx| this.toggle_all(cx)))
+        });
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .min_h(px(22.))
+                .pl(px(10.))
+                .pr(px(6.))
+                .pb(px(2.))
+                .text_size(px(11.5))
+                .child(text)
+                .children(button),
+        )
     }
 
     fn body(&self, data: &Folder, cx: &mut Context<Self>) -> AnyElement {
-        let t = tokens(cx);
-        let note =
-            |text: String, color: Rgba| div().px(px(10.)).py(px(4.)).text_size(px(12.)).text_color(color).child(text);
-        let result = match &data.reply {
-            _ if data.request.query.is_empty() => return div().into_any_element(),
-            Some(Ok(result)) => result,
-            // Shown under the input.
-            Some(Err(error)) if error.kind == "invalid_query" => return div().into_any_element(),
-            Some(Err(error)) => return note(error.message.clone(), t.danger).into_any_element(),
-            None => return note("검색 중…".into(), t.muted).into_any_element(),
-        };
-        let list = uniform_list(
-            "search-rows",
-            data.rows.len(),
-            cx.processor(|this, range: Range<usize>, _, cx| {
-                range.filter_map(|at| this.row(at, cx)).collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&data.scroll)
-        .flex_1()
-        .min_h_0();
+        if data.request.query.is_empty() || data.result().is_none() {
+            return div().into_any_element();
+        }
+        let list = v_virtual_list(cx.entity(), "search-rows", data.sizes.clone(), |this, range, _, cx| {
+            range.filter_map(|at| this.row(at, cx)).collect::<Vec<_>>()
+        })
+        .track_scroll(&data.scroll.0)
+        .size_full()
+        .pt(px(2.))
+        .pb(px(4.));
         div()
-            .flex()
-            .flex_col()
             .flex_1()
             .min_h_0()
-            .child(note(summary(result), t.muted))
-            .when(result.truncated, |d| d.child(note("결과가 많아서 일부만 보여요".into(), t.warn)))
+            .when(self.loading(data), |d| d.opacity(0.6))
             .child(list)
             .into_any_element()
     }
 
-    fn row(&self, at: usize, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+    fn row(&self, at: usize, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = tokens(cx);
         let data = self.current()?;
         let files = &data.result()?.files;
@@ -504,13 +630,12 @@ impl SearchPanel {
             .debug_selector(|| format!("search-row-{at}"))
             .flex()
             .items_center()
-            .gap(px(4.))
+            .gap(px(5.))
             .w_full()
-            .h(ROW_HEIGHT)
             .pr(px(8.))
             .overflow_hidden()
             .whitespace_nowrap()
-            .text_size(px(12.))
+            .text_size(px(12.5))
             .cursor_pointer()
             .when(data.selected == Some(at), |d| d.bg(t.accent_soft))
             .when(data.selected != Some(at), |d| d.hover(|d| d.bg(t.hover)))
@@ -518,35 +643,133 @@ impl SearchPanel {
         Some(match *data.rows.get(at)? {
             Row::File(file) => {
                 let file = files.get(file)?;
-                let (dir, name) = file.path.rsplit_once('/').unwrap_or(("", &file.path));
-                file_row(base, &t, name, dir, file.matches.len(), data.collapsed.contains(&file.path))
+                let count = file.matches.iter().map(|found| found.ranges.len()).sum();
+                let row = file_row(base, &t, &file.path, count, data.collapsed.contains(&file.path));
+                let (path, folder, code) = (file.path.clone(), self.folder.clone()?, self.code.clone());
+                row.context_menu(move |menu, _, _| {
+                    let abs = join_native_path(&folder, &path);
+                    let (code, path, abs_text) = (code.clone(), path.clone(), abs.display().to_string());
+                    menu.min_w(px(210.))
+                        .item(menu_item("파일 열기", "", false, false).on_click(move |_, _, cx| {
+                            code.update(cx, |code, cx| code.open(Doc::file(path.clone()), None, cx));
+                        }))
+                        .separator()
+                        .item(menu_item("경로 복사", "", false, false).on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(abs_text.clone()));
+                        }))
+                        .separator()
+                        .item(menu_item("채팅에 첨부", "", false, false).on_click(move |_, _, cx| {
+                            attach_to_chat(vec![abs.clone()], cx);
+                        }))
+                })
+                .into_any_element()
             }
             Row::Line(file, line) => {
                 let (text, ranges) = shown_preview(files.get(file)?.matches.get(line)?);
-                let style = HighlightStyle { background_color: Some(t.selection.into()), ..Default::default() };
-                let text = StyledText::new(text).with_highlights(ranges.into_iter().map(|range| (range, style)));
-                base.pl(px(24.)).text_color(t.text_2).child(text)
+                base.h(LINE_ROW).pl(px(40.)).child(preview_line(text, ranges, &t)).into_any_element()
             }
         })
     }
 }
 
-fn file_row(base: Stateful<Div>, t: &Tokens, name: &str, dir: &str, count: usize, collapsed: bool) -> Stateful<Div> {
-    let chevron = if collapsed { IconName::ChevronRight } else { IconName::ChevronDown };
-    base.pl(px(6.))
-        .child(Icon::new(chevron).size(px(12.)).text_color(t.muted))
-        .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(name.to_owned()))
-        .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(t.muted).child(dir.to_owned()))
-        .child(div().flex_none().px(px(5.)).rounded(px(6.)).bg(t.surface_3).text_size(px(10.)).child(count.to_string()))
+/// `.search-input-wrap` and `.search-input.boxed`: a bordered box whose border takes the accent
+/// colour, with no ring, while the input has the focus.
+fn input_box(input: &Entity<InputState>, window: &Window, t: Tokens, cx: &App) -> Div {
+    let focused = input.focus_handle(cx).contains_focused(window, cx);
+    div()
+        .flex()
+        .items_center()
+        .rounded(px(5.))
+        .border_1()
+        .border_color(if focused { t.accent } else { t.border })
+        .bg(t.surface)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(input).appearance(false).small().px(px(7.)).text_size(px(12.5))),
+        )
 }
 
+fn file_row(base: Stateful<Div>, t: &Tokens, path: &str, count: usize, collapsed: bool) -> Stateful<Div> {
+    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+    let chevron = if collapsed { IconName::ChevronRight } else { IconName::ChevronDown };
+    let chevron = Icon::new(chevron).size(px(13.)).text_color(t.muted);
+    base.h(FILE_ROW)
+        .pl(px(6.))
+        .child(div().flex().flex_none().justify_center().w(px(14.)).child(chevron))
+        .child(Icon::new(file_icon(path)).flex_none().size(px(14.)).text_color(t.muted))
+        .child(div().flex_none().max_w(relative(0.7)).truncate().child(name.to_owned()))
+        .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(t.muted).child(dir.to_owned()))
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .justify_center()
+                .items_center()
+                .min_w(px(18.))
+                .h(px(16.))
+                .px(px(5.))
+                .rounded(px(8.))
+                .bg(t.surface_3)
+                .text_color(t.text_2)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(count.to_string()),
+        )
+}
+
+/// A line with a box as high as its text behind each match. It stays one run of text, so a long
+/// line is cut off with "…"; the boxes are painted from where the run put its characters.
+fn preview_line(text: String, ranges: Vec<Range<usize>>, t: &Tokens) -> Div {
+    let color = t.search_match;
+    let style = HighlightStyle { color: Some(t.text.into()), ..Default::default() };
+    let styled = StyledText::new(text.clone()).with_highlights(ranges.iter().map(|range| (range.clone(), style)));
+    let layout = styled.layout().clone();
+    let marks = canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            let shown = shown_bytes(&text, &layout.text());
+            for range in &ranges {
+                let (start, end) = (range.start.min(shown), range.end.min(shown));
+                if start == end {
+                    continue;
+                }
+                if let (Some(from), Some(to)) = (layout.position_for_index(start), layout.position_for_index(end)) {
+                    let bounds = Bounds::from_corners(from, point(to.x, from.y + layout.line_height()));
+                    window.paint_quad(fill(bounds, color).corner_radii(px(2.)));
+                }
+            }
+        },
+    )
+    .absolute();
+    div()
+        .flex_1()
+        .min_w_0()
+        .truncate()
+        .line_height(px(15.))
+        .text_color(t.text_2)
+        .child(marks)
+        .child(styled)
+}
+
+/// How many bytes of `text` are on screen when `shown` is what was drawn: all, or a head of it
+/// followed by "…".
+fn shown_bytes(text: &str, shown: &str) -> usize {
+    if shown == text { text.len() } else { shown.strip_suffix('…').unwrap_or(shown).len() }
+}
+
+/// `summaryText` of `searchHelpers.ts`.
 fn summary(result: &SearchResult) -> String {
-    if result.files.is_empty() {
-        return "결과가 없어요".into();
+    if result.truncated {
+        return "결과가 많아 일부만 보여요".into();
     }
     let matches = result.files.iter().flat_map(|file| &file.matches);
-    let count: usize = matches.map(|found| found.ranges.len().max(1)).sum();
-    format!("{}개 파일에서 {count}개 결과", result.files.len())
+    let count: usize = matches.map(|found| found.ranges.len()).sum();
+    if count == 0 {
+        return "결과가 없어요".into();
+    }
+    format!("파일 {}개에서 {count}개 찾음", result.files.len())
 }
 
 /// The byte offset of a UTF-16 offset in `text`; one inside a surrogate pair goes to the start of
@@ -602,23 +825,26 @@ fn shown_preview(found: &LineMatch) -> (String, Vec<Range<usize>>) {
 }
 
 impl Render for SearchPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let header = div()
+        let panel = div()
             .flex()
-            .flex_none()
-            .items_center()
-            .h(px(30.))
-            .px(px(10.))
-            .border_b_1()
-            .border_color(t.border)
-            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_2).child("검색"));
-        let panel = div().flex().flex_col().size_full().min_w_0().min_h_0().bg(t.sidebar).text_color(t.text);
+            .flex_col()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            // Inside the card's corners: GPUI does not clip children to them.
+            .rounded_b(px(9.))
+            .bg(t.sidebar)
+            .text_color(t.text)
+            .text_size(px(12.5));
         let Some(data) = self.current() else {
             let none = div().px(px(12.)).py(px(8.)).text_size(px(12.)).text_color(t.muted);
-            return panel.child(header).child(none.child("열린 폴더가 없어요."));
+            return panel.child(none.child("열린 폴더가 없어요."));
         };
-        panel.child(header).child(self.form(data, cx)).child(self.body(data, cx))
+        let form = self.form(data, window, cx);
+        let summary = self.summary_line(data, cx);
+        panel.child(form).children(summary).child(self.body(data, cx))
     }
 }
 
@@ -654,6 +880,36 @@ mod tests {
         let (text, ranges) = shown_preview(&found(&line, 41, &[[40, 42]]));
         assert!(text.starts_with('…') && text.chars().count() == HEAD_KEPT + 3, "{text}");
         assert_eq!(&text[ranges[0].clone()], "😀");
+    }
+
+    #[test]
+    fn summaries_and_the_shown_part_of_a_cut_line() {
+        let result = |truncated, matches: Vec<LineMatch>| SearchResult {
+            files: vec![baton_bridge::FileMatches { path: "a".into(), matches }],
+            truncated,
+            ..Default::default()
+        };
+        let two = vec![found("aa", 1, &[[0, 1], [1, 2]])];
+        assert_eq!(summary(&result(false, two.clone())), "파일 1개에서 2개 찾음");
+        assert_eq!(summary(&result(true, two)), "결과가 많아 일부만 보여요");
+        assert_eq!(summary(&SearchResult::default()), "결과가 없어요");
+
+        assert_eq!(shown_bytes("abc", "abc"), 3);
+        assert_eq!(shown_bytes("abcdef", "abc…"), 3);
+    }
+
+    #[test]
+    fn every_search_icon_is_bundled() {
+        for icon in [
+            IconName::CaseSensitive,
+            IconName::ChevronsDownUp,
+            IconName::ChevronsUpDown,
+            IconName::Ellipsis,
+            IconName::Regex,
+            IconName::WholeWord,
+        ] {
+            assert!(crate::shell_menu::ShellAssets.load(&icon.path()).unwrap().is_some(), "{icon:?} missing");
+        }
     }
 
     /// Core stops the running search when another starts, so tests that search take turns.
@@ -728,9 +984,10 @@ mod tests {
         assert_eq!(paths(&panel, cx).len(), 2);
         panel.read_with(cx, |panel, _| assert!(panel.current().unwrap().collapsed.contains("src/a.txt")));
 
-        cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-a backspace" } else { "ctrl-a backspace" });
+        cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert!(paths(&panel, cx).is_empty(), "an empty query clears at once");
+        assert_eq!(panel.read_with(cx, |panel, cx| panel.query.read(cx).value().to_string()), "");
     }
 
     #[gpui::test]
@@ -748,6 +1005,9 @@ mod tests {
 
         cx.simulate_input("(");
         wait(cx);
+        assert!(paths(&panel, cx).is_empty(), "one character waits for Enter");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
         assert_eq!(paths(&panel, cx), ["a.txt"]);
         panel.update(cx, |panel, cx| panel.toggle(|r| r.regex = true, cx));
         cx.run_until_parked();
