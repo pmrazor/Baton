@@ -464,16 +464,32 @@ impl Hub {
 
         let mut wanted = self.def(agent_id)?.default_config.clone();
         wanted.extend(config.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let mut configured = false;
         for (config_id, value) in &wanted {
             let params = json!({ "sessionId": session_id, "configId": config_id, "value": value });
             match rt.conn.request("session/set_config_option", params).await {
                 Ok(res) => {
                     if let Some(opts) = res.get("configOptions") {
                         session["configOptions"] = opts.clone();
+                        configured = true;
                     }
                 }
                 Err(e) => self.emit_log(agent_id, &format!("[hub] default config {config_id} 적용 실패: {e}")),
             }
+        }
+        if configured {
+            // The agent may have reported options by itself between the steps above. A front end holds
+            // updates of a session it doesn't know yet and applies them on top of what we return, so
+            // send the final options last.
+            let _ = self.app.emit(
+                "acp-update",
+                json!({
+                    "agentId": agent_id,
+                    "profileId": self.profile_of(self.def(agent_id)?, launch),
+                    "sessionId": session_id,
+                    "update": { "sessionUpdate": "config_option_update", "configOptions": session["configOptions"] },
+                }),
+            );
         }
         self.remember_options(agent_id, &session);
         self.refresh_usage(agent_id, launch);

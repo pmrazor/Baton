@@ -3,6 +3,7 @@
 //! clone or rebuild transcripts.
 
 use crate::event::{AgentUpdate, BackendEvent};
+use crate::team::{InboxItem, Lead, TaskInfo, TaskSession, Team};
 use crate::types::{
     AccountUsage, AgentCommand, AgentInfo, AgentStatus, AgentStatusEntry, Attachment, AuthPrompt,
     AuthStatus, ChatItem, ConfigOption, ElicitationCloseReason, ElicitationRequest, Launch,
@@ -78,6 +79,7 @@ pub struct Changes {
     pub permissions_changed: bool,
     pub elicitations_changed: bool,
     pub auth_prompt_changed: bool,
+    pub teams_changed: bool,
 }
 
 impl Changes {
@@ -92,6 +94,7 @@ impl Changes {
             && !self.permissions_changed
             && !self.elicitations_changed
             && !self.auth_prompt_changed
+            && !self.teams_changed
     }
 
     /// Merge another [`Changes`] report into `self`.
@@ -109,13 +112,14 @@ impl Changes {
         self.permissions_changed |= other.permissions_changed;
         self.elicitations_changed |= other.elicitations_changed;
         self.auth_prompt_changed |= other.auth_prompt_changed;
+        self.teams_changed |= other.teams_changed;
     }
 
-    fn session_meta(&mut self, key: &str) {
+    pub(crate) fn session_meta(&mut self, key: &str) {
         self.sessions.entry(key.to_owned()).or_default().meta = true;
     }
 
-    fn session_item(&mut self, key: &str, item: ItemChange) {
+    pub(crate) fn session_item(&mut self, key: &str, item: ItemChange) {
         if item != ItemChange::None {
             let entry = self.sessions.entry(key.to_owned()).or_default();
             entry.items = entry.items.merge(item);
@@ -159,6 +163,8 @@ pub enum Action {
         launch: Launch,
         config_options: Vec<ConfigOption>,
         modes: Option<SessionModes>,
+        /// Set when it opens in agent mode.
+        lead: Option<Lead>,
     },
     Activate {
         key: Option<String>,
@@ -280,6 +286,39 @@ pub enum Action {
     AuthPrompt {
         prompt: Option<AuthPrompt>,
     },
+    Teams {
+        teams: Vec<Team>,
+    },
+    /// A running lead goes on with another team.
+    LeadTeam {
+        key: String,
+        team_id: String,
+    },
+    /// The conversation was reattached with (`lead`) or without Baton's tools.
+    ModeSwitched {
+        key: String,
+        lead: Option<Lead>,
+        config_options: Vec<ConfigOption>,
+        note: String,
+    },
+    Handoff {
+        from_key: String,
+        to_key: String,
+        to_agent_name: String,
+    },
+    InboxDelivered {
+        key: String,
+        items: Vec<InboxItem>,
+    },
+    TaskUpdate {
+        task: TaskInfo,
+    },
+    TaskSession(Box<TaskSession>),
+    TaskBrief {
+        task: TaskInfo,
+        text: String,
+        attachments: Vec<String>,
+    },
 }
 
 /// Top-level conversation state mutated in place by [`AppState::apply`].
@@ -303,6 +342,8 @@ pub struct AppState {
     /// Logged-in identity per account, keyed by `account_key(agent, profile)`.
     pub identities: BTreeMap<String, AuthStatus>,
     pub profiles: Vec<Profile>,
+    /// Teams a lead can work with, built-in ones included.
+    pub teams: Vec<Team>,
     /// Workspace / chat folders that no longer exist on disk.
     pub missing: Vec<String>,
     /// Updates held for sessions not yet registered (ordered oldest-first for FIFO eviction).
@@ -346,6 +387,7 @@ impl AppState {
             account_usage: BTreeMap::new(),
             identities: BTreeMap::new(),
             profiles: Vec::new(),
+            teams: Vec::new(),
             missing: Vec::new(),
             early: Vec::new(),
             run_prefix: make_run_prefix(),
@@ -371,7 +413,7 @@ impl AppState {
         self.early.len()
     }
 
-    fn next_id(&mut self) -> String {
+    pub(crate) fn next_id(&mut self) -> String {
         self.id_counter += 1;
         format!("{}-{}", self.run_prefix, self.id_counter)
     }
@@ -421,6 +463,12 @@ impl AppState {
                 profile_id,
                 quotas,
             }),
+            BackendEvent::TaskUpdate(task) => self.apply(Action::TaskUpdate { task: *task }),
+            BackendEvent::TaskSession(event) => self.apply(Action::TaskSession(event)),
+            BackendEvent::TaskBrief { task, text, attachments } => {
+                self.apply(Action::TaskBrief { task: *task, text, attachments })
+            }
+            BackendEvent::InboxDelivered { key, items } => self.apply(Action::InboxDelivered { key, items }),
         }
     }
 
@@ -505,6 +553,7 @@ impl AppState {
                 launch,
                 config_options,
                 modes,
+                lead,
             } => {
                 let key = session_key(&agent_id, &session_id);
                 let now = now_ms();
@@ -514,8 +563,6 @@ impl AppState {
                     session_id,
                     cwd: cwd.clone(),
                     title,
-                    items: Vec::new(),
-                    busy: false,
                     config_options,
                     modes,
                     created_at: now,
@@ -523,14 +570,8 @@ impl AppState {
                     draft: true,
                     attached: true,
                     launch,
-                    attach_error: None,
-                    archived: false,
-                    commands: None,
-                    limited: None,
-                    usage: None,
-                    last_turn: None,
-                    queued: Vec::new(),
-                    extra: Map::new(),
+                    lead,
+                    ..Session::default()
                 };
                 self.adopt(session);
                 self.active_key = Some(key.clone());
@@ -548,18 +589,9 @@ impl AppState {
             Action::Activate { key } => {
                 let home = key.as_deref().and_then(|k| {
                     let target = self.sessions.iter().find(|s| s.key == k)?;
-                    if let Some(parent_key) = target
-                        .extra
-                        .get("parent")
-                        .and_then(|p| p.get("key"))
-                        .and_then(Value::as_str)
-                    {
-                        self.sessions
-                            .iter()
-                            .find(|s| s.key == parent_key)
-                            .map(|p| p.cwd.clone())
-                    } else {
-                        Some(target.cwd.clone())
+                    match &target.parent {
+                        Some(parent) => self.session(&parent.key).map(|lead| lead.cwd.clone()),
+                        None => Some(target.cwd.clone()),
                     }
                 });
                 let prev_len = self.sessions.len();
@@ -741,6 +773,7 @@ impl AppState {
                     }
                     s.draft = false;
                     s.updated_at = now;
+                    s.adopt_tasks(&id);
                     let item = match brief_label {
                         Some(label) => ChatItem::Brief {
                             id,
@@ -1003,6 +1036,30 @@ impl AppState {
                     changes.auth_prompt_changed = true;
                 }
             }
+            Action::Teams { teams } => {
+                if self.teams != teams {
+                    self.teams = teams;
+                    changes.teams_changed = true;
+                }
+            }
+            Action::LeadTeam { key, team_id } => {
+                if let Some(lead) = self.session_mut(&key).and_then(|s| s.lead.as_mut()) {
+                    lead.team_id = team_id;
+                    changes.session_meta(&key);
+                }
+            }
+            Action::ModeSwitched { key, lead, config_options, note } => {
+                self.apply_mode_switch(&key, lead, config_options, note, &mut changes);
+            }
+            Action::Handoff { from_key, to_key, to_agent_name } => {
+                self.apply_handoff(&from_key, &to_key, &to_agent_name, &mut changes);
+            }
+            Action::InboxDelivered { key, items } => self.apply_delivered(&key, items, &mut changes),
+            Action::TaskUpdate { task } => self.apply_task(task, &mut changes),
+            Action::TaskSession(event) => self.apply_task_session(*event, &mut changes),
+            Action::TaskBrief { task, text, attachments } => {
+                self.apply_task_brief(&task, text, attachments, &mut changes);
+            }
         }
         changes
     }
@@ -1011,7 +1068,7 @@ impl AppState {
         self.sessions.iter().position(|s| s.key == key)
     }
 
-    fn session_mut(&mut self, key: &str) -> Option<&mut Session> {
+    pub(crate) fn session_mut(&mut self, key: &str) -> Option<&mut Session> {
         self.sessions.iter_mut().find(|s| s.key == key)
     }
 
@@ -1031,7 +1088,7 @@ impl AppState {
         }
     }
 
-    fn adopt(&mut self, mut session: Session) {
+    pub(crate) fn adopt(&mut self, mut session: Session) {
         if let Some(pos) = self.early.iter().position(|(k, _)| k == &session.key) {
             let (_, pending) = self.early.remove(pos);
             let mut dummy = Changes::default();
@@ -1046,7 +1103,7 @@ impl AppState {
         let key = session_key(&u.agent_id, &u.session_id);
         let quotas = quotas_from_update(&u.update);
         if let Some(idx) = self.session_index(&key) {
-            let mut session = std::mem::replace(&mut self.sessions[idx], placeholder_session());
+            let mut session = std::mem::take(&mut self.sessions[idx]);
             self.apply_update_to_session(&mut session, &u.update, changes);
             self.sessions[idx] = session;
         } else {
@@ -1242,33 +1299,6 @@ impl AppState {
             }
             _ => {}
         }
-    }
-}
-
-fn placeholder_session() -> Session {
-    Session {
-        key: String::new(),
-        agent_id: String::new(),
-        session_id: String::new(),
-        cwd: String::new(),
-        title: String::new(),
-        items: Vec::new(),
-        busy: false,
-        config_options: Vec::new(),
-        modes: None,
-        created_at: 0,
-        updated_at: 0,
-        draft: false,
-        attached: false,
-        launch: Launch::new(),
-        attach_error: None,
-        archived: false,
-        commands: None,
-        limited: None,
-        usage: None,
-        last_turn: None,
-        queued: Vec::new(),
-        extra: Map::new(),
     }
 }
 
@@ -1544,7 +1574,7 @@ fn patch_compaction(
     }
 }
 
-fn stamp_turn_duration(items: &mut [ChatItem], now: u64) -> ItemChange {
+pub(crate) fn stamp_turn_duration(items: &mut [ChatItem], now: u64) -> ItemChange {
     let Some(idx) = items
         .iter()
         .rposition(|i| matches!(i, ChatItem::User { .. } | ChatItem::Brief { .. }))
@@ -1699,6 +1729,7 @@ mod tests {
 
     fn created(session_id: &str) -> Action {
         Action::SessionCreated {
+            lead: None,
             agent_id: "claude".to_owned(),
             session_id: session_id.to_owned(),
             cwd: "/work".to_owned(),
@@ -1760,6 +1791,23 @@ mod tests {
             }])
         );
         assert!(state.early_updates("claude:s1").is_none());
+    }
+
+    /// The backend sends a new session's final options last, after any the agent reported while they were being set.
+    #[test]
+    fn the_last_early_options_win() {
+        let model = |value: &str| {
+            json!({ "sessionUpdate": "config_option_update", "configOptions": [
+                { "id": "model", "name": "Model", "type": "select", "currentValue": value, "options": [] }
+            ] })
+        };
+        let mut state = AppState::new();
+        state.apply(update("s1", model("default")));
+        state.apply(update("s1", model("haiku")));
+        state.apply(created("s1"));
+        let options = &state.session("claude:s1").unwrap().config_options;
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].current_value, crate::ConfigValue::String("haiku".to_owned()));
     }
 
     #[test]
@@ -2044,6 +2092,7 @@ mod tests {
             path: "/b".to_owned(),
         });
         state.apply(Action::SessionCreated {
+            lead: None,
             agent_id: "claude".to_owned(),
             session_id: "used".to_owned(),
             cwd: "/a".to_owned(),
@@ -2059,6 +2108,7 @@ mod tests {
             brief_label: None,
         });
         state.apply(Action::SessionCreated {
+            lead: None,
             agent_id: "claude".to_owned(),
             session_id: "draft".to_owned(),
             cwd: "/a".to_owned(),

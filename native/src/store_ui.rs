@@ -7,10 +7,10 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use baton_model::Launch;
+use baton_model::{AUTO_TEAM, Launch};
 use serde_json::{Value, json};
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct UiState {
     pub folders: Vec<String>,
     pub folder: Option<String>,
@@ -19,6 +19,23 @@ pub struct UiState {
     pub last_agent: Option<String>,
     /// Launch options per agent, for its next new chat.
     pub launch: BTreeMap<String, Launch>,
+    /// New chats open in agent mode, with this team.
+    pub agent_mode: bool,
+    pub team: String,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            folders: Vec::new(),
+            folder: None,
+            active: None,
+            last_agent: None,
+            launch: BTreeMap::new(),
+            agent_mode: false,
+            team: AUTO_TEAM.to_owned(),
+        }
+    }
 }
 
 impl UiState {
@@ -35,6 +52,8 @@ impl UiState {
             active: string("active"),
             last_agent: string("lastAgent"),
             launch: value["launch"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), strings(v))).collect(),
+            agent_mode: value["agentMode"].as_bool().unwrap_or(false),
+            team: string("team").unwrap_or_else(|| AUTO_TEAM.to_owned()),
         }
     }
 
@@ -45,6 +64,8 @@ impl UiState {
             "active": self.active,
             "lastAgent": self.last_agent,
             "launch": self.launch,
+            "agentMode": self.agent_mode,
+            "team": self.team,
         })
     }
 }
@@ -92,6 +113,8 @@ mod tests {
             active: Some("claude:1".into()),
             last_agent: Some("claude".into()),
             launch: BTreeMap::from([("claude".into(), Launch::from([("profile".into(), "work".into())]))]),
+            agent_mode: true,
+            team: "mine".into(),
         };
         assert_eq!(UiState::parse(&ui.to_value()), ui);
         assert_eq!(UiState::parse(&json!({ "folders": [1, "/a"], "folder": 3, "launch": [] })).folders, ["/a"]);

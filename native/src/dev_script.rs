@@ -2,7 +2,8 @@
 //! `BATON_NATIVE_SCRIPT` and saves pictures of the window without needing screen recording rights.
 //!
 //! One step per line: `open <folder>`, `new <agent id>`, `type <text>`, `key <keystroke>`,
-//! `mode <id>`, `allow` (first option of the first permission request), `idle` (until no agent works or one asks something),
+//! `mode <id>`, `config <option> <value>`, `team <id>` (agent mode with that team), `chat` (back to a plain chat),
+//! `lead` / `task` (show the first lead or task chat), `merge` (the first task with changes), `allow` (first option of the first permission request), `idle` (until no agent works or one asks something),
 //! `wait <ms>`, `gap <ms>` (waits and prints how long the main thread was blocked at most), `right <x> <y>`
 //! (right click), `snap <file.png>`, `quit`.
 
@@ -52,6 +53,31 @@ async fn run_step(frame: &Entity<Frame>, step: &str, arg: &str, cx: &mut AsyncWi
                 s.set_config(&key, "mode".into(), arg.into(), cx);
             })
         })?,
+        "config" => cx.update(|_, cx| store.update(cx, |s, cx| {
+            let (Some(key), Some((id, value))) = (s.state.active_key.clone(), arg.split_once(' ')) else { return };
+            s.set_config(&key, id.into(), value.into(), cx);
+        }))?,
+        "team" => cx.update(|_, cx| store.update(cx, |s, cx| {
+            let key = s.state.active_key.clone();
+            s.change_mode(key.as_deref(), Some(true), Some(arg.to_owned()), cx);
+        }))?,
+        "chat" => cx.update(|_, cx| store.update(cx, |s, cx| {
+            let key = s.state.active_key.clone();
+            s.change_mode(key.as_deref(), Some(false), None, cx);
+        }))?,
+        "merge" => cx.update(|_, cx| store.update(cx, |s, cx| {
+            let lead = s.state.sessions.iter().find_map(|s| Some((s.key.clone(), s.tasks.iter().find(|t| t.can_review())?.id.clone())));
+            let Some((lead, task)) = lead else { return eprintln!("nothing to merge") };
+            s.merge_task(&lead, &task, None, cx);
+        }))?,
+        "task" => cx.update(|_, cx| store.update(cx, |s, cx| {
+            let Some(key) = s.state.sessions.iter().find(|s| s.parent.is_some()).map(|s| s.key.clone()) else { return eprintln!("no task chat") };
+            s.activate(key, cx);
+        }))?,
+        "lead" => cx.update(|_, cx| store.update(cx, |s, cx| {
+            let Some(key) = s.state.sessions.iter().find(|s| s.lead.is_some()).map(|s| s.key.clone()) else { return eprintln!("no lead") };
+            s.activate(key, cx);
+        }))?,
         "allow" => cx.update(|_, cx| {
             store.update(cx, |s, cx| {
                 let Some(request) = s.state.permissions.first() else { return eprintln!("no permission request") };

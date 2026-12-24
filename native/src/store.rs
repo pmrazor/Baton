@@ -4,7 +4,7 @@
 //! [`StoreEvent::Changed`]. Nobody else talks to the backend or mutates `state`.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     rc::Rc,
     time::{Duration, Instant},
@@ -13,8 +13,8 @@ use std::{
 use baton_bridge::{Backend, Event, Receiver};
 use baton_model::{
     Action, AppState, Attachment, AuthPrompt, BackendEvent, Changes, DEFAULT_PROFILE, ElicitationRequest,
-    HubError, ItemChange, Launch, NoticeTone, Session, SessionChange, TurnStats, installed_agents, is_async_question,
-    profile_of, session_key,
+    HubError, ItemChange, Launch, Lead, NoticeTone, Session, SessionChange, TurnStats, handoff::is_limit_error,
+    installed_agents, is_async_question, profile_of, session_key,
 };
 use gpui::{AppContext as _, Context, EventEmitter, Task};
 use serde_json::Value;
@@ -41,6 +41,10 @@ struct NewChat {
     folder: String,
     agent: String,
     launch: Launch,
+    /// Opens as a lead of this team.
+    team: Option<String>,
+    /// The lead conversation it takes over.
+    handed_from: Option<String>,
 }
 
 pub struct Store {
@@ -57,12 +61,18 @@ pub struct Store {
     /// New key by old key, for conversations that got a new agent session.
     renamed: HashMap<String, String>,
     queue_seq: u64,
+    /// Conversations with a turn started here. A task's chat also has turns the backend starts.
+    turns: HashSet<String>,
+    /// Tasks being merged, discarded or moved.
+    working: HashSet<String>,
     saver: Saver,
     /// When the next save is due, and the timer waiting for it.
     save_timer: Option<(Instant, Task<()>)>,
     /// Persisted besides conversations. Written only once it was read.
     ui: UiState,
     ui_version: u64,
+    /// Something only `ui` knows changed.
+    ui_dirty: bool,
     ui_file: Option<UiFile>,
     loaded: bool,
 }
@@ -76,8 +86,8 @@ fn meta_changed(key: &str) -> Changes {
 
 /// Folder whose `.baton` holds the conversation: a task's chat is kept with its lead.
 fn home_of(state: &AppState, session: &Session) -> Option<String> {
-    match session.extra.get("parent").and_then(|parent| parent["key"].as_str()) {
-        Some(lead) => state.session(lead).map(|s| s.cwd.clone()),
+    match &session.parent {
+        Some(parent) => state.session(&parent.key).map(|s| s.cwd.clone()),
         None => Some(session.cwd.clone()),
     }
 }
@@ -108,10 +118,13 @@ impl Store {
             next_chat: None,
             renamed: HashMap::new(),
             queue_seq: 0,
+            turns: HashSet::new(),
+            working: HashSet::new(),
             saver: Saver::default(),
             save_timer: None,
             ui: UiState::default(),
             ui_version: 0,
+            ui_dirty: false,
             ui_file: None,
             loaded: false,
         }
@@ -153,7 +166,9 @@ impl Store {
         })
         .detach();
 
-        Self { api: Some(api), events, ui_file: Some(file), ..Self::offline(AppState::new()) }
+        let mut state = AppState::new();
+        state.apply(Action::Teams { teams: api.list_teams() });
+        Self { api: Some(api), events, ui_file: Some(file), ..Self::offline(state) }
     }
 
     /// Brings in the conversations of these folders and checks which folders are gone.
@@ -210,7 +225,8 @@ impl Store {
         if self.api.is_some() {
             let now = cx.background_executor().now();
             for (key, change) in &changes.sessions {
-                let Some(session) = self.state.session(key).filter(|s| !s.draft && !Self::is_read_only(s)) else {
+                let Some(session) = self.state.session(key).filter(|s| !s.draft && home_of(&self.state, s).is_some())
+                else {
                     continue;
                 };
                 let items_from = match change.items {
@@ -242,6 +258,9 @@ impl Store {
         let mut agents_moved = false;
         for (name, payload) in batch {
             let Some(event) = BackendEvent::parse(&name, payload) else { continue };
+            if self.is_stale(&event) {
+                continue;
+            }
             agents_moved |= matches!(event, BackendEvent::AgentStatus { .. });
             changes.merge(self.state.apply_event(event));
         }
@@ -257,6 +276,7 @@ impl Store {
             })
             .detach();
         }
+        self.follow_turns(&mut changes, cx);
         changes
     }
 
@@ -279,10 +299,9 @@ impl Store {
 
     // ---- questions views ask ----
 
-    /// Agent-team conversations and finished tasks can only be read here.
+    /// The chat of a task whose worktree is gone can only be read.
     pub fn is_read_only(session: &Session) -> bool {
-        let team = |field: &str| session.extra.get(field).is_some_and(|value| !value.is_null());
-        session.archived || team("parent") || team("lead")
+        session.archived
     }
 
     /// Whether the conversation is being reconnected to its agent.
@@ -335,22 +354,28 @@ impl Store {
     /// Like [`Self::new_chat`], changing some of the agent's remembered launch options (account, …).
     pub fn new_chat_with(&mut self, agent_id: Option<String>, launch: Launch, cx: &mut Context<Self>) {
         let Some(folder) = self.state.workspace.clone() else { return };
-        if self.api.is_none() || self.connecting.is_some() || self.state.agents.is_empty() {
-            return;
-        }
         let usable = installed_agents(&self.state.agents);
         let last = self.ui.last_agent.as_ref().and_then(|last| usable.iter().find(|a| &a.id == last));
         let agent = agent_id.or_else(|| last.or(usable.first()).map(|a| a.id.clone()));
+        let team = self.ui.agent_mode.then(|| self.team_id().to_owned());
+        self.open_chat(NewChat { folder, agent: agent.unwrap_or_default(), launch, team, handed_from: None }, cx);
+    }
+
+    /// `launch` changes some of the remembered options; an empty `agent` means there is none.
+    fn open_chat(&mut self, chat: NewChat, cx: &mut Context<Self>) {
+        if self.api.is_none() || self.connecting.is_some() || self.state.agents.is_empty() {
+            return;
+        }
+        let NewChat { folder, agent, launch, team, handed_from } = chat;
         let missing = self.state.missing.contains(&folder);
-        let (Some(agent), false) = (agent.clone(), missing) else {
+        if missing || agent.is_empty() {
             let message = match missing {
                 true => format!("작업 폴더를 찾을 수 없어요: {folder}"),
                 false => "설치된 에이전트가 없어요. 먼저 에이전트를 설치해 주세요.".into(),
             };
-            let agent_id = agent.unwrap_or_default();
-            let prompt = AuthPrompt { agent_id, profile_id: DEFAULT_PROFILE.into(), message, methods: vec![] };
+            let prompt = AuthPrompt { agent_id: agent, profile_id: DEFAULT_PROFILE.into(), message, methods: vec![] };
             return self.apply(Action::AuthPrompt { prompt: Some(prompt) }, cx);
-        };
+        }
         let mut options = self.ui.launch.get(&agent).cloned().unwrap_or_default();
         options.extend(launch);
 
@@ -358,16 +383,15 @@ impl Store {
         let changes = self.state.apply(Action::DropDrafts);
         self.save_ui(cx);
         self.emit(changes, cx);
-        self.next_chat = Some(NewChat { folder, agent, launch: options });
+        self.next_chat = Some(NewChat { folder, agent, launch: options, team, handed_from });
         if self.attaching.is_none() {
             self.open_next_chat(cx);
         }
     }
 
     fn open_next_chat(&mut self, cx: &mut Context<Self>) {
-        let Some(api) = &self.api else { return };
-        let Some(NewChat { folder, agent, launch }) = self.next_chat.take() else { return };
-        let reply = api.new_session(&agent, &folder, &launch);
+        let Some(NewChat { folder, agent, launch, team, handed_from }) = self.next_chat.take() else { return };
+        let Some(reply) = self.open_session(&agent, &folder, &launch, team.as_deref()) else { return };
         cx.spawn(async move |this, cx| {
             let result = reply.await;
             this.update(cx, |this, cx| {
@@ -378,7 +402,9 @@ impl Store {
                     Ok(opened) => {
                         this.ui.last_agent = Some(agent.clone());
                         this.ui.launch.insert(agent.clone(), launch.clone());
-                        this.state.apply(Action::SessionCreated {
+                        let key = session_key(&agent, &opened.session_id);
+                        let mut changes = this.state.apply(Action::SessionCreated {
+                            lead: team.map(|team_id| Lead { team_id }),
                             agent_id: agent,
                             session_id: opened.session_id,
                             cwd: folder,
@@ -386,7 +412,11 @@ impl Store {
                             launch,
                             config_options: opened.config_options,
                             modes: opened.modes,
-                        })
+                        });
+                        if let Some(from) = handed_from {
+                            changes.merge(this.hand_over(&from, &key, cx));
+                        }
+                        changes
                     }
                     Err(error) => {
                         this.state.apply(Action::AuthPrompt { prompt: Some(prompt_for(agent, &launch, error)) })
@@ -400,6 +430,20 @@ impl Store {
             .ok();
         })
         .detach();
+    }
+
+    fn open_session(
+        &self,
+        agent: &str,
+        folder: &str,
+        launch: &Launch,
+        team: Option<&str>,
+    ) -> Option<Reply<Result<Value, HubError>>> {
+        let api = self.api.as_ref()?;
+        Some(match team {
+            Some(team) => api.new_lead_session(agent, folder, launch, team),
+            None => api.new_session(agent, folder, launch),
+        })
     }
 
     /// Makes the conversation active and reconnects it to its agent if needed.
@@ -429,13 +473,22 @@ impl Store {
         if s.attached || s.draft || s.attach_error.is_some() || Self::is_read_only(s) {
             return;
         }
+        let is_task = s.parent.is_some();
+        // Worktrees come and go, so the list from the start of the app doesn't tell.
+        if is_task && !Path::new(&s.cwd).is_dir() {
+            return self.archive(key, None, cx);
+        }
         if self.state.missing.contains(&s.cwd) {
             let error = format!("작업 폴더를 찾을 수 없어요: {}", s.cwd);
             let changes = self.state.apply(Action::AttachFailed { key: key.into(), error });
             return self.emit(changes, cx);
         }
         let (agent, session, cwd, launch) = (s.agent_id.clone(), s.session_id.clone(), s.cwd.clone(), s.launch.clone());
-        let resumed = api.resume_session(&agent, &session, &cwd, &launch);
+        let team = s.lead.as_ref().map(|lead| lead.team_id.clone());
+        let resumed = match &team {
+            Some(team) => api.resume_lead_session((&agent, &session), &cwd, &launch, team),
+            None => api.resume_session(&agent, &session, &cwd, &launch),
+        };
         let key = key.to_owned();
         self.attaching = Some(key.clone());
         self.emit(meta_changed(&key), cx);
@@ -453,10 +506,14 @@ impl Store {
                     }
                     key
                 }
+                Err(error) if is_task => {
+                    this.update(cx, |this, cx| this.archive(&key, Some(&error.message), cx)).ok();
+                    key
+                }
                 Err(error) => {
                     // Not kept across the wait: the backend stops when the store lets go of it.
                     let open = |this: &mut Self, _: &mut Context<Self>| {
-                        Some(this.api.as_ref()?.new_session(&agent, &cwd, &launch))
+                        this.open_session(&agent, &cwd, &launch, team.as_deref())
                     };
                     let Some(reply) = this.update(cx, open).ok().flatten() else { return };
                     let result = reply.await;
@@ -524,6 +581,7 @@ impl Store {
                 );
                 changes.merge(self.state.apply(Action::Notice { key: new_key.clone(), text, tone: NoticeTone::Info }));
                 if new_key != key {
+                    changes.merge(self.adopt_tasks(&key, &new_key));
                     self.saver.renamed(home.unwrap_or_default(), &key, &new_key);
                     self.renamed.insert(key, new_key.clone());
                 }
@@ -557,13 +615,17 @@ impl Store {
         let Some(api) = self.api.clone() else { return };
         let key = self.current_key(&key).to_owned();
         // A lead's task chats go with it. Folders are looked up before the lead is gone.
-        let is_child = |s: &Session| s.extra.get("parent").is_some_and(|parent| parent["key"] == *key);
+        let is_child = |s: &Session| s.parent.as_ref().is_some_and(|parent| parent.key == key);
         let doomed = self.state.sessions.iter().filter(|s| s.key == key || is_child(s));
         let doomed: Vec<_> = doomed.map(|s| (s.key.clone(), home_of(&self.state, s))).collect();
         let mut changes = Changes::default();
         for (key, home) in doomed {
             if let Some(s) = self.state.session(&key) {
-                if s.busy {
+                if s.lead.is_some() || s.parent.is_some() {
+                    api.inbox_take((&s.agent_id, &s.session_id));
+                }
+                // Tasks may go on after their lead's turn.
+                if s.busy || s.tasks.iter().any(|task| task.status.is_active()) {
                     drop(api.cancel_prompt(&s.agent_id, &s.session_id));
                 }
                 // Otherwise the agent would offer it again as an earlier session.
@@ -586,26 +648,37 @@ impl Store {
         if text.trim().is_empty() && attachments.is_empty() {
             return;
         }
-        let (agent_id, session_id, wait) = (s.agent_id.clone(), s.session_id.clone(), s.busy || !s.attached);
+        let (agent_id, session_id) = (s.agent_id.clone(), s.session_id.clone());
+        let wait = s.busy || !s.attached || self.is_attaching(key);
         // The user answers in their own words.
         let mut changes = self.state.apply(Action::ElicitationDropLate { agent_id, session_id });
         changes.merge(if wait {
-            self.queue_seq += 1;
-            let id = format!("q-{}", self.queue_seq);
-            self.state.apply(Action::QueueMessage { key: key.into(), id, text, attachments })
+            self.queue(key, text, attachments)
         } else {
-            self.start_turn(key, text, attachments, cx)
+            self.start_turn(key, text, attachments, None, cx)
         });
         self.commit(changes, cx);
     }
 
-    fn start_turn(&mut self, key: &str, text: String, attachments: Vec<Attachment>, cx: &mut Context<Self>) -> Changes {
+    /// `brief_label` is set for a message the app wrote itself.
+    fn start_turn(
+        &mut self,
+        key: &str,
+        text: String,
+        attachments: Vec<Attachment>,
+        brief_label: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Changes {
         let (Some(api), Some(s)) = (&self.api, self.state.session(key)) else { return Changes::default() };
         let files = attachments.iter().map(|a| a.path.clone()).collect();
         let reply = api.send_prompt(&s.agent_id, &s.session_id, &text, files);
+        if let Some(parent) = &s.parent {
+            api.task_note(&parent.task_id, &team::with_files(&text, &attachments));
+        }
         let started = cx.background_executor().now();
         let key = key.to_owned();
-        let message = Action::UserMessage { key: key.clone(), text, attachments, brief_label: None };
+        self.turns.insert(key.clone());
+        let message = Action::UserMessage { key: key.clone(), text, attachments, brief_label };
         let mut changes = self.state.apply(message);
         changes.merge(self.state.apply(Action::Busy { key: key.clone(), busy: true }));
         cx.spawn(async move |this, cx| {
@@ -622,8 +695,10 @@ impl Store {
 
     fn finish_turn(&mut self, key: &str, result: Result<Value, HubError>, took: Duration, cx: &mut Context<Self>) {
         let mut changes = self.catch_up(cx);
+        self.turns.remove(key);
         let Some(s) = self.state.session(key) else { return self.commit(changes, cx) };
-        let (agent, launch) = (s.agent_id.clone(), s.launch.clone());
+        let (agent, launch, is_lead) = (s.agent_id.clone(), s.launch.clone(), s.lead.is_some());
+        let mut limited = false;
         let notice = match result {
             Ok(reply) => {
                 let tokens = |field: &str| reply["usage"][field].as_u64();
@@ -646,45 +721,48 @@ impl Store {
                     let prompt = Some(prompt_for(agent, &launch, error.clone()));
                     changes.merge(self.state.apply(Action::AuthPrompt { prompt }));
                 }
+                limited = is_lead && is_limit_error(&error.message);
                 Some((error.message, NoticeTone::Error))
             }
         };
         if let Some((text, tone)) = notice {
             changes.merge(self.state.apply(Action::Notice { key: key.into(), text, tone }));
         }
-        changes.merge(self.state.apply(Action::Busy { key: key.into(), busy: false }));
+        if limited {
+            changes.merge(self.state.apply(Action::SessionLimited { key: key.into(), resets_at: None }));
+        }
+        let busy = self.is_task_turn(key);
+        changes.merge(self.state.apply(Action::Busy { key: key.into(), busy }));
         changes.merge(self.send_queued(key, cx));
         self.commit(changes, cx);
     }
 
     /// Sends everything queued as one message, if the agent can take it now.
     fn send_queued(&mut self, key: &str, cx: &mut Context<Self>) -> Changes {
-        let ready = self.state.session(key).filter(|s| s.attached && !s.busy);
-        let queued = ready.map(|s| s.queued.clone()).unwrap_or_default();
-        let mut changes = Changes::default();
+        let ready = |s: &&Session| s.attached && !s.busy && !self.is_attaching(key);
+        if self.state.session(key).filter(ready).is_none() {
+            return Changes::default();
+        }
+        let (queued, mut changes) = self.take_queued(key);
         if queued.is_empty() {
             return changes;
         }
-        let texts: Vec<_> = queued.iter().map(|q| q.text.as_str()).filter(|text| !text.is_empty()).collect();
+        let texts: Vec<_> = queued.iter().map(|(text, _)| text.as_str()).filter(|text| !text.is_empty()).collect();
         let text = texts.join("\n\n");
-        let mut attachments = Vec::new();
-        for message in queued {
-            attachments.extend(message.attachments);
-            changes.merge(self.state.apply(Action::UnqueueMessage { key: key.into(), id: message.id }));
-        }
-        changes.merge(self.start_turn(key, text, attachments, cx));
+        let attachments = queued.into_iter().flat_map(|(_, attachments)| attachments).collect();
+        changes.merge(self.start_turn(key, text, attachments, None, cx));
         changes
-    }
-
-    pub fn unqueue(&mut self, key: &str, id: &str, cx: &mut Context<Self>) {
-        self.apply(Action::UnqueueMessage { key: key.into(), id: id.into() }, cx);
     }
 
     /// Stops the running turn. Queued messages are sent once it ended.
     pub fn cancel(&mut self, key: &str, cx: &mut Context<Self>) {
         let (Some(api), Some(s)) = (&self.api, self.state.session(key).filter(|s| s.busy)) else { return };
         drop(api.cancel_prompt(&s.agent_id, &s.session_id));
-        let changes = self.drop_permissions(key);
+        let mut changes = self.drop_permissions(key);
+        // The backend stops a lead's tasks as well.
+        for task in self.task_chats(key) {
+            changes.merge(self.drop_permissions(&task));
+        }
         self.commit(changes, cx);
     }
 
@@ -794,7 +872,7 @@ impl Store {
         let Some(file) = self.ui_file.clone().filter(|_| self.loaded) else { return };
         let mut ui = self.current_ui();
         std::mem::swap(&mut self.ui, &mut ui);
-        if self.ui_version > 0 && self.ui == ui {
+        if !std::mem::take(&mut self.ui_dirty) && self.ui_version > 0 && self.ui == ui {
             return;
         }
         self.ui_version += 1;
@@ -809,6 +887,8 @@ impl Store {
             active: self.state.active_key.clone(),
             last_agent: self.ui.last_agent.clone(),
             launch: self.ui.launch.clone(),
+            agent_mode: self.ui.agent_mode,
+            team: self.ui.team.clone(),
         }
     }
 
@@ -855,9 +935,9 @@ impl Store {
             };
             let mut result = Ok(());
             if let Some(copy) = copy {
-                let folder = copy.cwd.clone();
                 let data = cx.background_spawn(async move { copy.to_saved_value() }).await;
                 let reply = this.update(cx, |this, _| {
+                    let folder = home_of(&this.state, this.state.session(&key)?)?;
                     let api = this.api.clone().filter(|_| this.saver.writing(&key))?;
                     Some(api.save_session(&folder, &key, data))
                 });
@@ -895,16 +975,15 @@ impl Store {
     pub fn shutdown(&mut self) {
         let Some(api) = self.api.take() else { return };
         let deadline = Instant::now() + QUIT_SAVE;
+        let mut late = Changes::default();
         for (name, payload) in self.events.take().map(|events| events.drain()).unwrap_or_default() {
             if let Some(event) = BackendEvent::parse(&name, payload) {
-                self.state.apply_event(event);
+                late.merge(self.state.apply_event(event));
             }
         }
-        // Busy ones are written in any case: the events above may have changed them.
-        let unsaved = |s: &&Session| {
-            !s.draft && !Self::is_read_only(s) && (s.busy || self.saver.is_unsaved(&s.key))
-        };
-        let saves: Vec<_> = self.state.sessions.iter().filter(unsaved).map(|s| (s.cwd.clone(), s.key.clone(), s.to_saved_value())).collect();
+        let unsaved = |s: &&Session| !s.draft && (late.sessions.contains_key(&s.key) || self.saver.is_unsaved(&s.key));
+        let file = |s: &Session| Some((home_of(&self.state, s)?, s.key.clone(), s.to_saved_value()));
+        let saves: Vec<_> = self.state.sessions.iter().filter(unsaved).filter_map(file).collect();
         let deletes = self.saver.waiting_deletions();
         if !api.flush_sessions(saves, deletes, deadline.saturating_duration_since(Instant::now())) {
             eprintln!("종료하면서 저장하지 못한 대화가 있어요");
@@ -915,6 +994,9 @@ impl Store {
         api.shutdown();
     }
 }
+
+#[path = "store_team.rs"]
+mod team;
 
 #[cfg(test)]
 #[path = "store_tests.rs"]

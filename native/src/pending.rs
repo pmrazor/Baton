@@ -669,6 +669,7 @@ mod tests {
             }],
         });
         state.apply(Action::SessionCreated {
+            lead: None,
             agent_id: "claude".to_owned(),
             session_id: "s1".to_owned(),
             cwd: "/work".to_owned(),

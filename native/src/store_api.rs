@@ -3,7 +3,10 @@
 use std::{future::Future, path::PathBuf, pin::Pin, time::Duration};
 
 use baton_bridge::{Backend, SessionSave};
-use baton_model::{AgentInfo, ConfigOption, HubError, Launch, SessionModes};
+use baton_model::{
+    AgentInfo, ApplyOutcome, ConfigOption, HubError, InboxItem, Launch, MergeReport, SessionModes, TaskChanges, Team,
+    UnmergedPatch,
+};
 use serde_json::Value;
 
 /// The work starts with the call; dropping the reply doesn't stop it.
@@ -26,17 +29,59 @@ pub trait Api {
     fn delete_session(&self, folder: &str, key: &str) -> Reply<Result<(), String>>;
     fn flush_sessions(&self, saves: Vec<SessionSave>, deletes: Vec<(String, String)>, timeout: Duration) -> bool;
     fn shutdown(&self);
+
+    // Agent mode. A session is `(agent, session id)`.
+    fn new_lead_session(&self, agent: &str, cwd: &str, launch: &Launch, team: &str) -> Reply<Result<Value, HubError>>;
+    fn resume_lead_session(&self, session: (&str, &str), cwd: &str, launch: &Launch, team: &str) -> Reply<Result<Value, HubError>>;
+    /// `team: None` goes back to a plain chat.
+    fn switch_mode(&self, session: (&str, &str), cwd: &str, team: Option<String>) -> Reply<Result<Value, HubError>>;
+    fn set_lead_team(&self, session: (&str, &str), team: &str);
+    fn handoff_lead(&self, from: (&str, &str), to: (&str, &str));
+    fn task_note(&self, task: &str, text: &str);
+    fn inbox_push(&self, session: (&str, &str), id: &str, text: &str, files: Vec<String>);
+    /// False if the message was delivered already.
+    fn inbox_remove(&self, session: (&str, &str), id: &str) -> bool;
+    fn inbox_take(&self, session: (&str, &str)) -> Vec<InboxItem>;
+    fn merge_task(&self, task: &str, files: Option<Vec<String>>) -> Reply<Result<MergeReport, HubError>>;
+    fn discard_task(&self, task: &str) -> Reply<Result<(), HubError>>;
+    fn task_changes(&self, task: &str) -> Reply<Result<TaskChanges, HubError>>;
+    fn reassign_task(&self, task: &str) -> Reply<Result<(), String>>;
+    fn list_teams(&self) -> Vec<Team>;
+    fn save_team(&self, team: &Team) -> Result<(), HubError>;
+    fn read_team_file(&self, path: &str) -> Reply<Result<Vec<Team>, HubError>>;
+    fn list_unmerged(&self, folder: &str) -> Reply<Result<Vec<UnmergedPatch>, String>>;
+    fn apply_unmerged(&self, folder: &str, file: &str) -> Reply<Result<ApplyOutcome, String>>;
+    fn delete_unmerged(&self, folder: &str, file: &str) -> Reply<Result<(), String>>;
+}
+
+/// The same data in another crate's type. The shapes match, so this only fails on a mistake in them.
+fn convert<T: serde::de::DeserializeOwned>(value: impl serde::Serialize) -> Result<T, HubError> {
+    serde_json::to_value(value).and_then(serde_json::from_value).map_err(|error| HubError {
+        message: format!("백엔드의 응답을 읽지 못했어요: {error}"),
+        auth_required: false,
+        auth_methods: None,
+    })
+}
+
+fn converted<T, U>(reply: Reply<Result<T, HubError>>) -> Reply<Result<U, HubError>>
+where
+    T: serde::Serialize + Send + 'static,
+    U: serde::de::DeserializeOwned + 'static,
+{
+    Box::pin(async move { convert(reply.await?) })
+}
+
+fn hub_error(e: baton_bridge::HubError) -> HubError {
+    HubError {
+        message: e.message,
+        auth_required: e.auth_required,
+        auth_methods: serde_json::from_value(e.auth_methods).unwrap_or_default(),
+    }
 }
 
 /// Boxes a backend future, turning the bridge's error into the model's.
 fn hub<T: 'static>(reply: impl Future<Output = Result<T, baton_bridge::HubError>> + Send + 'static) -> Reply<Result<T, HubError>> {
-    Box::pin(async move {
-        reply.await.map_err(|e| HubError {
-            message: e.message,
-            auth_required: e.auth_required,
-            auth_methods: serde_json::from_value(e.auth_methods).unwrap_or_default(),
-        })
-    })
+    Box::pin(async move { reply.await.map_err(hub_error) })
 }
 
 fn launch_map(launch: &Launch) -> Option<baton_bridge::Launch> {
@@ -111,6 +156,86 @@ impl Api for Backend {
 
     fn shutdown(&self) {
         Backend::shutdown(self);
+    }
+
+    fn new_lead_session(&self, agent: &str, cwd: &str, launch: &Launch, team: &str) -> Reply<Result<Value, HubError>> {
+        hub(Backend::new_lead_session(self, agent, cwd, launch_map(launch), team))
+    }
+
+    fn resume_lead_session(&self, session: (&str, &str), cwd: &str, launch: &Launch, team: &str) -> Reply<Result<Value, HubError>> {
+        hub(Backend::resume_lead_session(self, session, cwd, launch_map(launch), team))
+    }
+
+    fn switch_mode(&self, session: (&str, &str), cwd: &str, team: Option<String>) -> Reply<Result<Value, HubError>> {
+        hub(Backend::switch_mode(self, session, cwd, team))
+    }
+
+    fn set_lead_team(&self, session: (&str, &str), team: &str) {
+        Backend::set_lead_team(self, session, team);
+    }
+
+    fn handoff_lead(&self, from: (&str, &str), to: (&str, &str)) {
+        Backend::handoff_lead(self, from, to);
+    }
+
+    fn task_note(&self, task: &str, text: &str) {
+        Backend::task_note(self, task, text);
+    }
+
+    fn inbox_push(&self, session: (&str, &str), id: &str, text: &str, files: Vec<String>) {
+        Backend::inbox_push(self, session, id.to_owned(), text.to_owned(), files);
+    }
+
+    fn inbox_remove(&self, session: (&str, &str), id: &str) -> bool {
+        Backend::inbox_remove(self, session, id)
+    }
+
+    fn inbox_take(&self, session: (&str, &str)) -> Vec<InboxItem> {
+        let taken = Backend::inbox_take(self, session).into_iter();
+        taken.map(|m| InboxItem { id: m.id, text: m.text, attachments: m.attachments }).collect()
+    }
+
+    fn merge_task(&self, task: &str, files: Option<Vec<String>>) -> Reply<Result<MergeReport, HubError>> {
+        converted(hub(Backend::merge_task(self, task, files)))
+    }
+
+    fn discard_task(&self, task: &str) -> Reply<Result<(), HubError>> {
+        let reply = Backend::discard_task(self, task);
+        hub(async move { reply.await.map(drop) })
+    }
+
+    fn task_changes(&self, task: &str) -> Reply<Result<TaskChanges, HubError>> {
+        converted(hub(Backend::task_changes(self, task)))
+    }
+
+    fn reassign_task(&self, task: &str) -> Reply<Result<(), String>> {
+        Box::pin(Backend::reassign_task(self, task))
+    }
+
+    fn list_teams(&self) -> Vec<Team> {
+        Backend::list_teams(self).into_iter().filter_map(|team| convert(team).ok()).collect()
+    }
+
+    fn save_team(&self, team: &Team) -> Result<(), HubError> {
+        Backend::save_team(self, convert(team)?).map(drop).map_err(hub_error)
+    }
+
+    fn read_team_file(&self, path: &str) -> Reply<Result<Vec<Team>, HubError>> {
+        converted(hub(Backend::teams_import_read(self, path.to_owned())))
+    }
+
+    fn list_unmerged(&self, folder: &str) -> Reply<Result<Vec<UnmergedPatch>, String>> {
+        let reply = Backend::list_unmerged(self, folder);
+        Box::pin(async move { convert(reply.await?).map_err(|e| e.message) })
+    }
+
+    fn apply_unmerged(&self, folder: &str, file: &str) -> Reply<Result<ApplyOutcome, String>> {
+        let reply = Backend::apply_unmerged(self, folder, file);
+        Box::pin(async move { convert(reply.await?).map_err(|e| e.message) })
+    }
+
+    fn delete_unmerged(&self, folder: &str, file: &str) -> Reply<Result<(), String>> {
+        Box::pin(Backend::delete_unmerged(self, folder, file))
     }
 }
 

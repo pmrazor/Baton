@@ -1,10 +1,13 @@
 //! `--demo [empty | no-agent | auth | connecting]`: the window with sample data and no backend, to look at the
 //! frame. Nothing is read or saved. The tests use the same sample data.
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use baton_model::{
-    Action, AgentInfo, AppState, AuthPrompt, PermissionOption, PermissionRequest, Session,
+    AUTO_TEAM, Action, AgentInfo, AppState, AuthPrompt, ChatItem, Lead, MergeState, PermissionOption,
+    PermissionRequest, Session, TaskInfo, TaskParent, TaskStatus, TaskUsage,
 };
-use serde_json::{Value, json};
+use serde_json::{Map, json};
 
 use crate::store::Store;
 
@@ -21,23 +24,10 @@ pub fn session(key: &str, cwd: &str, updated_at: u64) -> Session {
         session_id: key.split_once(':').map_or(key, |(_, id)| id).into(),
         cwd: cwd.into(),
         title: format!("대화 {key}"),
-        items: Vec::new(),
-        busy: false,
-        config_options: Vec::new(),
-        modes: None,
         created_at: updated_at,
         updated_at,
-        draft: false,
         attached: true,
-        launch: Default::default(),
-        attach_error: None,
-        archived: false,
-        commands: None,
-        limited: None,
-        usage: None,
-        last_turn: None,
-        queued: Vec::new(),
-        extra: Default::default(),
+        ..Session::default()
     }
 }
 
@@ -75,32 +65,77 @@ pub fn sample() -> AppState {
     for path in ["/예시/website", "/예시/baton"] {
         state.apply(Action::WorkspaceAdd { path: path.into() });
     }
-    let make = |agent: &str, id: &str, cwd: &str, title: &str, at: u64, extra: Value| Session {
+    let make = |agent: &str, id: &str, cwd: &str, title: &str, at: u64| Session {
         agent_id: agent.into(),
         title: title.into(),
-        extra: extra.as_object().cloned().unwrap_or_default(),
         ..session(&format!("{agent}:{id}"), cwd, at)
     };
-    let task = |id: &str, status: &str, merge: &str| {
-        json!({ "id": id, "status": status, "isolated": true, "mergeState": merge, "changes": ["src/a.rs"] })
+    let task = |id: &str, title: &str, status: TaskStatus, merge: MergeState| TaskInfo {
+        id: id.into(),
+        lead_agent_id: "claude".into(),
+        lead_session_id: "1".into(),
+        title: title.into(),
+        member_name: "Codex 구현".into(),
+        agent_id: "codex".into(),
+        session_id: Some(id.into()),
+        status,
+        writes: true,
+        isolated: true,
+        merge_state: Some(merge),
+        changes: vec!["M src/a.rs".into()],
+        turn_id: Some("lead-1".into()),
+        ..TaskInfo::default()
     };
-    let child = |id: &str| json!({ "parent": { "key": "claude:1", "taskId": id } });
-    let baton = "/예시/baton";
-    let lead = json!({
-        "lead": {},
-        "tasks": [task("t1", "running", "none"), task("t2", "done", "pending"), task("t3", "done", "merged")],
-    });
-    state.sessions = vec![
-        make("claude", "1", baton, "GPUI 화면으로 옮기기", 90, lead),
-        make("codex", "t1", "/tmp/w1", "제목 표시줄 만들기", 80, child("t1")),
-        make("antigravity", "t2", "/tmp/w2", "색 토큰 옮기기", 70, child("t2")),
-        make("claude", "t3", "/tmp/w3", "글꼴 확인", 60, child("t3")),
-        make("codex", "2", baton, "검색이 느린 이유 찾기", 85, Value::Null),
-        make("antigravity", "3", baton, "릴리스 노트 초안을 짧고 읽기 쉽게 다듬기", 75, Value::Null),
-        make("claude", "4", baton, "의존성 정리", 65, Value::Null),
-        make("claude", "5", "/예시/website", "첫 화면 문구", 50, Value::Null),
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    // Started `ago` seconds ago and, unless it still runs, ran for `took`.
+    let timed = |task: TaskInfo, ago: u64, took: Option<u64>| TaskInfo {
+        started_at: Some(now - ago * 1000),
+        ended_at: took.map(|took| now - (ago - took) * 1000),
+        ..task
+    };
+    let usage = TaskUsage { input_tokens: 12_400, output_tokens: 3_100, cached_read_tokens: 86_000, ..TaskUsage::default() };
+    let items = vec![
+        ChatItem::User {
+            id: "lead-1".into(),
+            text: "화면을 GPUI로 옮겨 주세요".into(),
+            started_at: Some(now - 200_000),
+            duration_ms: None,
+            attachments: vec![],
+            tag: None,
+            extra: Map::new(),
+        },
+        ChatItem::Assistant { id: "lead-2".into(), text: "일을 나눠서 맡겼어요.".into(), extra: Map::new() },
     ];
-    let long: Vec<_> = (0..14).map(|i| make("codex", &format!("old{i}"), baton, &format!("지난 대화 {i}"), 40 - i, Value::Null)).collect();
+    let baton = "/예시/baton";
+    let lead = Session {
+        lead: Some(Lead { team_id: AUTO_TEAM.into() }),
+        items,
+        tasks: vec![
+            timed(task("t1", "제목 표시줄 만들기", TaskStatus::Running, MergeState::None), 95, None),
+            TaskInfo {
+                changes: vec!["M src/theme.rs".into(), "A src/tokens.rs".into()],
+                usage: Some(usage),
+                ..timed(task("t2", "색 토큰 옮기기", TaskStatus::Done, MergeState::Pending), 180, Some(74))
+            },
+            timed(task("t3", "글꼴 확인", TaskStatus::Done, MergeState::Merged), 180, Some(31)),
+        ],
+        ..make("claude", "1", baton, "GPUI 화면으로 옮기기", 90)
+    };
+    let child = |agent: &str, id: &str, cwd: &str, title: &str, at: u64| Session {
+        parent: Some(TaskParent { key: "claude:1".into(), task_id: id.into() }),
+        ..make(agent, id, cwd, title, at)
+    };
+    state.sessions = vec![
+        lead,
+        child("codex", "t1", "/tmp/w1", "제목 표시줄 만들기", 80),
+        child("antigravity", "t2", "/tmp/w2", "색 토큰 옮기기", 70),
+        child("claude", "t3", "/tmp/w3", "글꼴 확인", 60),
+        make("codex", "2", baton, "검색이 느린 이유 찾기", 85),
+        make("antigravity", "3", baton, "릴리스 노트 초안을 짧고 읽기 쉽게 다듬기", 75),
+        make("claude", "4", baton, "의존성 정리", 65),
+        make("claude", "5", "/예시/website", "첫 화면 문구", 50),
+    ];
+    let long: Vec<_> = (0..14).map(|i| make("codex", &format!("old{i}"), baton, &format!("지난 대화 {i}"), 40 - i)).collect();
     state.sessions.extend(long);
     for key in ["claude:1", "codex:t1", "codex:2"] {
         state.apply(Action::Busy { key: key.into(), busy: true });
@@ -136,7 +171,44 @@ pub fn store(variant: Option<&str>) -> Store {
         Some("connecting") => connecting = Some("claude".to_owned()),
         _ => {}
     }
+    if variant.is_none() {
+        more_tasks(&mut state);
+    }
     let mut store = Store::offline(state);
     store.connecting = connecting;
     store
+}
+
+/// Further states of a task card, for looking at only: the tests count on the sample's three tasks.
+fn more_tasks(state: &mut AppState) {
+    let Some(lead) = state.sessions.iter_mut().find(|s| s.key == "claude:1") else { return };
+    let Some(first) = lead.tasks.first().cloned() else { return };
+    let task = |id: &str, title: &str, status| TaskInfo {
+        id: id.into(),
+        title: title.into(),
+        session_id: None,
+        status,
+        changes: vec![],
+        merge_state: None,
+        ..first.clone()
+    };
+    let asking = TaskInfo { session_id: Some("t4".into()), ..task("t4", "접근성 점검", TaskStatus::Running) };
+    let waiting = TaskInfo { started_at: None, ..task("t5", "문서 갱신", TaskStatus::WaitingLock) };
+    let conflict = TaskInfo {
+        ended_at: first.started_at,
+        changes: vec!["M src/b.rs".into()],
+        merged: vec!["src/c.rs".into()],
+        conflicts: vec!["src/b.rs".into()],
+        merge_state: Some(MergeState::Conflict),
+        ..task("t6", "설정 화면 정리", TaskStatus::Done)
+    };
+    let chat = Session {
+        parent: Some(TaskParent { key: lead.key.clone(), task_id: asking.id.clone() }),
+        ..session("codex:t4", "/tmp/w4", 55)
+    };
+    lead.tasks.extend([asking, waiting, conflict]);
+    let request = permission(&chat);
+    let request = PermissionRequest { agent_id: "codex".into(), ..request };
+    state.sessions.push(Session { agent_id: "codex".into(), title: "접근성 점검".into(), ..chat });
+    state.apply(Action::PermissionAdd { request });
 }

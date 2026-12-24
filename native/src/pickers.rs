@@ -157,7 +157,7 @@ fn bool_tooltip(opt: &ConfigOption) -> String {
         .to_owned()
 }
 
-fn make_choice_item(
+pub(crate) fn make_choice_item(
     name: String,
     description: Option<String>,
     selected: bool,
@@ -559,6 +559,7 @@ mod tests {
     fn make_state(config_options: Vec<ConfigOption>, modes: Option<SessionModes>) -> AppState {
         let mut state = AppState::new();
         state.apply(Action::SessionCreated {
+            lead: None,
             agent_id: "claude".to_owned(),
             session_id: "s1".to_owned(),
             cwd: "/work".to_owned(),

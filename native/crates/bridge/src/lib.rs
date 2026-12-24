@@ -20,10 +20,14 @@ use baton_core::{EventSink, history, ops};
 use serde_json::Value;
 use tokio::sync::RwLock;
 
+mod team;
 mod terminals;
 
 pub use terminals::{LoginRequest, TermEvent, TerminalBackend};
 
+pub use baton_core::orchestra::InboxItem;
+pub use baton_core::teams::Team;
+pub use baton_core::worktree::{ApplyOutcome, UnmergedPatch};
 pub use baton_core::hub::{AgentInfo, HubError, InstallInfo, Launch};
 pub use baton_core::{Core, Dirs, Options};
 

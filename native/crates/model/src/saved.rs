@@ -3,6 +3,7 @@
 //! Uses explicit JSON `Map`/`Value` conversion rather than `#[serde(tag = ...)]` combined with
 //! `#[serde(flatten)]` so unknown fields and unknown item kinds survive round-trips intact.
 
+use crate::team::{Lead, TaskInfo, TaskParent};
 use crate::types::{
     AgentCommand, Attachment, ChatItem, ConfigOption, ContentBlock, Launch, NoticeLink,
     NoticeTone, PlanEntry, Session, SessionModes, SessionUsage, ToolCallContent, ToolLocation,
@@ -39,6 +40,11 @@ const KNOWN_SESSION_KEYS: &[&str] = &[
     "commands",
     "usage",
     "lastTurn",
+    "lead",
+    "tasks",
+    "parent",
+    "handedTo",
+    "handedFrom",
 ];
 
 fn str_or_empty(v: Option<Value>) -> String {
@@ -669,6 +675,19 @@ impl Session {
             _ => None,
         };
 
+        let lead = map.remove("lead").and_then(|v| serde_json::from_value::<Lead>(v).ok());
+        let tasks = match map.remove("tasks") {
+            Some(Value::Array(arr)) => arr
+                .into_iter()
+                .filter_map(|v| serde_json::from_value::<TaskInfo>(v).ok())
+                .map(TaskInfo::restored)
+                .collect(),
+            _ => Vec::new(),
+        };
+        let parent = map.remove("parent").and_then(|v| serde_json::from_value::<TaskParent>(v).ok());
+        let handed_to = opt_non_empty_str(&mut map, "handedTo");
+        let handed_from = opt_non_empty_str(&mut map, "handedFrom");
+
         Ok(Self {
             key,
             agent_id,
@@ -691,6 +710,11 @@ impl Session {
             usage,
             last_turn,
             queued: Vec::new(),
+            lead,
+            tasks,
+            parent,
+            handed_to,
+            handed_from,
             extra: map,
         })
     }
@@ -747,6 +771,17 @@ impl Session {
                 None => Value::Null,
             },
         );
+
+        let mut team = |name: &str, value: Option<serde_json::Result<Value>>| {
+            if let Some(Ok(value)) = value {
+                map.insert(name.to_owned(), value);
+            }
+        };
+        team("lead", self.lead.as_ref().map(serde_json::to_value));
+        team("tasks", (self.lead.is_some() || !self.tasks.is_empty()).then(|| serde_json::to_value(&self.tasks)));
+        team("parent", self.parent.as_ref().map(serde_json::to_value));
+        team("handedTo", self.handed_to.as_ref().map(serde_json::to_value));
+        team("handedFrom", self.handed_from.as_ref().map(serde_json::to_value));
 
         for (k, v) in &self.extra {
             if !KNOWN_SESSION_KEYS.contains(&k.as_str())
@@ -873,12 +908,13 @@ mod tests {
             );
         }
 
-        // Out-of-scope and unknown session fields survive unchanged.
+        // Agent mode and unknown session fields survive unchanged.
         assert_eq!(saved["lead"], input["lead"]);
         assert_eq!(saved["parent"], input["parent"]);
         assert_eq!(saved["handedTo"], input["handedTo"]);
         assert_eq!(saved["handedFrom"], input["handedFrom"]);
-        assert_eq!(saved["tasks"], input["tasks"]);
+        assert_eq!(saved["tasks"][0]["status"], "done");
+        assert_eq!(saved["tasks"][0]["custom"], true);
         assert_eq!(saved["futureSessionField"], input["futureSessionField"]);
 
         // Unknown item fields and unknown item kinds survive unchanged.

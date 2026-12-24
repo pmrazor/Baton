@@ -13,7 +13,9 @@ use std::{
 };
 
 use baton_bridge::SessionSave;
-use baton_model::{AgentInfo, ChatItem};
+use baton_model::{
+    AgentInfo, ApplyOutcome, ChangedFile, ChatItem, InboxItem, MergeReport, TaskChanges, Team, UnmergedPatch,
+};
 use gpui::{Entity, TestAppContext};
 use serde_json::json;
 
@@ -69,6 +71,13 @@ pub struct FakeApi {
     slow_disk: Cell<bool>,
     saves: RefCell<Vec<Later<Result<(), String>>>>,
     withdrawn: Cell<bool>,
+    /// Queued messages the backend holds, whoever they are for.
+    pub inbox: RefCell<Vec<InboxItem>>,
+    pub merges: RefCell<Vec<Later<Result<MergeReport, HubError>>>>,
+    pub teams: RefCell<Vec<Team>>,
+    /// What any team file contains.
+    pub team_file: RefCell<Vec<Team>>,
+    pub unmerged: RefCell<Vec<UnmergedPatch>>,
 }
 
 fn now<T: Send + 'static>(value: T) -> Reply<T> {
@@ -148,7 +157,8 @@ impl Api for FakeApi {
         self.call(format!("forget {session}"));
         now(Ok(true))
     }
-    fn save_session(&self, _: &str, key: &str, data: Value) -> Reply<Result<(), String>> {
+    fn save_session(&self, folder: &str, key: &str, data: Value) -> Reply<Result<(), String>> {
+        assert_eq!(folder, self.dir.to_string_lossy(), "{key} belongs to the open folder");
         self.disk.borrow_mut().push(format!("save {key}"));
         self.files.borrow_mut().insert(key.into(), data);
         if !self.slow_disk.get() {
@@ -177,6 +187,84 @@ impl Api for FakeApi {
     }
     fn shutdown(&self) {
         self.call("shutdown".into());
+    }
+
+    fn new_lead_session(&self, agent: &str, _: &str, launch: &Launch, team: &str) -> Reply<Result<Value, HubError>> {
+        self.call(format!("new lead {agent} {launch:?} {team}"));
+        self.open()
+    }
+    fn resume_lead_session(&self, session: (&str, &str), _: &str, _: &Launch, team: &str) -> Reply<Result<Value, HubError>> {
+        self.call(format!("resume lead {} {team}", session.1));
+        self.open()
+    }
+    fn switch_mode(&self, session: (&str, &str), _: &str, team: Option<String>) -> Reply<Result<Value, HubError>> {
+        self.call(format!("switch {} {team:?}", session.1));
+        self.open()
+    }
+    fn set_lead_team(&self, session: (&str, &str), team: &str) {
+        self.call(format!("team {} {team}", session.1));
+    }
+    fn handoff_lead(&self, from: (&str, &str), to: (&str, &str)) {
+        self.call(format!("handoff {} {}", from.1, to.1));
+    }
+    fn task_note(&self, task: &str, text: &str) {
+        self.call(format!("note {task} {text:?}"));
+    }
+    fn inbox_push(&self, session: (&str, &str), id: &str, text: &str, attachments: Vec<String>) {
+        self.call(format!("inbox {} {text:?}", session.1));
+        self.inbox.borrow_mut().push(InboxItem { id: id.into(), text: text.into(), attachments });
+    }
+    fn inbox_remove(&self, _: (&str, &str), id: &str) -> bool {
+        let mut inbox = self.inbox.borrow_mut();
+        let before = inbox.len();
+        inbox.retain(|item| item.id != id);
+        inbox.len() < before
+    }
+    fn inbox_take(&self, _: (&str, &str)) -> Vec<InboxItem> {
+        self.inbox.take()
+    }
+    fn merge_task(&self, task: &str, files: Option<Vec<String>>) -> Reply<Result<MergeReport, HubError>> {
+        self.call(format!("merge {task} {files:?}"));
+        let reply = Later::new();
+        self.merges.borrow_mut().push(reply.clone());
+        Box::pin(reply)
+    }
+    fn discard_task(&self, task: &str) -> Reply<Result<(), HubError>> {
+        self.call(format!("discard {task}"));
+        now(Ok(()))
+    }
+    fn task_changes(&self, task: &str) -> Reply<Result<TaskChanges, HubError>> {
+        self.call(format!("changes {task}"));
+        let file = |path: &str| ChangedFile { status: "M".into(), path: path.into() };
+        now(Ok(TaskChanges { result: "abc".into(), files: vec![file("src/a.rs"), file("src/b.rs")] }))
+    }
+    fn reassign_task(&self, task: &str) -> Reply<Result<(), String>> {
+        self.call(format!("reassign {task}"));
+        now(Err("넘길 수 있는 다른 팀원이 없어요.".into()))
+    }
+    fn list_teams(&self) -> Vec<Team> {
+        self.teams.borrow().clone()
+    }
+    fn save_team(&self, team: &Team) -> Result<(), HubError> {
+        self.call(format!("save team {}", team.name));
+        self.teams.borrow_mut().push(team.clone());
+        Ok(())
+    }
+    fn read_team_file(&self, _: &str) -> Reply<Result<Vec<Team>, HubError>> {
+        now(Ok(self.team_file.borrow().clone()))
+    }
+    fn list_unmerged(&self, _: &str) -> Reply<Result<Vec<UnmergedPatch>, String>> {
+        now(Ok(self.unmerged.borrow().clone()))
+    }
+    fn apply_unmerged(&self, _: &str, file: &str) -> Reply<Result<ApplyOutcome, String>> {
+        self.call(format!("apply {file}"));
+        self.unmerged.borrow_mut().retain(|patch| patch.file != file);
+        now(Ok(ApplyOutcome { applied: true, conflicts: vec![], message: "적용했어요".into() }))
+    }
+    fn delete_unmerged(&self, _: &str, file: &str) -> Reply<Result<(), String>> {
+        self.call(format!("delete patch {file}"));
+        self.unmerged.borrow_mut().retain(|patch| patch.file != file);
+        now(Ok(()))
     }
 }
 
@@ -329,19 +417,372 @@ fn a_failed_reconnection_waits_for_a_retry(cx: &mut TestAppContext) {
     assert_eq!(api.calls.borrow().last().unwrap(), "resume 1");
 }
 
+/// Starts with a restored lead that is attached again; its key is `claude:1`.
+fn open_lead(api: &Rc<FakeApi>, cx: &mut TestAppContext) -> (Entity<Store>, String) {
+    let lead = put(api, "1", json!({ "lead": { "teamId": "mine" } }));
+    let store = open(api, Some(&lead), cx);
+    api.opens.borrow().last().unwrap().give(Ok(json!({})));
+    cx.run_until_parked();
+    api.calls.borrow_mut().clear();
+    (store, lead)
+}
+
+/// The backend reports the task `t` of the lead `claude:1`, which runs in `codex:t1`.
+fn task(status: &str) -> Value {
+    json!({
+        "id": "t", "leadAgentId": "claude", "leadSessionId": "1", "title": "작업", "memberName": "코덱스",
+        "agentId": "codex", "sessionId": "t1", "status": status,
+    })
+}
+
+fn receive(store: &Entity<Store>, name: &str, payload: Value, cx: &mut TestAppContext) {
+    store.update(cx, |store, cx| store.receive(vec![(name.into(), payload)], cx));
+}
+
+/// The task starts; returns the key of its chat.
+fn start_task(store: &Entity<Store>, cx: &mut TestAppContext) -> String {
+    let chat = json!({ "agentId": "codex", "sessionId": "t1", "cwd": "/작업/트리" });
+    receive(store, "task-session", json!({ "task": task("running"), "session": chat, "brief": "해 줘" }), cx);
+    "codex:t1".into()
+}
+
+fn team(id: &str, name: &str) -> Team {
+    Team { id: id.into(), name: name.into(), ..Team::default() }
+}
+
+fn notices(store: &Entity<Store>, key: &str, cx: &mut TestAppContext) -> Vec<String> {
+    let all = items(store, key, cx).into_iter();
+    all.filter_map(|item| Some(item.strip_prefix("notice: ")?.to_owned())).collect()
+}
+
 #[gpui::test]
-fn agent_team_chats_are_never_attached_or_sent_to(cx: &mut TestAppContext) {
+fn a_new_chat_in_agent_mode_is_a_lead_and_resumes_as_one(cx: &mut TestAppContext) {
+    let api = fake();
+    api.teams.borrow_mut().push(team("mine", "내 팀"));
+    let store = open(&api, None, cx);
+    store.update(cx, |store, cx| store.change_mode(None, Some(true), Some("mine".into()), cx));
+    let key = new_chat(&api, &store, "1", cx);
+    assert_eq!(read(&store, cx, |s| s.state.session(&key).unwrap().lead.clone().unwrap().team_id), "mine");
+    send(&store, &key, "안녕", cx);
+    finish(&api, end_turn(), cx);
+    wait(IDLE_SAVE, cx);
+
+    // After a restart the team is gone, which only matters to new chats.
+    let child = put(&api, "2", json!({ "parent": { "key": key, "taskId": "t" }, "cwd": api.dir }));
+    api.teams.borrow_mut().clear();
+    assert!(api.ui_file().read().agent_mode);
+    let ui = UiState { active: Some(key.clone()), ..api.ui_file().read() };
+    api.ui_file().write(1, &ui);
+    let store = cx.new(|cx| Store::start(api.clone(), None, cx));
+    cx.run_until_parked();
+    assert_eq!(read(&store, cx, |s| (s.ui.agent_mode, s.team_id().to_owned())), (true, "auto".into()));
+    api.opens.borrow()[1].give(Err(hub_error("없는 세션")));
+    cx.run_until_parked();
+    api.opens.borrow()[2].give(opened("9"));
+    cx.run_until_parked();
+    let calls = api.calls.borrow().clone();
+    assert_eq!((calls[0].as_str(), &calls[2..]), ("new lead claude {} mine", &["resume lead 1 mine".into(), "new lead claude {} mine".into()][..]));
+    // Its tasks follow the new key.
+    read(&store, cx, |s| {
+        assert!(s.state.session("claude:9").unwrap().lead.is_some());
+        assert_eq!(s.state.session(&child).unwrap().parent.as_ref().unwrap().key, "claude:9");
+    });
+}
+
+#[gpui::test]
+fn a_task_chat_is_resumed_or_becomes_a_record(cx: &mut TestAppContext) {
     let api = fake();
     let lead = put(&api, "1", json!({ "lead": { "teamId": "auto" } }));
-    let task = put(&api, "2", json!({ "parent": { "key": lead, "taskId": "t" } }));
-    let store = open(&api, Some(&lead), cx);
-    for key in [&lead, &task] {
-        store.update(cx, |store, cx| store.activate(key.clone(), cx));
-        send(&store, key, "안녕", cx);
-        assert!(read(&store, cx, |s| Store::is_read_only(s.state.session(key).unwrap())));
+    let gone = put(&api, "2", json!({ "parent": { "key": lead, "taskId": "a" }, "cwd": "/없는/트리" }));
+    let kept = put(&api, "3", json!({ "parent": { "key": lead, "taskId": "b" } }));
+    let store = open(&api, None, cx);
+    store.update(cx, |store, cx| store.activate(gone.clone(), cx));
+    assert!(read(&store, cx, |s| Store::is_read_only(s.state.session(&gone).unwrap())));
+    assert!(api.calls.borrow().is_empty());
+
+    store.update(cx, |store, cx| store.activate(kept.clone(), cx));
+    send(&store, &kept, "못 간 말", cx);
+    api.opens.borrow()[0].give(Err(hub_error("없는 세션")));
+    cx.run_until_parked();
+    assert_eq!(*api.calls.borrow(), ["resume 3"], "no new session for a task");
+    read(&store, cx, |s| {
+        let s = s.state.session(&kept).unwrap();
+        assert!(s.archived && s.attach_error.is_none() && s.queued.is_empty());
+    });
+    assert!(notices(&store, &kept, cx)[0].ends_with("(없는 세션)\n보내지 못한 메시지: 못 간 말"));
+}
+
+#[gpui::test]
+fn changing_the_mode_of_a_draft_opens_it_again(cx: &mut TestAppContext) {
+    let api = fake();
+    let store = open(&api, None, cx);
+    let launch = Launch::from([("profile".into(), "work".into())]);
+    store.update(cx, |store, cx| store.new_chat_with(Some("codex".into()), launch, cx));
+    api.opens.borrow()[0].give(opened("1"));
+    cx.run_until_parked();
+    let change = |lead, cx: &mut TestAppContext| {
+        store.update(cx, |store, cx| store.change_mode(store.state.active_key.clone().as_deref(), Some(lead), None, cx));
+    };
+    change(false, cx);
+    change(true, cx);
+    // Ignored while it opens.
+    change(false, cx);
+    api.opens.borrow()[1].give(opened("2"));
+    cx.run_until_parked();
+    assert_eq!(*api.calls.borrow(), ["new codex {\"profile\": \"work\"}", "new lead codex {\"profile\": \"work\"} auto"]);
+    read(&store, cx, |s| {
+        assert!(s.ui.agent_mode && s.state.sessions.len() == 1);
+        assert!(s.state.session("codex:2").unwrap().lead.is_some());
+    });
+    assert!(api.ui_file().read().agent_mode);
+}
+
+#[gpui::test]
+fn a_running_chat_switches_mode_and_team(cx: &mut TestAppContext) {
+    let api = fake();
+    api.teams.borrow_mut().extend([team("mine", "내 팀"), team("other", "다른 팀")]);
+    let store = open(&api, None, cx);
+    let key = new_chat(&api, &store, "1", cx);
+    let change = |lead: Option<bool>, team: Option<&str>, cx: &mut TestAppContext| {
+        store.update(cx, |store, cx| store.change_mode(Some(&key), lead, team.map(Into::into), cx));
+    };
+    send(&store, &key, "하나", cx);
+    change(Some(true), Some("mine"), cx);
+    assert!(!read(&store, cx, |s| s.ui.agent_mode), "not during a turn");
+    finish(&api, end_turn(), cx);
+
+    change(Some(true), Some("mine"), cx);
+    assert!(read(&store, cx, |s| s.state.session(&key).unwrap().busy));
+    send(&store, &key, "둘", cx);
+    api.opens.borrow()[1].give(Ok(json!({})));
+    cx.run_until_parked();
+    finish(&api, end_turn(), cx);
+    change(None, Some("other"), cx);
+    assert_eq!(read(&store, cx, |s| s.state.session(&key).unwrap().lead.clone().unwrap().team_id), "other");
+
+    change(Some(false), None, cx);
+    api.opens.borrow()[2].give(Err(hub_error("안 돼요")));
+    cx.run_until_parked();
+    change(Some(false), None, cx);
+    api.opens.borrow()[3].give(Ok(json!({})));
+    cx.run_until_parked();
+    assert!(read(&store, cx, |s| s.state.session(&key).unwrap().lead.is_none()));
+    assert_eq!(
+        api.calls.borrow()[2..],
+        ["switch 1 Some(\"mine\")", "prompt 1 \"둘\" []", "team 1 other", "switch 1 None", "switch 1 None"]
+    );
+    assert_eq!(notices(&store, &key, cx), ["에이전트 모드로 전환했어요 · 팀: 내 팀", "안 돼요", "채팅 모드로 전환했어요"]);
+}
+
+#[gpui::test]
+fn a_leads_queue_is_the_backends_inbox(cx: &mut TestAppContext) {
+    let api = fake();
+    let (store, lead) = open_lead(&api, cx);
+    send(&store, &lead, "하나", cx);
+    for text in ["둘", "셋", "넷", "다섯"] {
+        send(&store, &lead, text, cx);
     }
+    let ids = |cx: &mut TestAppContext| -> Vec<String> {
+        read(&store, cx, |s| s.state.session(&lead).unwrap().queued.iter().map(|q| q.id.clone()).collect())
+    };
+    let queued = ids(cx);
+    // One is delivered in the middle of the turn, another is taken back.
+    let delivered = api.inbox.borrow_mut().remove(0);
+    let event = json!({ "agentId": "claude", "sessionId": "1", "items": [{ "id": delivered.id, "text": delivered.text }] });
+    receive(&store, "inbox-delivered", event, cx);
+    store.update(cx, |store, cx| store.unqueue(&lead, &queued[1], cx));
+    assert_eq!(ids(cx), queued[2..]);
+    // The next one was delivered too, but its event comes after the end of the turn.
+    let late = api.inbox.borrow_mut().remove(0);
+    finish(&api, end_turn(), cx);
+    let event = json!({ "agentId": "claude", "sessionId": "1", "items": [{ "id": late.id, "text": late.text }] });
+    receive(&store, "inbox-delivered", event, cx);
+    assert_eq!(items(&store, &lead, cx)[2..], ["user: 하나", "user: 둘", "user: 다섯", "user: 넷"]);
+    assert_eq!(api.calls.borrow().iter().filter(|c| c.starts_with("prompt")).count(), 2);
+    assert!(ids(cx).is_empty() && api.inbox.borrow().is_empty());
+
+    // Nothing of a deleted lead stays behind.
+    send(&store, &lead, "여섯", cx);
+    store.update(cx, |store, cx| store.delete_chat(lead.clone(), cx));
+    assert!(api.inbox.borrow().is_empty());
+}
+
+#[gpui::test]
+fn a_lead_written_to_before_it_is_attached_gets_the_message_once(cx: &mut TestAppContext) {
+    let api = fake();
+    let lead = put(&api, "1", json!({ "lead": { "teamId": "auto" } }));
+    let store = open(&api, Some(&lead), cx);
+    send(&store, &lead, "먼저", cx);
+    api.opens.borrow()[0].give(Err(hub_error("없는 세션")));
+    cx.run_until_parked();
+    api.opens.borrow()[1].give(opened("9"));
+    cx.run_until_parked();
+    finish(&api, end_turn(), cx);
+    assert_eq!(api.calls.borrow()[2..], ["prompt 9 \"먼저\" []"]);
+}
+
+#[gpui::test]
+fn messages_in_a_task_chat_wait_for_the_task_and_reach_its_lead(cx: &mut TestAppContext) {
+    let api = fake();
+    let (store, _) = open_lead(&api, cx);
+    let chat = start_task(&store, cx);
+    let file = baton_model::attachment_of("/a.png");
+    store.update(cx, |store, cx| store.send(&chat, "이것도".into(), vec![file], cx));
+    assert!(api.calls.borrow().is_empty());
+    receive(&store, "task-update", task("done"), cx);
+    let sent = ["prompt t1 \"이것도\" [\"/a.png\"]", "note t \"이것도\\n(첨부: /a.png)\""];
+    assert_eq!(*api.calls.borrow(), sent);
+
+    // The user's own turn goes on, whatever happens to the task.
+    receive(&store, "task-update", task("done"), cx);
+    send(&store, &chat, "또", cx);
+    assert_eq!(api.calls.borrow().len(), 2);
+    // And the lead's next instruction goes on after it.
+    receive(&store, "task-update", task("running"), cx);
+    finish(&api, end_turn(), cx);
+    assert_eq!(api.calls.borrow().len(), 2);
+    receive(&store, "task-update", task("done"), cx);
+    assert_eq!(api.calls.borrow()[2..], ["prompt t1 \"또\" []", "note t \"또\""]);
+}
+
+#[gpui::test]
+fn a_task_chat_is_saved_with_its_lead(cx: &mut TestAppContext) {
+    let api = fake();
+    let (store, lead) = open_lead(&api, cx);
+    let chat = start_task(&store, cx);
+    let orphan = json!({ "id": "x", "leadAgentId": "claude", "leadSessionId": "?", "agentId": "codex", "sessionId": "x1" });
+    let event = json!({ "task": orphan, "session": { "agentId": "codex", "sessionId": "x1", "cwd": "/x" }, "brief": "" });
+    receive(&store, "task-session", event, cx);
+    // `save_session` checks the folder.
     wait(BUSY_SAVE, cx);
-    assert!(api.calls.borrow().is_empty() && api.disk.borrow().is_empty());
+    let files = |api: &FakeApi| api.files.borrow().keys().cloned().collect::<Vec<_>>();
+    assert_eq!(files(&api), [lead.clone(), chat.clone()]);
+    assert_eq!(api.files.borrow()[&lead]["tasks"][0]["id"], "t");
+
+    say(&store, &chat, "답", cx);
+    store.update(cx, |store, _| store.shutdown());
+    assert_eq!(files(&api), [lead, chat.clone()]);
+    assert_eq!(api.files.borrow()[&chat]["items"][1]["text"], "답");
+}
+
+#[gpui::test]
+fn merging_tells_the_result_and_runs_once(cx: &mut TestAppContext) {
+    let api = fake();
+    let (store, lead) = open_lead(&api, cx);
+    start_task(&store, cx);
+    let seen: Rc<Cell<usize>> = Rc::default();
+    let (log, key) = (seen.clone(), lead.clone());
+    let count = move |c: &Changes| log.set(log.get() + usize::from(c.sessions.get(&key).is_some_and(|c| c.meta)));
+    cx.update(|cx| cx.subscribe(&store, move |_, StoreEvent::Changed(c), _| count(c)).detach());
+    let merge = |files, cx: &mut TestAppContext| store.update(cx, |store, cx| store.merge_task(&lead, "t", files, cx));
+    merge(Some(vec!["a".into()]), cx);
+    merge(None, cx);
+    store.update(cx, |store, cx| store.discard_task(&lead, "t", cx));
+    assert_eq!((read(&store, cx, |s| s.is_task_working("t")), seen.get()), (true, 1));
+    let list = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let report = MergeReport { merged_files: list(&["a"]), worktree_kept: true, remaining_files: list(&["b", "c"]), ..Default::default() };
+    api.merges.borrow()[0].give(Ok(report));
+    cx.run_until_parked();
+    assert_eq!((read(&store, cx, |s| s.is_task_working("t")), seen.get()), (false, 2));
+
+    merge(None, cx);
+    api.merges.borrow()[1].give(Ok(MergeReport { conflicts: list(&["b", "c"]), ..Default::default() }));
+    cx.run_until_parked();
+    store.update(cx, |store, cx| store.reassign_task(&lead, "t", cx));
+    cx.run_until_parked();
+    assert_eq!(*api.calls.borrow(), ["merge t Some([\"a\"])", "merge t None", "reassign t"]);
+    assert_eq!(
+        notices(&store, &lead, cx),
+        ["1개 파일을 워크스페이스에 병합했어요 · 2개는 남겨 뒀어요", "병합했지만 충돌이 있어요: b, c", "넘길 수 있는 다른 팀원이 없어요."]
+    );
+}
+
+#[gpui::test]
+fn stopping_a_lead_drops_what_its_tasks_ask(cx: &mut TestAppContext) {
+    let api = fake();
+    let (store, lead) = open_lead(&api, cx);
+    send(&store, &lead, "하나", cx);
+    start_task(&store, cx);
+    receive(&store, "acp-permission", json!({ "key": "p", "agentId": "codex", "sessionId": "t1", "options": [] }), cx);
+    store.update(cx, |store, cx| store.cancel(&lead, cx));
+    assert!(read(&store, cx, |s| s.state.permissions.is_empty()));
+
+    // Deleting the lead also stops tasks that outlive its turn, and one that starts right then isn't shown.
+    finish(&api, end_turn(), cx);
+    store.update(cx, |store, cx| store.delete_chat(lead.clone(), cx));
+    assert_eq!(api.calls.borrow()[2..], ["cancel 1", "forget 1", "cancel t1", "forget t1"]);
+    start_task(&store, cx);
+    assert!(read(&store, cx, |s| s.state.sessions.is_empty()));
+}
+
+#[gpui::test]
+fn a_lead_at_its_limit_is_handed_over(cx: &mut TestAppContext) {
+    let api = fake();
+    let (store, lead) = open_lead(&api, cx);
+    let chat = start_task(&store, cx);
+    wait(BUSY_SAVE, cx);
+    let handoff = |cx: &mut TestAppContext| store.update(cx, |store, cx| store.handoff(&lead, "codex", cx));
+    handoff(cx);
+    api.opens.borrow()[1].give(Err(hub_error("꺼졌어요")));
+    cx.run_until_parked();
+    read(&store, cx, |s| {
+        assert!(s.state.auth_prompt.is_some() && s.state.session(&lead).unwrap().handed_to.is_none());
+        assert_eq!(s.state.session(&lead).unwrap().tasks.len(), 1);
+    });
+
+    handoff(cx);
+    api.opens.borrow()[2].give(opened("5"));
+    cx.run_until_parked();
+    let open = "new lead codex {\"profile\": \"default\"} mine";
+    let calls = api.calls.borrow().clone();
+    assert_eq!(calls[..3], [open, open, "handoff 1 5"]);
+    assert!(calls[3].starts_with("prompt 5 ") && calls.len() == 4);
+    read(&store, cx, |s| {
+        let (old, new) = (s.state.session(&lead).unwrap(), s.state.session("codex:5").unwrap());
+        assert_eq!((old.handed_to.as_deref(), old.tasks.len()), (Some("codex:5"), 0));
+        assert_eq!((new.tasks.len(), new.busy, new.lead.as_ref().unwrap().team_id.as_str()), (1, true, "mine"));
+        assert!(matches!(&new.items[0], ChatItem::Brief { label, .. } if label == baton_model::handoff::HANDOFF_BRIEF_LABEL));
+    });
+    wait(BUSY_SAVE, cx);
+    assert_eq!(api.files.borrow()[&chat]["parent"]["key"], "codex:5");
+}
+
+#[gpui::test]
+fn only_a_leads_limit_error_marks_the_chat(cx: &mut TestAppContext) {
+    let api = fake();
+    let (store, lead) = open_lead(&api, cx);
+    let limited = |cx: &mut TestAppContext| read(&store, cx, |s| s.state.session(&lead).unwrap().limited);
+    for (error, expected) in [("꺼졌어요", None), ("You've hit your usage limit", Some(false)), ("", Some(true))] {
+        if error.is_empty() {
+            store.update(cx, |store, cx| store.dismiss_limit(&lead, cx));
+        } else {
+            send(&store, &lead, "하나", cx);
+            finish(&api, Err(hub_error(error)), cx);
+        }
+        assert_eq!(limited(cx).map(|l| l.dismissed), expected);
+    }
+}
+
+#[gpui::test]
+async fn imported_teams_become_the_users_own(cx: &mut TestAppContext) {
+    let api = fake();
+    api.teams.borrow_mut().push(team("mine", "내 팀"));
+    let member = |id: &str, profile: &str, fallback: &str| {
+        serde_json::from_value(json!({ "id": id, "profileId": profile, "fallback": fallback })).unwrap()
+    };
+    let members = vec![member("a", "work", "b"), member("b", "default", "없음")];
+    let first = Team { builtin: true, members, ..team("mine", "내 팀") };
+    api.team_file.borrow_mut().extend([first, team("mine", "새 팀")]);
+    let store = open(&api, None, cx);
+    let done = store.update(cx, |store, cx| store.import_teams("/x.baton-team.json".into(), cx));
+    assert_eq!(done.await.as_deref(), Ok("팀 2개를 가져왔어요"));
+    read(&store, cx, |s| {
+        let teams = &s.state.teams;
+        assert_eq!(teams.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["내 팀", "내 팀 (가져옴)", "새 팀"]);
+        assert!(teams[1].id != "mine" && teams[2].id != "mine" && teams[1].id != teams[2].id && !teams[1].builtin);
+        let fixed: Vec<_> = teams[1].members.iter().map(|m| (m.profile_id.as_str(), m.fallback.as_deref())).collect();
+        assert_eq!(fixed, [("default", Some("b")), ("default", None)]);
+    });
 }
 
 #[gpui::test]

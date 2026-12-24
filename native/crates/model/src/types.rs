@@ -1,6 +1,7 @@
 //! Shared data shapes for conversations, agents, tool calls, permissions, and usage.
 //! Mirrors `src/types.ts` (JSON uses camelCase).
 
+use crate::team::{Lead, TaskInfo, TaskParent};
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -853,7 +854,7 @@ pub struct AccountUsage {
 }
 
 /// Conversation state (serialized without live-process fields in `saved.rs`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Session {
     pub key: String,
     pub agent_id: String,
@@ -887,6 +888,16 @@ pub struct Session {
     pub last_turn: Option<TurnStats>,
     /// Messages queued while this session is busy (mirrors backend inbox).
     pub queued: Vec<QueuedMessage>,
-    /// Out-of-scope (`tasks`, `lead`, `parent`, `handedTo`, `handedFrom`) and unknown fields.
+    /// Set on a lead (agent mode) conversation.
+    pub lead: Option<Lead>,
+    /// Tasks this lead handed out, newest last.
+    pub tasks: Vec<TaskInfo>,
+    /// Set on a task's conversation: the lead it belongs to.
+    pub parent: Option<TaskParent>,
+    /// Key of the lead conversation this one was handed over to.
+    pub handed_to: Option<String>,
+    /// Key of the lead conversation this one took over from.
+    pub handed_from: Option<String>,
+    /// Unknown fields of the saved file.
     pub extra: Map<String, Value>,
 }

@@ -2,14 +2,16 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use baton_model::{AgentInfo, AppState, Session};
+use baton_model::{
+    AgentInfo, AppState, Session,
+    task_labels::{TaskTone, member_names, task_label, task_tone},
+};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Icon,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem},
 };
 use gpui_kit_assets::IconName;
-use serde_json::Value;
 
 use crate::{
     shell_frame::Frame,
@@ -23,15 +25,6 @@ pub const WIDTH: Pixels = px(48.);
 const RECENT_DONE: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Tone {
-    Run,
-    Wait,
-    Done,
-    Fail,
-    Idle,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fold {
     /// All finished tasks of a lead.
     Done,
@@ -41,8 +34,8 @@ enum Fold {
 
 #[derive(Clone, Debug, PartialEq)]
 enum Row {
-    Chat { key: String, tip: String, letters: String, lead: bool, active: bool, badge: Option<Tone> },
-    Task { key: String, tip: String, tone: Tone, active: bool, finished: bool },
+    Chat { key: String, tip: String, letters: String, lead: bool, active: bool, badge: Option<TaskTone> },
+    Task { key: String, tip: String, tone: TaskTone, active: bool, finished: bool },
     /// `back_to_lead`: folding hides the conversation on screen, so its lead is shown instead.
     Toggle { lead: String, fold: Fold, tip: String, open: bool, back_to_lead: bool },
 }
@@ -72,50 +65,26 @@ fn agent_letters(agents: &[AgentInfo]) -> BTreeMap<String, String> {
     letters.collect()
 }
 
-/// The lead's record of a task conversation.
-fn task_of<'a>(lead: &'a Session, child: &Session) -> Option<&'a Value> {
-    let id = child.extra.get("parent")?.get("taskId")?;
-    lead.extra.get("tasks")?.as_array()?.iter().find(|task| task.get("id") == Some(id))
-}
-
 struct TaskView {
     tip: String,
-    tone: Tone,
+    tone: TaskTone,
     in_play: bool,
 }
 
 /// Follows `taskTone`, `taskLabel` and `splitTasks` of the React app.
-fn task_view(lead: &Session, child: &Session, waiting: bool) -> TaskView {
-    let task = task_of(lead, child);
-    let text = |key: &str| task.and_then(|task| task.get(key)).and_then(Value::as_str).unwrap_or_default();
-    let count = |key: &str| task.and_then(|task| task.get(key)).and_then(Value::as_array).map_or(0, Vec::len);
-    let (status, merge) = (text("status"), text("mergeState"));
-    let running = task.is_some() && !matches!(status, "done" | "failed" | "cancelled");
-    let isolated = task.and_then(|task| task.get("isolated")).and_then(Value::as_bool).unwrap_or(false);
-    let reviewable =
-        isolated && count("changes") > 0 && (merge == "pending" || (merge == "conflict" && count("merged") > 0));
-    let tone = match status {
-        _ if waiting => Tone::Wait,
-        "running" | "starting" => Tone::Run,
-        _ if child.busy => Tone::Run,
-        "done" => Tone::Done,
-        "failed" => Tone::Fail,
-        _ => Tone::Idle,
+fn task_view(state: &AppState, lead: &Session, child: &Session, waiting: bool) -> TaskView {
+    let task = child.parent.as_ref().and_then(|parent| lead.tasks.iter().find(|task| task.id == parent.task_id));
+    let team = lead.lead.as_ref().map(|lead| lead.team_id.as_str());
+    // Names are only needed for a task that moved.
+    let names = match task {
+        Some(task) if !task.reassigned.is_empty() => member_names(&state.teams, &lead.tasks, team),
+        _ => BTreeMap::new(),
     };
-    let label = match status {
-        _ if waiting => "응답 대기",
-        _ if !running && merge == "pending" => "병합 대기",
-        "queued" => "대기열",
-        "starting" => "시작 중",
-        "waiting_lock" => "대기",
-        "running" => "실행 중",
-        "done" => "완료",
-        "failed" => "실패",
-        "cancelled" => "중단됨",
-        _ => "",
-    };
-    let tip = if label.is_empty() { child.title.clone() } else { format!("{} · {label}", child.title) };
-    TaskView { tip, tone, in_play: waiting || child.busy || running || reviewable }
+    TaskView {
+        tip: task_label(&child.title, task, waiting, &names),
+        tone: task_tone(task, child.busy, waiting),
+        in_play: waiting || child.busy || task.is_some_and(|task| task.status.is_active() || task.can_review()),
+    }
 }
 
 /// The selected folder's conversations, newest first, each lead followed by its tasks.
@@ -129,19 +98,19 @@ fn rows(state: &AppState, shown: Option<&str>, unfolded: &Unfolded) -> Vec<Row> 
 
     let mut rows = Vec::new();
     for chat in chats {
-        let lead = chat.extra.get("lead").is_some_and(|lead| !lead.is_null());
+        let lead = chat.lead.is_some();
         rows.push(Row::Chat {
             key: chat.key.clone(),
             tip: if lead { format!("{} · 총괄", chat.title) } else { chat.title.clone() },
             letters: letters.get(&chat.agent_id).cloned().unwrap_or_default(),
             lead,
             active: shown == Some(&chat.key),
-            badge: if waiting.contains(&chat.key) { Some(Tone::Wait) } else { chat.busy.then_some(Tone::Run) },
+            badge: if waiting.contains(&chat.key) { Some(TaskTone::Wait) } else { chat.busy.then_some(TaskTone::Run) },
         });
 
         let mut tasks: Vec<_> = state.sessions.iter().filter(|s| parent_key(s) == Some(&chat.key)).collect();
         tasks.sort_by_key(|s| s.created_at);
-        let tasks = tasks.into_iter().map(|s| (s, task_view(chat, s, waiting.contains(&s.key))));
+        let tasks = tasks.into_iter().map(|s| (s, task_view(state, chat, s, waiting.contains(&s.key))));
         let (active, finished): (Vec<_>, Vec<_>) = tasks.partition(|(_, view)| view.in_play);
         let row = |(s, view): &(&Session, TaskView), finished| Row::Task {
             key: s.key.clone(),
@@ -321,7 +290,7 @@ impl Rail {
                         .size(px(13.))
                         .rounded_full()
                         .when(*finished, |d| d.opacity(0.45))
-                        .when(*tone == Tone::Run, |d| d.bg(t.accent_soft))
+                        .when(*tone == TaskTone::Run, |d| d.bg(t.accent_soft))
                         .child(div().size(px(7.)).rounded_full().bg(tone_color(*tone, t))),
                 )
                 .into_any_element(),
@@ -344,18 +313,19 @@ impl Rail {
     }
 }
 
-fn tone_color(tone: Tone, t: Tokens) -> Rgba {
+fn tone_color(tone: TaskTone, t: Tokens) -> Rgba {
     match tone {
-        Tone::Run => t.accent,
-        Tone::Wait => t.warn,
-        Tone::Done => t.ok,
-        Tone::Fail => t.danger,
-        Tone::Idle => t.muted,
+        TaskTone::Run => t.accent,
+        TaskTone::Wait => t.warn,
+        TaskTone::Done => t.ok,
+        TaskTone::Fail => t.danger,
+        TaskTone::Warn => t.warn,
+        TaskTone::Lock | TaskTone::Idle => t.muted,
     }
 }
 
 /// The dot in a button's corner, set off by a ring in the bar's colour.
-fn mark(tone: Tone, t: Tokens) -> Div {
+fn mark(tone: TaskTone, t: Tokens) -> Div {
     div().absolute().size(px(8.)).rounded_full().border_2().border_color(t.bg).bg(tone_color(tone, t))
 }
 
@@ -392,7 +362,7 @@ impl Render for Rail {
             .rounded(px(9.))
             .cursor_pointer()
             .named("폴더")
-            .when(self.others_wait, |d| d.child(mark(Tone::Wait, t).top(px(4.)).right(px(4.))))
+            .when(self.others_wait, |d| d.child(mark(TaskTone::Wait, t).top(px(4.)).right(px(4.))))
             .dropdown_menu(move |menu, window, cx| folder_menu(&folders, menu.min_w(px(220.)), window, cx));
         let new_button = icon_button("new-chat", IconName::SquarePen, 18., 34., cx)
             .rounded(px(9.))
@@ -429,7 +399,7 @@ impl Render for Rail {
 mod tests {
     use super::*;
     use crate::shell_demo::{agent, sample, session};
-    use serde_json::json;
+    use baton_model::TaskParent;
     use std::prelude::v1::test;
 
     fn names(rows: &[Row]) -> Vec<String> {
@@ -453,9 +423,9 @@ mod tests {
             Row::Chat { badge: Some(tone), active, .. } => Some((*tone, *active)),
             _ => None,
         });
-        assert_eq!(badges.collect::<Vec<_>>(), [(Tone::Run, false), (Tone::Run, true), (Tone::Wait, false)]);
-        assert!(matches!(&shown[1], Row::Task { tip, tone: Tone::Done, .. } if tip == "색 토큰 옮기기 · 병합 대기"));
-        assert!(matches!(&shown[2], Row::Task { tip, tone: Tone::Run, .. } if tip == "제목 표시줄 만들기 · 실행 중"));
+        assert_eq!(badges.collect::<Vec<_>>(), [(TaskTone::Run, false), (TaskTone::Run, true), (TaskTone::Wait, false)]);
+        assert!(matches!(&shown[1], Row::Task { tip, tone: TaskTone::Done, .. } if tip == "색 토큰 옮기기 · 병합 대기"));
+        assert!(matches!(&shown[2], Row::Task { tip, tone: TaskTone::Run, .. } if tip == "제목 표시줄 만들기 · 실행 중"));
     }
 
     #[test]
@@ -463,7 +433,7 @@ mod tests {
         let mut state = AppState::new();
         state.workspace = Some("/a".into());
         let mut lone = session("c:task", "/a", 5);
-        lone.extra.insert("parent".into(), json!({ "key": "c:gone" }));
+        lone.parent = Some(TaskParent { key: "c:gone".into(), task_id: "t".into() });
         let draft = Session { draft: true, ..session("c:draft", "/a", 9) };
         state.sessions = vec![session("c:1", "/a", 1), lone, draft, session("c:2", "/b", 8)];
         assert_eq!(names(&rows(&state, None, &Unfolded::new())), ["c:task", "c:1"]);
@@ -478,7 +448,7 @@ mod tests {
         state.sessions = vec![session("c:lead", "/a", 100)];
         for i in 0..12 {
             let mut task = session(&format!("c:{i}"), "/tmp", i);
-            task.extra.insert("parent".into(), json!({ "key": "c:lead" }));
+            task.parent = Some(TaskParent { key: "c:lead".into(), task_id: "t".into() });
             state.sessions.push(task);
         }
         let count = |shown: Option<&str>, unfolded: &[Fold]| {

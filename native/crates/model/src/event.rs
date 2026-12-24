@@ -1,9 +1,9 @@
 //! Parsing of backend events emitted by `baton-core` into typed [`BackendEvent`] values.
 //! Mirrors `subscribe` in `src/api.ts` for single-chat events.
 
+use crate::team::{InboxItem, TaskInfo, TaskSession};
 use crate::types::{
-    AgentStatus, AuthStatus, ElicitationCloseReason, ElicitationRequest, PermissionRequest,
-    QuotaEntry,
+    session_key, AgentStatus, AuthStatus, ElicitationCloseReason, ElicitationRequest, PermissionRequest, QuotaEntry,
 };
 use crate::usage::quotas_from_usage_report;
 use serde::Deserialize;
@@ -47,6 +47,34 @@ pub enum BackendEvent {
         profile_id: String,
         quotas: Vec<QuotaEntry>,
     },
+    TaskUpdate(Box<TaskInfo>),
+    TaskSession(Box<TaskSession>),
+    TaskBrief {
+        task: Box<TaskInfo>,
+        text: String,
+        attachments: Vec<String>,
+    },
+    /// Queued messages the lead got in the middle of its turn.
+    InboxDelivered {
+        key: String,
+        items: Vec<InboxItem>,
+    },
+}
+
+#[derive(Deserialize)]
+struct TaskBriefPayload {
+    task: Box<TaskInfo>,
+    text: String,
+    #[serde(default)]
+    attachments: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InboxPayload {
+    agent_id: String,
+    session_id: String,
+    items: Vec<InboxItem>,
 }
 
 #[derive(Deserialize)]
@@ -82,7 +110,7 @@ fn take_string(map: &mut serde_json::Map<String, Value>, key: &str) -> Option<St
 impl BackendEvent {
     /// Parse a backend event by name and JSON payload.
     ///
-    /// Out-of-scope events (tasks, terminals, inbox, etc.) and malformed payloads return `None`
+    /// Other events (terminals)  and malformed payloads return `None`
     /// and never panic.
     pub fn parse(name: &str, payload: Value) -> Option<Self> {
         match name {
@@ -128,6 +156,20 @@ impl BackendEvent {
                     status: p.status,
                     message: p.message,
                 })
+            }
+            "task-update" => {
+                let task: Box<TaskInfo> = serde_json::from_value(payload).ok()?;
+                (!task.id.is_empty()).then_some(Self::TaskUpdate(task))
+            }
+            "task-session" => serde_json::from_value(payload).ok().map(Self::TaskSession),
+            "task-brief" => {
+                let p: TaskBriefPayload = serde_json::from_value(payload).ok()?;
+                let attachments = p.attachments.unwrap_or_default();
+                Some(Self::TaskBrief { task: p.task, text: p.text, attachments })
+            }
+            "inbox-delivered" => {
+                let p: InboxPayload = serde_json::from_value(payload).ok()?;
+                Some(Self::InboxDelivered { key: session_key(&p.agent_id, &p.session_id), items: p.items })
             }
             "agent-log" => {
                 let p: AgentLogPayload = serde_json::from_value(payload).ok()?;

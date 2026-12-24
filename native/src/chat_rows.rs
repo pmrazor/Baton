@@ -3,9 +3,9 @@
 //! Every turn is flattened into rows (message, process header, one row per step, answer, …), so an
 //! expanded "작업 과정" with hundreds of tool calls stays virtualised too.
 
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
-use baton_model::Turn;
+use baton_model::{ChatItem, TaskInfo, Turn};
 
 /// A row's turn, and the transcript item it shows where a turn has several of its kind.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -14,6 +14,8 @@ pub enum Row {
     Marker(usize, usize),
     ProcessHead(usize),
     Step(usize, usize),
+    /// The card of the tasks a lead handed out in this turn.
+    Tasks(usize),
     Answer(usize),
     Notice(usize, usize),
 }
@@ -21,14 +23,28 @@ pub enum Row {
 impl Row {
     pub fn turn(self) -> usize {
         match self {
-            Self::User(t) | Self::ProcessHead(t) | Self::Answer(t) => t,
+            Self::User(t) | Self::ProcessHead(t) | Self::Tasks(t) | Self::Answer(t) => t,
             Self::Marker(t, _) | Self::Step(t, _) | Self::Notice(t, _) => t,
         }
     }
 }
 
-/// `running`: the agent is working on this turn. `open`: its steps are listed.
-pub fn turn_rows(ix: usize, turn: &Turn, running: bool, open: bool) -> Vec<Row> {
+/// The ids of the tasks each turn shows: those its message started. A task of no listed turn goes to
+/// the last one.
+pub fn tasks_by_turn(turns: &[Turn], items: &[ChatItem], tasks: &[TaskInfo]) -> Vec<Vec<String>> {
+    let mut grouped = vec![Vec::new(); turns.len()];
+    let Some(last) = turns.len().checked_sub(1).filter(|_| !tasks.is_empty()) else { return grouped };
+    let messages = turns.iter().enumerate().filter_map(|(ix, turn)| Some((turn.user_item(items)?.id()?, ix)));
+    let messages: HashMap<&str, usize> = messages.collect();
+    for task in tasks {
+        let turn = task.turn_id.as_deref().and_then(|id| messages.get(id).copied());
+        grouped[turn.unwrap_or(last)].push(task.id.clone());
+    }
+    grouped
+}
+
+/// `running`: the agent is working on this turn. `open`: its steps are listed. `tasks`: it has a task card.
+pub fn turn_rows(ix: usize, turn: &Turn, running: bool, open: bool, tasks: bool) -> Vec<Row> {
     let mut rows = Vec::new();
     rows.extend(turn.user.map(|_| Row::User(ix)));
     rows.extend(turn.markers.iter().map(|&item| Row::Marker(ix, item)));
@@ -39,6 +55,7 @@ pub fn turn_rows(ix: usize, turn: &Turn, running: bool, open: bool) -> Vec<Row> 
             rows.extend(turn.process.iter().map(|&item| Row::Step(ix, item)));
         }
     }
+    rows.extend(tasks.then_some(Row::Tasks(ix)));
     rows.extend(turn.answer.map(|_| Row::Answer(ix)));
     rows.extend(turn.notices.iter().map(|&item| Row::Notice(ix, item)));
     rows
@@ -60,10 +77,44 @@ mod tests {
     #[test]
     fn a_running_turn_has_a_header_before_its_first_step() {
         let mut turn = Turn { user: Some(0), ..Turn::default() };
-        assert_eq!(turn_rows(0, &turn, false, false), [Row::User(0)]);
-        assert_eq!(turn_rows(0, &turn, true, true), [Row::User(0), Row::ProcessHead(0)]);
+        assert_eq!(turn_rows(0, &turn, false, false, false), [Row::User(0)]);
+        assert_eq!(turn_rows(0, &turn, true, true, false), [Row::User(0), Row::ProcessHead(0)]);
         turn.answer = Some(1);
-        assert_eq!(turn_rows(0, &turn, true, true), [Row::User(0), Row::Answer(0)]);
+        assert_eq!(turn_rows(0, &turn, true, true, false), [Row::User(0), Row::Answer(0)]);
+    }
+
+    #[test]
+    fn the_task_card_sits_between_the_process_and_the_answer() {
+        let turn = Turn { user: Some(0), process: vec![1], answer: Some(2), notices: vec![3], ..Turn::default() };
+        let rows = turn_rows(0, &turn, false, true, true);
+        let expected =
+            [Row::User(0), Row::ProcessHead(0), Row::Step(0, 1), Row::Tasks(0), Row::Answer(0), Row::Notice(0, 3)];
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn tasks_go_to_their_turn_and_the_rest_to_the_last() {
+        let message = |id: &str| ChatItem::User {
+            id: id.into(),
+            text: String::new(),
+            started_at: None,
+            duration_ms: None,
+            attachments: vec![],
+            tag: None,
+            extra: Default::default(),
+        };
+        let items = [message("a"), message("b"), message("c")];
+        let turns: Vec<Turn> =
+            (0..3).map(|ix| Turn { start: ix, end: ix + 1, user: Some(ix), ..Turn::default() }).collect();
+        let task = |id: &str, turn: Option<&str>| TaskInfo {
+            id: id.into(),
+            turn_id: turn.map(Into::into),
+            ..TaskInfo::default()
+        };
+        let tasks = [task("1", Some("b")), task("2", None), task("3", Some("gone")), task("4", Some("b"))];
+        let grouped = tasks_by_turn(&turns, &items, &tasks);
+        assert_eq!(grouped, [vec![], vec!["1".to_owned(), "4".into()], vec!["2".into(), "3".into()]]);
+        assert!(tasks_by_turn(&[], &[], &tasks).is_empty());
     }
 
     #[test]

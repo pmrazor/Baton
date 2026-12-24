@@ -1,5 +1,6 @@
 //! The chat pane in a test window, fed through a store with a pretend backend.
 
+use baton_model::{Action, PermissionRequest, TaskStatus};
 use gpui_component::Root;
 use serde_json::{Value, json};
 // `use gpui::*` brings in GPUI's `test` macro, which would then expand into itself.
@@ -143,6 +144,49 @@ fn a_streamed_chunk_touches_only_the_answer(cx: &mut TestAppContext) {
     assert_eq!(answer(cx).entity_id(), state.entity_id());
     let source = state.read_with(cx, |state, _| state.rendered_text().source().to_string());
     assert_eq!(source, format!("안녕{}", "하세요 ".repeat(10)));
+}
+
+#[gpui::test]
+fn a_task_adds_its_card_and_streamed_chunks_leave_it_alone(cx: &mut TestAppContext) {
+    let (Chat { store, key, pane, .. }, cx) = chat(cx);
+    send(&store, &key, "질문", cx);
+    let changes = Rc::new(std::cell::Cell::new(0));
+    let count = changes.clone();
+    let scroller = pane.read_with(cx, |pane, _| pane.scroller.clone());
+    cx.update(|_, cx| cx.observe(&scroller, move |_, _| count.set(count.get() + 1)).detach());
+
+    let task = TaskInfo {
+        id: "t1".into(),
+        lead_agent_id: "claude".into(),
+        lead_session_id: "1".into(),
+        title: "작업".into(),
+        agent_id: "codex".into(),
+        session_id: Some("t1".into()),
+        status: TaskStatus::Running,
+        ..TaskInfo::default()
+    };
+    store.update(cx, |store, cx| store.apply(Action::TaskUpdate { task }, cx));
+    cx.run_until_parked();
+    assert_eq!(rows(&pane, cx), [Row::User(0), Row::ProcessHead(0), Row::Tasks(0)]);
+    say(&store, &key, "안녕", cx);
+    cx.run_until_parked();
+    let shown = [Row::User(0), Row::Tasks(0), Row::Answer(0)];
+    assert_eq!(rows(&pane, cx), shown);
+
+    changes.set(0);
+    for _ in 0..10 {
+        say(&store, &key, "하세요 ", cx);
+    }
+    cx.run_until_parked();
+    assert_eq!((rows(&pane, cx), changes.get()), (shown.to_vec(), 0));
+
+    // A request of the task's chat makes the card taller.
+    let request = crate::shell_demo::permission(&crate::shell_demo::session("codex:t1", "/x", 0));
+    let request = PermissionRequest { agent_id: "codex".into(), ..request };
+    store.update(cx, |store, cx| store.apply(Action::PermissionAdd { request }, cx));
+    cx.run_until_parked();
+    assert!(changes.get() > 0);
+    assert_eq!(rows(&pane, cx), shown);
 }
 
 #[gpui::test]

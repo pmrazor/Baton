@@ -6,7 +6,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use baton_model::{Attachment, ChatItem, ItemChange, NoticeTone, PlanEntry, Session, Turn, group_turns, regroup_from};
+use baton_model::{
+    Attachment, Changes, ChatItem, ItemChange, NoticeTone, PlanEntry, Session, TaskInfo, Turn, group_turns,
+    regroup_from,
+};
 use gpui::{prelude::*, *};
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
@@ -20,11 +23,14 @@ use gpui_component::{
 };
 
 use crate::{
-    chat_rows::{Row, difference, turn_rows},
+    chat_banners::ChatBanners,
+    chat_rows::{Row, difference, tasks_by_turn, turn_rows},
     chat_tool::{Block, Details, Mark, details, duration_label, has_details, is_last_level, status_label},
     pending::PendingCards,
     pickers::ComposerPickers,
     store::{Store, StoreEvent},
+    task_card::{CardEvent, TaskCard},
+    team_picker::TeamPicker,
 };
 
 /// Width of the text column, as in the desktop app.
@@ -54,11 +60,17 @@ pub struct ChatPane {
     /// Contents of expanded tool calls by item, and how often "더 보기" was pressed.
     details: HashMap<usize, Rc<Details>>,
     levels: HashMap<usize, usize>,
+    /// The ids of the tasks under each turn, and the cards showing them by turn key. A card is kept
+    /// so what the user opened in it survives scrolling.
+    turn_tasks: Vec<Vec<String>>,
+    cards: HashMap<String, (Entity<TaskCard>, Subscription)>,
     scroller: Entity<MessageScrollerState>,
     composer: Entity<TextareaState>,
     /// The Escape being handled belongs to the input method.
     escape_composing: bool,
     pending: Entity<PendingCards>,
+    banners: Entity<ChatBanners>,
+    team_picker: Entity<TeamPicker>,
     pickers: Entity<ComposerPickers>,
     /// Redraws the elapsed time while the agent works.
     clock: Option<Task<()>>,
@@ -84,10 +96,15 @@ impl ChatPane {
             this.follow_key(window, cx);
             let items = changes.sessions.get(&this.key).map_or(ItemChange::None, |change| change.items);
             this.update_items(items, cx);
+            if this.touches_tasks(changes, cx) {
+                this.update_tasks(cx);
+            }
             cx.notify();
         });
         let mut this = Self {
             pending: cx.new(|cx| PendingCards::new(store.clone(), key.clone(), window, cx)),
+            banners: cx.new(|cx| ChatBanners::new(store.clone(), key.clone(), window, cx)),
+            team_picker: cx.new(|cx| TeamPicker::new(store.clone(), key.clone(), window, cx)),
             pickers: cx.new(|cx| ComposerPickers::new(store.clone(), key.clone(), window, cx)),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             store,
@@ -101,6 +118,8 @@ impl ChatPane {
             open_items: HashMap::new(),
             details: HashMap::new(),
             levels: HashMap::new(),
+            turn_tasks: Vec::new(),
+            cards: HashMap::new(),
             composer,
             escape_composing: false,
             clock: None,
@@ -122,8 +141,14 @@ impl ChatPane {
         if key != self.key {
             let key = key.to_owned();
             self.pending = cx.new(|cx| PendingCards::new(self.store.clone(), key.clone(), window, cx));
+            self.banners = cx.new(|cx| ChatBanners::new(self.store.clone(), key.clone(), window, cx));
+            self.team_picker = cx.new(|cx| TeamPicker::new(self.store.clone(), key.clone(), window, cx));
             self.pickers = cx.new(|cx| ComposerPickers::new(self.store.clone(), key.clone(), window, cx));
             self.key = key;
+            // The cards act for the conversation they were made for.
+            self.cards.clear();
+            self.turn_tasks.clear();
+            self.update_tasks(cx);
         }
     }
 
@@ -172,7 +197,68 @@ impl ChatPane {
                 })
             });
         }
-        self.sync_rows(first_turn, cx);
+        let regrouped = self.group_tasks(cx).unwrap_or(first_turn);
+        self.sync_rows(first_turn.min(regrouped), cx);
+    }
+
+    // ---- task cards ----
+
+    /// Whether `changes` can move or resize a task card.
+    fn touches_tasks(&self, changes: &Changes, cx: &App) -> bool {
+        let Some(session) = self.session(cx) else { return false };
+        if session.tasks.is_empty() && self.cards.is_empty() {
+            return false;
+        }
+        let meta = |key: &str| changes.sessions.get(key).is_some_and(|change| change.meta);
+        changes.permissions_changed
+            || changes.elicitations_changed
+            || meta(&self.key)
+            || session.tasks.iter().filter_map(TaskInfo::chat_key).any(|key| meta(&key))
+    }
+
+    fn update_tasks(&mut self, cx: &mut Context<Self>) {
+        if let Some(first_turn) = self.group_tasks(cx) {
+            self.sync_rows(first_turn, cx);
+        }
+        for row in 0..self.rows.len() {
+            if matches!(self.rows[row], Row::Tasks(_)) {
+                self.remeasure(row, cx);
+            }
+        }
+    }
+
+    /// Hands every turn's card its tasks. Returns the first turn whose tasks changed.
+    fn group_tasks(&mut self, cx: &mut Context<Self>) -> Option<usize> {
+        let session = self.session(cx)?;
+        let grouped = tasks_by_turn(&self.turns, &session.items, &session.tasks);
+        let turns = grouped.len().max(self.turn_tasks.len());
+        let tasks_of = |list: &[Vec<String>], ix: usize| list.get(ix).filter(|ids| !ids.is_empty()).cloned();
+        let first = (0..turns).find(|&ix| tasks_of(&grouped, ix) != tasks_of(&self.turn_tasks, ix));
+
+        let shown = |key: &str| self.turns.iter().zip(&grouped).any(|(turn, ids)| turn.key == key && !ids.is_empty());
+        let gone: Vec<String> = self.cards.keys().filter(|key| !shown(key)).cloned().collect();
+        for key in gone {
+            self.cards.remove(&key);
+        }
+        for (turn, ids) in self.turns.iter().zip(&grouped).filter(|(_, ids)| !ids.is_empty()) {
+            if let Some((card, _)) = self.cards.get(&turn.key) {
+                card.update(cx, |card, cx| card.set_tasks(ids.clone(), cx));
+                continue;
+            }
+            let (store, key, ids) = (self.store.clone(), self.key.clone(), ids.clone());
+            let card = cx.new(|cx| TaskCard::new(store, key, ids, cx));
+            let turn_key = turn.key.clone();
+            let resized = cx.subscribe(&card, move |this, _, CardEvent::Resized, cx| {
+                let turn = this.turns.iter().position(|turn| turn.key == turn_key);
+                let row = turn.and_then(|turn| this.rows.iter().position(|&row| row == Row::Tasks(turn)));
+                if let Some(row) = row {
+                    this.remeasure(row, cx);
+                }
+            });
+            self.cards.insert(turn.key.clone(), (card, resized));
+        }
+        self.turn_tasks = grouped;
+        first
     }
 
     /// Hands what an item's text gained to its parsed markdown.
@@ -211,8 +297,10 @@ impl ChatPane {
     fn sync_rows(&mut self, first_turn: usize, cx: &mut Context<Self>) {
         let start = self.rows.partition_point(|row| row.turn() < first_turn);
         let turns = self.turns.iter().enumerate().skip(first_turn);
-        let new: Vec<Row> =
-            turns.flat_map(|(ix, turn)| turn_rows(ix, turn, self.is_running(ix), self.is_open(ix))).collect();
+        let has_tasks = |ix: usize| self.turn_tasks.get(ix).is_some_and(|ids| !ids.is_empty());
+        let new: Vec<Row> = turns
+            .flat_map(|(ix, turn)| turn_rows(ix, turn, self.is_running(ix), self.is_open(ix), has_tasks(ix)))
+            .collect();
         let Some((old, new_part)) = difference(&self.rows[start..], &new) else { return };
         let (old, count) = (start + old.start..start + old.end, new_part.len());
         self.rows.splice(old.clone(), new[new_part].iter().copied());
@@ -323,8 +411,12 @@ impl ChatPane {
                     let line = div().ml_2().pl_4().border_l_2().border_color(cx.theme().border);
                     line.child(step).into_any_element()
                 }),
+                Row::Tasks(t) => {
+                    let card = self.cards.get(&self.turns[t].key);
+                    card.map(|(card, _)| div().py_2().child(card.clone()).into_any_element())
+                }
                 Row::Answer(t) => text.map(|text| self.render_answer(t, &text, session, cx)),
-                Row::Notice(_, ix) => session.items.get(ix).map(|item| render_notice(item, cx)),
+                Row::Notice(_, ix) => session.items.get(ix).map(|item| self.render_notice(ix, item, cx)),
             }
         };
         let column = div().w_full().max_w(px(COLUMN)).children(element);
@@ -564,6 +656,27 @@ impl ChatPane {
             .into_any_element()
     }
 
+    /// A notice may lead to another conversation.
+    fn render_notice(&self, ix: usize, item: &ChatItem, cx: &Context<Self>) -> AnyElement {
+        let ChatItem::Notice { text, tone, link, .. } = item else { return Empty.into_any_element() };
+        let theme = cx.theme();
+        let color = if *tone == NoticeTone::Error { theme.danger } else { theme.muted_foreground };
+        let link = link.clone().map(|link| {
+            Button::new(("notice-link", ix)).link().small().label(link.label).on_click(cx.listener(
+                move |this, _, _, cx| this.store.update(cx, |store, cx| store.activate(link.key.clone(), cx)),
+            ))
+        });
+        h_flex()
+            .flex_wrap()
+            .gap_2()
+            .py_1()
+            .text_size(px(13.))
+            .text_color(color)
+            .child(div().min_w_0().child(text.clone()))
+            .children(link)
+            .into_any_element()
+    }
+
     // ---- around the transcript ----
 
     fn render_empty(&self, session: &Session, cx: &App) -> Div {
@@ -635,7 +748,15 @@ impl ChatPane {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().min_w_0().child(self.pickers.clone()))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1()
+                            .when(session.parent.is_none(), |d| d.child(self.team_picker.clone()))
+                            .child(div().flex_1().min_w_0().child(self.pickers.clone())),
+                    )
                     .child(button),
             )
     }
@@ -644,12 +765,9 @@ impl ChatPane {
     fn render_bottom(&self, session: &Session, cx: &Context<Self>) -> Div {
         let muted = cx.theme().muted_foreground;
         let line = |text: &'static str| div().px_2().text_size(px(13.)).text_color(muted).child(text);
-        let area = v_flex().w_full().max_w(px(COLUMN)).gap_2();
-        if session.archived {
-            return area.child(line("끝난 작업은 이어서 대화할 수 없어요"));
-        }
-        if Store::is_read_only(session) {
-            return area.child(line("에이전트 팀 대화는 여기서 읽을 수만 있어요"));
+        let area = v_flex().w_full().max_w(px(COLUMN)).gap_2().child(self.banners.clone());
+        if session.archived || Store::is_read_only(session) {
+            return area.child(line("끝난 작업이에요. 기록만 볼 수 있어요"));
         }
         let failed = session.attach_error.as_ref().map(|error| {
             let text = v_flex()
@@ -667,6 +785,9 @@ impl ChatPane {
             .when(connecting, |d| d.child(line("연결하고 있어요")))
             .child(self.pending.clone())
             .when(!session.queued.is_empty(), |d| d.child(self.render_queue(session, cx)))
+            .when(session.parent.is_some(), |d| {
+                d.child(div().px_2().text_size(px(12.)).text_color(muted).child("여기에 쓴 내용은 총괄에게도 전달돼요"))
+            })
             .child(self.render_composer(session, cx))
     }
 }
@@ -709,13 +830,6 @@ fn markdown(view: TextView) -> TextView {
             cx.open_url(url);
         }
     })
-}
-
-fn render_notice(item: &ChatItem, cx: &App) -> AnyElement {
-    let ChatItem::Notice { text, tone, .. } = item else { return Empty.into_any_element() };
-    let theme = cx.theme();
-    let color = if *tone == NoticeTone::Error { theme.danger } else { theme.muted_foreground };
-    div().py_1().text_size(px(13.)).text_color(color).child(text.clone()).into_any_element()
 }
 
 fn chevron(open: bool) -> Icon {

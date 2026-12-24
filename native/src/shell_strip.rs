@@ -57,7 +57,7 @@ impl TabStrip {
         let tabs = frame.tabs.list(state).into_iter().map(|session| Tab {
             key: session.key.clone().into(),
             title: session.title.clone().into(),
-            lead: session.extra.get("lead").is_some_and(|lead| !lead.is_null()),
+            lead: session.lead.is_some(),
             busy: session.busy,
             waiting: waiting.contains(&session.key),
             active: shown == Some(&session.key),

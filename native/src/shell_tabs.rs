@@ -11,7 +11,7 @@ const MAX_HISTORY: usize = 50;
 
 /// The lead conversation a task conversation belongs to.
 pub fn parent_key(session: &Session) -> Option<&str> {
-    session.extra.get("parent")?.get("key")?.as_str()
+    session.parent.as_ref().map(|parent| parent.key.as_str())
 }
 
 /// The folder a conversation is listed under: a task runs in its own copy of the lead's folder.
@@ -329,6 +329,7 @@ mod tests {
             state.apply(Action::DropDrafts);
             assert_eq!(tabs.sync(&state, true), None, "stays put while connecting");
             state.apply(Action::SessionCreated {
+                lead: None,
                 agent_id: "claude".into(),
                 session_id: id.into(),
                 cwd: "/a".into(),

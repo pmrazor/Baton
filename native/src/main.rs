@@ -1,6 +1,7 @@
 //! Baton's native (GPUI) front end. See README.md.
 
 mod bench;
+mod chat_banners;
 mod chat_pane;
 mod chat_rows;
 mod chat_tool;
@@ -23,6 +24,8 @@ mod store_answer;
 mod store_api;
 mod store_saver;
 mod store_ui;
+mod task_card;
+mod team_picker;
 mod terminal_paint;
 mod terminal_panel;
 mod terminal_view;

@@ -93,16 +93,20 @@ own `Cargo.lock`, `baton-core` by path). Its data is apart from the shipping app
 no legacy migration; set `BATON_NATIVE_HOME=<temp dir>` for every test run. Commands, numbers and dependency rules are in `native/README.md`.
 - `crates/bridge` (`baton-bridge`, no GPUI) — `Backend`: tokio runtime, events as a channel, async commands awaitable from any executor, `shutdown`.
   `terminals.rs`: `TerminalBackend` (from `Backend::terminals`) and `LoginRequest`; `terminal-*` events arrive on their own stream (`TermEvent`), so output never delays a chat.
+  `team.rs`: agent-mode commands (teams, leads, task merge/discard, inbox, handoff).
 - `crates/model` (`baton-model`, no GPUI, no I/O) — Rust port of `store.ts`: `AppState::apply(Action) -> Changes` (what to redraw), `BackendEvent::parse`, saved
-  chat files compatible with the React app (unknown fields kept), `group_turns`.
+  chat files compatible with the React app (unknown fields kept), `group_turns`. `team.rs` = leads, tasks and teams (types + their part of the reducer),
+  `task_labels.rs`/`handoff.rs` = ports of `taskLabels.ts`/`handoff.ts`.
 - `crates/term` (`baton-term`, no GPUI, no PTY) — terminal emulator on `alacritty_terminal`: grid frames, key/mouse encoding, selection, links.
 - `src/terminals.rs` — `Terminals` (tabs per folder) and `Terminal` (one emulator + shell or login; `TermApi` trait, faked in its tests). `terminal_view.rs` draws one and
   takes keys/mouse. `terminal_panel.rs` — bottom panel: `PanelHead` (tab pills, menu, rename) and `TerminalPanel` (body, login bar), cached side by side by the shell
   (a cached view inside another is redrawn whenever the outer one is). Panel open/height are in `shell.json`; login starts from the dialog in `shell.rs`.
 - `src/store.rs` — `Store`: owns `AppState`, the only caller of the backend (`store_api.rs` = `Api` trait, faked in `store_tests.rs`; `store_saver.rs` = when chats
-  are saved, copied in 1 ms steps; `store_ui.rs` = `ui.json`; `store_answer.rs` = texts of answered questions). Views read it and redraw on `StoreEvent::Changed`.
-- `src/chat_pane.rs` — one conversation (`chat_rows.rs` turns → rows, `chat_tool.rs` tool details), `pending.rs` (permission/question cards, `question_form.rs` =
-  port of `questionForm.ts`), `pickers.rs` (model/mode options, context usage).
+  are saved, copied in 1 ms steps; `store_ui.rs` = `ui.json`; `store_answer.rs` = texts of answered questions; `store_team.rs` = agent mode: teams, mode switch, merge, handoff). Views read it and redraw on `StoreEvent::Changed`.
+- `src/chat_pane.rs` — one conversation (`chat_rows.rs` turns → rows, `chat_tool.rs` tool details,
+  `task_card.rs` = the tasks a lead handed out in a turn), `pending.rs` (permission/question cards, `question_form.rs` =
+  port of `questionForm.ts`), `pickers.rs` (model/mode options, context usage), `team_picker.rs` (chat/agent mode and team menus, team file import), `chat_banners.rs`
+  (usage limit → handoff, other work in the same folder, lines above the composer).
 - `src/shell.rs` — window; `shell_frame.rs` (`Frame`: tabs + user actions), `shell_tabs.rs` (pure tab/history logic), `shell_title.rs`/`shell_rail.rs`/`shell_strip.rs`
   (cached views that redraw only when what they show changes), `shell_menu.rs`, `shell_saved.rs` (`shell.json`), `shell_demo.rs` (`--demo`), `theme.rs` (tokens from `styles.css`).
 - `src/terminal_view.rs` — one terminal: keys, IME, mouse, focus, blinking; `terminal_paint.rs` — its drawing (cells shaped one by one, box/block characters drawn by us).
