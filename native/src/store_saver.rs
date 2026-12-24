@@ -32,6 +32,8 @@ struct Entry {
     /// First and latest change not saved yet.
     dirty: Option<(Instant, Instant)>,
     busy: bool,
+    /// To be saved without the usual delay.
+    hurried: bool,
     last_start: Option<Instant>,
     op: Op,
     failed: bool,
@@ -45,6 +47,7 @@ impl Entry {
     fn due(&self) -> Option<Instant> {
         let (first, last) = self.dirty.filter(|_| matches!(self.op, Op::None))?;
         Some(match self.last_start {
+            _ if self.hurried => first,
             _ if !self.busy => (last + IDLE_SAVE).min(first + BUSY_SAVE),
             Some(start) => (first + IDLE_SAVE).max(start + BUSY_SAVE),
             None => first + IDLE_SAVE,
@@ -57,10 +60,16 @@ pub enum CopyStep {
     Done(Box<Session>),
 }
 
+fn may_save(only: &Option<HashSet<String>>, key: &str) -> bool {
+    only.as_ref().is_none_or(|only| only.contains(key))
+}
+
 #[derive(Default)]
 pub struct Saver {
     entries: HashMap<String, Entry>,
     deleted: HashSet<String>,
+    /// While an import writes files: only these conversations are saved.
+    only: Option<HashSet<String>>,
 }
 
 impl Saver {
@@ -76,14 +85,16 @@ impl Saver {
     }
 
     pub fn next_due(&self) -> Option<Instant> {
-        self.entries.values().filter_map(Entry::due).min()
+        self.entries.iter().filter(|(key, _)| may_save(&self.only, key)).filter_map(|(_, e)| e.due()).min()
     }
 
     /// Conversations to save now; each must be copied with [`Self::copy_step`] and end in [`Self::finished`].
     pub fn start_due(&mut self, now: Instant) -> Vec<String> {
-        let due = self.entries.iter_mut().filter(|(_, e)| e.due().is_some_and(|due| due <= now));
+        let only = &self.only;
+        let due = self.entries.iter_mut().filter(|(key, e)| may_save(only, key) && e.due().is_some_and(|due| due <= now));
         due.map(|(key, entry)| {
             entry.op = Op::Copying { items: Vec::new(), steps: 0 };
+            entry.hurried = false;
             entry.last_start = Some(now);
             key.clone()
         })
@@ -166,6 +177,48 @@ impl Saver {
     pub fn is_unsaved(&self, key: &str) -> bool {
         let unsaved = |e: &Entry| e.dirty.is_some() || e.failed || matches!(e.op, Op::Copying { .. });
         self.entries.get(key).is_some_and(unsaved)
+    }
+
+    // ---- imports, which write the files of conversations ----
+
+    /// Everything unsaved is due now.
+    pub fn hurry(&mut self) {
+        for entry in self.entries.values_mut().filter(|entry| entry.dirty.is_some()) {
+            entry.hurried = true;
+        }
+    }
+
+    /// Whether the files of all but these conversations are as they will be: saved, deleted, or given up.
+    pub fn is_settled(&self, except: &HashSet<String>) -> bool {
+        let settled = |e: &Entry| e.dirty.is_none() && matches!(e.op, Op::None);
+        self.entries.iter().all(|(key, entry)| settled(entry) || except.contains(key))
+    }
+
+    /// Conversations whose file isn't as it will be.
+    pub fn unsettled(&self) -> impl Iterator<Item = &String> {
+        self.entries.iter().filter(|(_, e)| e.dirty.is_some() || e.failed || !matches!(e.op, Op::None)).map(|(key, _)| key)
+    }
+
+    /// Until [`Self::release`], only these conversations are saved.
+    pub fn hold_others(&mut self, only: HashSet<String>) {
+        self.only = Some(only);
+    }
+
+    pub fn release(&mut self) {
+        self.only = None;
+    }
+
+    /// Something else wrote the conversation's file, which counts now, also if it was deleted before.
+    pub fn rewritten(&mut self, key: &str) {
+        self.deleted.remove(key);
+        self.entries.remove(key);
+    }
+
+    /// The file of a deleted conversation is gone.
+    pub fn file_deleted(&mut self, key: &str) {
+        if self.deleted.contains(key) {
+            self.entries.remove(key);
+        }
     }
 
     /// Deletions that were still waiting for something.

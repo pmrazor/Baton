@@ -6,8 +6,8 @@ use crate::event::{AgentUpdate, BackendEvent};
 use crate::team::{InboxItem, Lead, TaskInfo, TaskSession, Team};
 use crate::types::{
     AccountUsage, AgentCommand, AgentInfo, AgentStatus, AgentStatusEntry, Attachment, AuthPrompt,
-    AuthStatus, ChatItem, ConfigOption, ElicitationCloseReason, ElicitationRequest, Launch,
-    NoticeTone, PermissionRequest, PlanEntry, Profile, QueuedMessage, QuotaEntry, Session,
+    AuthStatus, ChatItem, ConfigOption, ElicitationCloseReason, ElicitationRequest, IMPORTED_AT,
+    Launch, NoticeTone, PermissionRequest, PlanEntry, Profile, QueuedMessage, QuotaEntry, Session,
     SessionLimit, SessionModes, SessionUsage, ToolCallContent, ToolLocation, TurnStats,
     account_key, now_ms, profile_of, session_key, value_as_u64,
 };
@@ -184,6 +184,11 @@ pub enum Action {
         active_key: Option<String>,
     },
     ReloadSessions {
+        sessions: Vec<Session>,
+    },
+    /// The files of these conversations were written by an import: they replace what is in memory,
+    /// except for ones in use (attached, busy or a draft).
+    Imported {
         sessions: Vec<Session>,
     },
     Attached {
@@ -695,6 +700,32 @@ impl AppState {
                     changes.session_list_changed = true;
                 }
             }
+            Action::Imported { sessions } => {
+                let known: HashMap<String, usize> =
+                    self.sessions.iter().enumerate().map(|(at, s)| (s.key.clone(), at)).collect();
+                let mut added = Vec::new();
+                for mut session in sessions {
+                    let Some(&at) = known.get(&session.key) else {
+                        added.push(session);
+                        continue;
+                    };
+                    let old = &mut self.sessions[at];
+                    if old.in_use() {
+                        continue;
+                    }
+                    // Written here and not sent yet.
+                    session.queued = std::mem::take(&mut old.queued);
+                    changes.session_meta(&session.key);
+                    changes.session_item(&session.key, ItemChange::From(0));
+                    changes.session_list_changed = true;
+                    *old = session;
+                }
+                if !added.is_empty() {
+                    added.append(&mut self.sessions);
+                    self.sessions = added;
+                    changes.session_list_changed = true;
+                }
+            }
             Action::Attached {
                 key,
                 config_options,
@@ -719,6 +750,10 @@ impl AppState {
             } => {
                 if let Some(s) = self.session_mut(&key) {
                     let new_key = session_key(&s.agent_id, &session_id);
+                    if new_key != key {
+                        // The agent's record of the new session isn't shared with another app.
+                        s.extra.remove(IMPORTED_AT);
+                    }
                     s.key = new_key.clone();
                     s.session_id = session_id;
                     s.attached = true;
@@ -2635,6 +2670,82 @@ mod tests {
         assert_eq!(s.items[1], thought_clone);
         assert_eq!(s.items[2], tool_clone);
         assert_eq!(s.items[last_idx].text(), Some(expected.as_str()));
+    }
+
+    fn saved(session_id: &str, text: &str, updated_at: u64) -> Session {
+        Session::from_saved_value(json!({
+            "key": format!("claude:{session_id}"), "agentId": "claude", "sessionId": session_id, "cwd": "/work",
+            "updatedAt": updated_at, "importedAt": updated_at,
+            "items": [{ "kind": "user", "id": "u", "text": text }],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn imported_files_replace_conversations_that_are_not_in_use() {
+        let names = ["idle", "attached", "busy", "draft"];
+        let mut state = AppState::new();
+        state.apply(Action::Restore {
+            sessions: names.iter().map(|name| saved(name, "old", 1)).collect(),
+            active_key: None,
+        });
+        state.session_mut("claude:attached").unwrap().attached = true;
+        state.session_mut("claude:busy").unwrap().busy = true;
+        state.session_mut("claude:draft").unwrap().draft = true;
+        state.apply(Action::QueueMessage {
+            key: "claude:idle".into(),
+            id: "q".into(),
+            text: "unsent".into(),
+            attachments: vec![],
+        });
+
+        let files = names.iter().chain(&["new"]).map(|name| saved(name, "new", 2)).collect();
+        let changes = state.apply(Action::Imported { sessions: files });
+        let text = |name: &str| state.session(&format!("claude:{name}")).unwrap().items[0].text().unwrap().to_owned();
+        assert_eq!(
+            ["idle", "attached", "busy", "draft", "new"].map(text),
+            ["new", "old", "old", "old", "new"]
+        );
+        assert_eq!(state.session("claude:idle").unwrap().queued.len(), 1);
+        assert_eq!(state.sessions.len(), 5);
+        assert!(changes.session_list_changed);
+        let replaced = SessionChange { meta: true, items: ItemChange::From(0) };
+        assert_eq!(changes.sessions, BTreeMap::from([("claude:idle".to_owned(), replaced)]));
+    }
+
+    #[test]
+    fn opening_an_imported_chat_leaves_its_dates_alone() {
+        let mut state = AppState::new();
+        let key = "claude:a".to_owned();
+        state.apply(Action::Restore { sessions: vec![saved("a", "hello", 5)], active_key: None });
+        state.apply(Action::Activate { key: Some(key.clone()) });
+        state.apply(Action::Attached { key: key.clone(), config_options: vec![], modes: None });
+        // What agents report right after a session was resumed.
+        for u in [
+            json!({ "sessionUpdate": "available_commands_update", "availableCommands": [{ "name": "init" }] }),
+            json!({ "sessionUpdate": "current_mode_update", "currentModeId": "plan" }),
+            json!({ "sessionUpdate": "config_option_update", "configOptions": [] }),
+            json!({ "sessionUpdate": "usage_update", "used": 1, "size": 2 }),
+            json!({ "sessionUpdate": "session_info_update", "title": "제목" }),
+        ] {
+            state.apply(update("a", u));
+        }
+        let written = state.session(&key).unwrap().to_saved_value();
+        assert_eq!((&written["updatedAt"], &written["importedAt"]), (&json!(5), &json!(5)));
+    }
+
+    #[test]
+    fn a_new_agent_session_is_not_an_imported_one() {
+        let mut state = AppState::new();
+        state.apply(Action::Restore { sessions: vec![saved("a", "hello", 5)], active_key: None });
+        assert!(state.session("claude:a").unwrap().is_imported());
+        state.apply(Action::Rekey {
+            key: "claude:a".into(),
+            session_id: "b".into(),
+            config_options: vec![],
+            modes: None,
+        });
+        assert!(!state.session("claude:b").unwrap().is_imported());
     }
 
     #[test]

@@ -16,7 +16,7 @@ use baton_model::{
     HubError, ItemChange, Launch, Lead, NoticeTone, Session, SessionChange, TurnStats, handoff::is_limit_error,
     installed_agents, is_async_question, profile_of, session_key,
 };
-use gpui::{AppContext as _, Context, EventEmitter, Task};
+use gpui::{AppContext as _, AsyncApp, Context, EventEmitter, Task, WeakEntity};
 use serde_json::Value;
 
 use crate::{
@@ -51,6 +51,10 @@ pub struct Store {
     pub state: AppState,
     /// Agent id a new chat is being opened with, while the agent starts.
     pub connecting: Option<String>,
+    /// Whether the shipping app has something to import from. Looked up when the app starts.
+    pub can_import: bool,
+    /// An import that is under way.
+    importing: Option<Importing>,
     /// `None` in tests and in the read-only viewer.
     api: Option<Rc<dyn Api>>,
     events: Option<Receiver>,
@@ -114,6 +118,8 @@ impl Store {
         Self {
             state,
             connecting: None,
+            can_import: false,
+            importing: None,
             api: None,
             events: None,
             attaching: None,
@@ -147,11 +153,13 @@ impl Store {
         }
 
         let file = UiFile::new(&api.config_dir());
-        let (agents, reading) = (api.list_agents(), file.clone());
+        let (agents, source, reading) = (api.list_agents(), api.has_import_source(), file.clone());
         cx.spawn(async move |this, cx| {
             let agents = agents.await;
+            let can_import = source.await;
             let ui = cx.background_spawn(async move { reading.read() }).await;
             this.update(cx, |this, cx| {
+                this.can_import = can_import;
                 let mut changes = this.set_agents(agents);
                 let opened = this.state.workspace.clone();
                 let folder = opened.or_else(|| ui.folder.clone().filter(|f| ui.folders.contains(f)));
@@ -171,6 +179,7 @@ impl Store {
 
         let mut state = AppState::new();
         state.apply(Action::Teams { teams: api.list_teams() });
+        state.apply(Action::Profiles { profiles: api.list_profiles() });
         Self { api: Some(api), events, ui_file: Some(file), ..Self::offline(state) }
     }
 
@@ -180,26 +189,9 @@ impl Store {
         let Some(api) = &self.api else { return };
         let raw = api.load_sessions(folders);
         cx.spawn(async move |this, cx| {
-            let raw = raw.await.unwrap_or_else(|error| {
-                eprintln!("대화 기록을 불러오지 못했어요: {error}");
-                Vec::new()
-            });
-            let parse = async move { raw.into_iter().filter_map(Session::from_saved_value).collect::<Vec<_>>() };
-            let mut sessions = cx.background_spawn(parse).await;
-            let Ok(mut folders) = this.read_with(cx, |this, _| {
-                let known = this.state.sessions.iter().map(|s| s.cwd.clone());
-                this.state.workspaces.iter().cloned().chain(known).collect::<Vec<_>>()
-            }) else {
-                return;
-            };
-            folders.extend(sessions.iter().map(|s| s.cwd.clone()));
-            folders.sort();
-            folders.dedup();
-            let gone = async move { folders.into_iter().filter(|f| !Path::new(f).is_dir()).collect() };
-            let paths = cx.background_spawn(gone).await;
+            let Some((mut sessions, paths)) = Self::read_chats(&this, raw, cx).await else { return };
             this.update(cx, |this, cx| {
                 sessions.retain(|s| !this.saver.is_deleted(&s.key));
-                sessions.sort_by_key(|s| s.updated_at);
                 let active_key = this.ui.active.clone().filter(|_| first);
                 let mut changes = this.state.apply(Action::Restore { sessions, active_key });
                 changes.merge(this.state.apply(Action::Missing { paths }));
@@ -210,6 +202,35 @@ impl Store {
             .ok();
         })
         .detach();
+    }
+
+    /// The conversations in a reply, oldest first, and which of all folders in use are gone.
+    async fn read_chats(
+        this: &WeakEntity<Self>,
+        raw: Reply<Result<Vec<Value>, String>>,
+        cx: &mut AsyncApp,
+    ) -> Option<(Vec<Session>, Vec<String>)> {
+        let raw = raw.await.unwrap_or_else(|error| {
+            eprintln!("대화 기록을 불러오지 못했어요: {error}");
+            Vec::new()
+        });
+        let parse = async move {
+            let mut sessions: Vec<_> = raw.into_iter().filter_map(Session::from_saved_value).collect();
+            sessions.sort_by_key(|s| s.updated_at);
+            sessions
+        };
+        let sessions = cx.background_spawn(parse).await;
+        let mut folders = this
+            .read_with(cx, |this, _| {
+                let known = this.state.sessions.iter().map(|s| s.cwd.clone());
+                this.state.workspaces.iter().cloned().chain(known).collect::<Vec<_>>()
+            })
+            .ok()?;
+        folders.extend(sessions.iter().map(|s| s.cwd.clone()));
+        folders.sort();
+        folders.dedup();
+        let gone = async move { folders.into_iter().filter(|f| !Path::new(f).is_dir()).collect() };
+        Some((sessions, cx.background_spawn(gone).await))
     }
 
     // ---- changes and events ----
@@ -469,7 +490,7 @@ impl Store {
     /// Reconnects a restored conversation, unless something else is being opened: whatever is active
     /// by then follows. A failure waits for [`Self::retry_attach`].
     fn attach(&mut self, key: &str, cx: &mut Context<Self>) {
-        let Some(api) = self.api.as_ref().filter(|_| self.loaded) else { return };
+        let Some(api) = self.api.as_ref().filter(|_| self.loaded && self.importing.is_none()) else { return };
         if self.attaching.is_some() || self.connecting.is_some() {
             return;
         }
@@ -622,6 +643,8 @@ impl Store {
         let is_child = |s: &Session| s.parent.as_ref().is_some_and(|parent| parent.key == key);
         let doomed = self.state.sessions.iter().filter(|s| s.key == key || is_child(s));
         let doomed: Vec<_> = doomed.map(|s| (s.key.clone(), home_of(&self.state, s))).collect();
+        // The agent's record of an imported chat is the other app's too.
+        let shared = self.state.session(&key).is_some_and(Session::is_imported);
         let mut changes = Changes::default();
         for (key, home) in doomed {
             if let Some(s) = self.state.session(&key) {
@@ -633,11 +656,17 @@ impl Store {
                     drop(api.cancel_prompt(&s.agent_id, &s.session_id));
                 }
                 // Otherwise the agent would offer it again as an earlier session.
-                drop(api.delete_agent_session(&s.agent_id, &s.session_id, &s.cwd, &s.launch));
+                if !shared && !s.is_imported() {
+                    drop(api.delete_agent_session(&s.agent_id, &s.session_id, &s.cwd, &s.launch));
+                }
             }
             changes.merge(self.drop_permissions(&key));
             changes.merge(self.state.apply(Action::CloseSession { key: key.clone() }));
-            for file in self.saver.remove(home.unwrap_or_default(), &key) {
+            let home = home.unwrap_or_default();
+            if let Some(importing) = &mut self.importing {
+                importing.deleted.push((home.clone(), key.clone()));
+            }
+            for file in self.saver.remove(home, &key) {
                 self.delete_file(file, cx);
             }
         }
@@ -982,10 +1011,11 @@ impl Store {
         // Without a folder nobody knows where the file is (a task whose lead is gone).
         let Some(api) = self.api.as_ref().filter(|_| !folder.is_empty()) else { return };
         let reply = api.delete_session(&folder, &key);
-        cx.spawn(async move |_, _| {
+        cx.spawn(async move |this, cx| {
             if let Err(error) = reply.await {
                 eprintln!("대화 파일을 지우지 못했어요: {error}");
             }
+            this.update(cx, |this, _| this.saver.file_deleted(&key)).ok();
         })
         .detach();
     }
@@ -1014,8 +1044,12 @@ impl Store {
     }
 }
 
+#[path = "store_import.rs"]
+mod import;
 #[path = "store_team.rs"]
 mod team;
+
+use import::Importing;
 
 #[cfg(test)]
 #[path = "store_tests.rs"]

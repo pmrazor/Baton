@@ -24,7 +24,7 @@ pub use types::{
     AccountUsage, AgentCommand, AgentInfo, AgentStatus, AgentStatusEntry, Attachment, AuthAccount,
     AuthMethod, AuthPrompt, AuthStatus, ChatItem, ConfigOption, ConfigOptionChoice, ConfigValue,
     ContentBlock, DEFAULT_PROFILE, DELIVERED_TAG, ElicitationCloseReason, ElicitationRequest,
-    ElicitationSchema, HubError, InstallInfo, Launch, LaunchChoice, LaunchOption, NoticeLink,
+    ElicitationSchema, HubError, IMPORTED_AT, InstallInfo, Launch, LaunchChoice, LaunchOption, NoticeLink,
     NoticeTone, PermissionOption, PermissionRequest, PermissionToolCall, PlanEntry, Profile,
     QueuedMessage, QuotaEntry, QuotaStatus, SelectOption, SelectOptionGroup, Session,
     SessionLimit, SessionMode, SessionModes, SessionUsage, ToolCallContent, ToolCallFields,

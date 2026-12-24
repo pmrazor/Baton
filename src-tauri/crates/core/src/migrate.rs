@@ -81,7 +81,7 @@ pub fn rewrite_path(value: &str, old: &str, new: &str) -> Option<String> {
     Some(format!("{base}{rest}"))
 }
 
-fn under(value: &str, root: &str) -> bool {
+pub(crate) fn under(value: &str, root: &str) -> bool {
     rewrite_path(value, root, "x").is_some()
 }
 
@@ -342,8 +342,10 @@ pub struct Roots {
 }
 
 impl Roots {
-    fn detect(data: &Path, profiles: &Profiles, sessions_dir: &'static str) -> Self {
-        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    pub(crate) fn detect(data: &Path, profiles: &Profiles, sessions_dir: &'static str, home: Option<&Path>) -> Self {
+        let home = home
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from));
         let mut claude = Vec::new();
         let mut codex = Vec::new();
         if let Some(h) = &home {
@@ -362,29 +364,32 @@ impl Roots {
     }
 }
 
-struct Folder {
-    path: PathBuf,
+pub(crate) struct Folder {
+    pub(crate) path: PathBuf,
     name: String,
-    cwd: Option<String>,
+    pub(crate) cwd: Option<String>,
 }
 
-/// The `cwd` a Claude project folder recorded (first JSON line that has one).
-fn recorded_cwd(dir: &Path) -> Option<String> {
-    for file in top_level_jsonl(dir).into_iter().take(5) {
-        let Ok(f) = std::fs::File::open(&file) else { continue };
-        for line in std::io::BufReader::new(f).lines().take(CWD_PROBE_LINES).map_while(Result::ok) {
-            if !line.contains("\"cwd\"") {
-                continue;
-            }
-            if let Some(c) = serde_json::from_str::<Value>(line.trim()).ok().as_ref().and_then(find_cwd) {
-                return Some(c);
-            }
+/// First `cwd` recorded within the first `CWD_PROBE_LINES` JSON lines of `file`.
+pub(crate) fn probe_cwd(file: &Path) -> Option<String> {
+    let f = std::fs::File::open(file).ok()?;
+    for line in std::io::BufReader::new(f).lines().take(CWD_PROBE_LINES).map_while(Result::ok) {
+        if !line.contains("\"cwd\"") {
+            continue;
+        }
+        if let Some(c) = serde_json::from_str::<Value>(line.trim()).ok().as_ref().and_then(find_cwd) {
+            return Some(c);
         }
     }
     None
 }
 
-fn claude_folders(root: &ClaudeRoot) -> Vec<Folder> {
+/// The `cwd` a Claude project folder recorded (first JSON line that has one).
+fn recorded_cwd(dir: &Path) -> Option<String> {
+    top_level_jsonl(dir).into_iter().take(5).find_map(|file| probe_cwd(&file))
+}
+
+pub(crate) fn claude_folders(root: &ClaudeRoot) -> Vec<Folder> {
     let Ok(rd) = std::fs::read_dir(root.dir.join("projects")) else { return Vec::new() };
     let mut v: Vec<Folder> = rd
         .flatten()
@@ -429,7 +434,7 @@ fn baton_files(workspace: &str, dir: &str) -> Vec<PathBuf> {
     rd.flatten().map(|e| e.path()).filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json")).collect()
 }
 
-fn codex_files(roots: &Roots) -> Vec<PathBuf> {
+pub(crate) fn codex_files(roots: &Roots) -> Vec<PathBuf> {
     let mut budget = MAX_FILES;
     let mut out = Vec::new();
     for c in &roots.codex {
@@ -712,7 +717,7 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, FsError> + Se
 }
 
 fn detect_roots(core: &Core) -> Roots {
-    Roots::detect(core.data_dir(), &core.state::<Arc<Profiles>>(), core.options().sessions_dir)
+    Roots::detect(core.data_dir(), &core.state::<Arc<Profiles>>(), core.options().sessions_dir, None)
 }
 
 pub async fn migrate_scan(core: &Core, workspace: String) -> Result<ScanResult, FsError> {

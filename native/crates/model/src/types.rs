@@ -901,3 +901,18 @@ pub struct Session {
     /// Unknown fields of the saved file.
     pub extra: Map<String, Value>,
 }
+
+/// Set by an import in its copy of another app's conversation, in the saved file and in [`Session::extra`].
+pub const IMPORTED_AT: &str = "importedAt";
+
+impl Session {
+    /// Whether another app has this conversation too, with the same agent record behind it.
+    pub fn is_imported(&self) -> bool {
+        self.extra.contains_key(IMPORTED_AT)
+    }
+
+    /// Whether what is in memory counts, not the file.
+    pub fn in_use(&self) -> bool {
+        self.attached || self.busy || self.draft
+    }
+}

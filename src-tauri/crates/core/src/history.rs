@@ -20,7 +20,7 @@ const BATON_DIR: &str = ".baton";
 /// threads, so a save and a delete (or two saves) could otherwise interleave.
 static SESSIONS_LOCK: Mutex<()> = Mutex::new(());
 
-fn sessions_guard() -> MutexGuard<'static, ()> {
+pub(crate) fn sessions_guard() -> MutexGuard<'static, ()> {
     SESSIONS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -37,7 +37,7 @@ fn legacy_dir(core: &Core) -> Option<PathBuf> {
     core.options().migrate_legacy.then(|| core.data_dir().join("sessions"))
 }
 
-fn sessions_dir(workspace: &str, dir_name: &str) -> PathBuf {
+pub(crate) fn sessions_dir(workspace: &str, dir_name: &str) -> PathBuf {
     Path::new(workspace).join(BATON_DIR).join(dir_name)
 }
 
@@ -56,12 +56,12 @@ pub fn baton_subdir(folder: &Path, sub: &str) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-fn ensure_sessions_dir(workspace: &str, dir_name: &str) -> Result<PathBuf, String> {
+pub(crate) fn ensure_sessions_dir(workspace: &str, dir_name: &str) -> Result<PathBuf, String> {
     baton_subdir(Path::new(workspace), dir_name)
 }
 
 /// Session keys are `agentId:sessionId`; keep file names portable.
-fn file_name(key: &str) -> String {
+pub(crate) fn file_name(key: &str) -> String {
     let safe: String = key
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
@@ -69,7 +69,7 @@ fn file_name(key: &str) -> String {
     format!("{safe}.json")
 }
 
-fn write_atomic(path: &Path, data: &Value) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, data: &Value) -> Result<(), String> {
     // Write then rename so a crash mid-write never leaves a truncated file.
     let bytes = serde_json::to_vec(data).map_err(|e| e.to_string())?;
     crate::atomic::write_atomic_bytes(path, &bytes).map_err(|e| e.to_string())

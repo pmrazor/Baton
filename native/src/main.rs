@@ -23,6 +23,7 @@ mod fuzzy;
 mod git_graph;
 mod git_model;
 mod git_panel;
+mod import_dialog;
 mod panel_views;
 mod pending;
 mod pickers;

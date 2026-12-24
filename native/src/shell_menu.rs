@@ -15,6 +15,7 @@ use gpui_kit_assets::{Assets, IconName, icon_assets};
 
 use crate::{
     about::{self, OpenAbout},
+    import_dialog::{self, OpenImport},
     quick_open,
     shell_frame::{Frame, SideView},
     shell_tabs::{base_name, home, parent_key, waiting_keys},
@@ -151,6 +152,11 @@ pub fn install(frame: &Entity<Frame>, cx: &mut App) {
     on::<ShowGit>(frame, cx, |frame, cx| frame.go_to_side(SideView::Git, cx));
     on::<CheckUpdate>(frame, cx, |frame, cx| frame.updates.update(cx, |updates, cx| updates.check(true, cx)));
     cx.on_action(|_: &OpenAbout, cx| in_window(cx, about::open));
+    let importing = frame.downgrade();
+    cx.on_action(move |_: &OpenImport, cx| {
+        let Some(frame) = importing.upgrade() else { return };
+        in_window(cx, move |window, cx| import_dialog::open(&frame, window, cx));
+    });
     let opening = frame.downgrade();
     cx.on_action(move |_: &QuickOpen, cx| {
         let Some(frame) = opening.upgrade() else { return };
@@ -204,6 +210,8 @@ pub fn install(frame: &Entity<Frame>, cx: &mut App) {
         Menu::new("Baton Preview").items([
             MenuItem::action("Baton Preview 정보", OpenAbout),
             MenuItem::action("업데이트 확인…", CheckUpdate),
+            MenuItem::separator(),
+            MenuItem::action("기존 Baton에서 가져오기…", OpenImport),
             MenuItem::separator(),
             MenuItem::action("종료", Quit),
         ]),
@@ -291,7 +299,8 @@ pub fn folder_menu(frame: &Entity<Frame>, menu: PopupMenu, window: &mut Window, 
 
 /// The menu of the gear, until there is a settings window: what the macOS menu bar has under the app's name.
 pub fn app_menu(menu: PopupMenu) -> PopupMenu {
-    menu.menu("업데이트 확인…", Box::new(CheckUpdate))
+    menu.menu("기존 Baton에서 가져오기…", Box::new(OpenImport))
+        .menu("업데이트 확인…", Box::new(CheckUpdate))
         .menu("Baton Preview 정보", Box::new(OpenAbout))
 }
 

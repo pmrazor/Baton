@@ -12,9 +12,10 @@ use std::{
     task::{Context as TaskContext, Poll, Waker},
 };
 
-use baton_bridge::SessionSave;
+use baton_bridge::{Imported, Preview, SessionSave};
 use baton_model::{
-    AgentInfo, ApplyOutcome, ChangedFile, ChatItem, InboxItem, MergeReport, TaskChanges, Team, UnmergedPatch,
+    AgentInfo, ApplyOutcome, ChangedFile, ChatItem, InboxItem, MergeReport, Profile, TaskChanges, Team,
+    UnmergedPatch,
 };
 use gpui::{Entity, TestAppContext};
 use serde_json::json;
@@ -54,6 +55,9 @@ impl<T> std::future::Future for Later<T> {
     }
 }
 
+type Asked<T> = Later<Result<T, String>>;
+/// The folders, the open conversations and the reply.
+type ImportCall = (Vec<String>, Vec<String>, Asked<Imported>);
 type HubReply = Later<Result<Value, HubError>>;
 
 #[derive(Default)]
@@ -65,7 +69,7 @@ pub struct FakeApi {
     pub opens: RefCell<Vec<HubReply>>,
     pub prompts: RefCell<Vec<HubReply>>,
     /// Files by key, and every operation on them.
-    files: RefCell<BTreeMap<String, Value>>,
+    pub files: RefCell<BTreeMap<String, Value>>,
     disk: RefCell<Vec<String>>,
     /// When set, saves wait for the test.
     slow_disk: Cell<bool>,
@@ -79,6 +83,12 @@ pub struct FakeApi {
     /// What any team file contains.
     pub team_file: RefCell<Vec<Team>>,
     pub unmerged: RefCell<Vec<UnmergedPatch>>,
+    pub profiles: RefCell<Vec<Profile>>,
+    /// Whether the other app is there, and the imports asked for: with the known folders, or the
+    /// folders and the open conversations.
+    pub source: Cell<bool>,
+    pub previews: RefCell<Vec<(Vec<String>, Asked<Preview>)>>,
+    pub imports: RefCell<Vec<ImportCall>>,
 }
 
 fn now<T: Send + 'static>(value: T) -> Reply<T> {
@@ -86,6 +96,11 @@ fn now<T: Send + 'static>(value: T) -> Reply<T> {
 }
 
 impl FakeApi {
+    /// Its config folder, which is also the open project folder.
+    pub fn folder(&self) -> String {
+        self.dir.to_string_lossy().into_owned()
+    }
+
     fn call(&self, text: String) {
         self.calls.borrow_mut().push(text);
     }
@@ -271,6 +286,22 @@ impl Api for FakeApi {
         self.unmerged.borrow_mut().retain(|patch| patch.file != file);
         now(Ok(()))
     }
+    fn list_profiles(&self) -> Vec<Profile> {
+        self.profiles.borrow().clone()
+    }
+    fn has_import_source(&self) -> Reply<bool> {
+        now(self.source.get())
+    }
+    fn import_preview(&self, known: Vec<String>) -> Reply<Result<Preview, String>> {
+        let reply = Later::new();
+        self.previews.borrow_mut().push((known, reply.clone()));
+        Box::pin(reply)
+    }
+    fn import_apply(&self, folders: Vec<String>, open: Vec<String>) -> Reply<Result<Imported, String>> {
+        let reply = Later::new();
+        self.imports.borrow_mut().push((folders, open, reply.clone()));
+        Box::pin(reply)
+    }
 }
 
 /// A backend with a config folder of its own, which also serves as the open project folder.
@@ -285,7 +316,7 @@ pub fn fake() -> Rc<FakeApi> {
 }
 
 /// Puts a saved conversation on the fake disk.
-fn put(api: &FakeApi, session_id: &str, extra: Value) -> String {
+pub fn put(api: &FakeApi, session_id: &str, extra: Value) -> String {
     let key = format!("claude:{session_id}");
     let mut saved = json!({
         "key": key, "agentId": "claude", "sessionId": session_id, "cwd": api.dir, "title": "저장된 대화",
@@ -299,9 +330,16 @@ fn put(api: &FakeApi, session_id: &str, extra: Value) -> String {
 
 /// Starts a store whose folder is open and whose `active` conversation was open last.
 pub fn open(api: &Rc<FakeApi>, active: Option<&str>, cx: &mut TestAppContext) -> Entity<Store> {
-    let folder = api.dir.to_string_lossy().into_owned();
+    let folder = api.folder();
     let ui = UiState { folders: vec![folder.clone()], folder: Some(folder), active: active.map(Into::into), ..UiState::default() };
     api.ui_file().write(1, &ui);
+    let store = cx.new(|cx| Store::start(api.clone(), None, cx));
+    cx.run_until_parked();
+    store
+}
+
+/// Starts a store that has no folder yet.
+pub fn start(api: &Rc<FakeApi>, cx: &mut TestAppContext) -> Entity<Store> {
     let store = cx.new(|cx| Store::start(api.clone(), None, cx));
     cx.run_until_parked();
     store
@@ -1077,4 +1115,227 @@ fn a_folder_opened_while_the_app_starts_doesnt_lose_the_saved_ones(cx: &mut Test
         assert_eq!(s.state.missing, ["/예전"]);
     });
     assert_eq!(api.ui_file().read().folders.len(), 2);
+}
+
+/// A folder with `new` new and `updated` updated chats.
+pub fn counted(path: &str, new: usize, updated: usize, diverged: usize) -> baton_bridge::FolderPreview {
+    baton_bridge::FolderPreview { path: path.into(), new, updated, diverged }
+}
+
+/// Starts an import of the open folder; returns where its result goes.
+fn import(store: &Entity<Store>, folders: &[&str], shown: &[&str], cx: &mut TestAppContext) -> Asked<Imported> {
+    let (folders, shown) = (folders.iter().map(|f| f.to_string()).collect(), shown.iter().map(|k| k.to_string()).collect());
+    let work = store.update(cx, |store, cx| store.import_chats(folders, shown, cx));
+    let result = Later::new();
+    let given = result.clone();
+    cx.spawn(async move |_| given.give(work.await)).detach();
+    cx.run_until_parked();
+    result
+}
+
+/// The other app's version of a chat, as an import writes it.
+fn put_imported(api: &FakeApi, session_id: &str, text: &str, updated_at: u64) -> String {
+    let items = json!([{ "kind": "user", "id": "u", "text": text }]);
+    put(api, session_id, json!({ "items": items, "updatedAt": updated_at, "importedAt": updated_at }))
+}
+
+fn give_import(api: &FakeApi, result: Imported, cx: &mut TestAppContext) {
+    api.imports.borrow().last().unwrap().2.give(Ok(result));
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn an_import_brings_chats_accounts_teams_and_folders(cx: &mut TestAppContext) {
+    let api = fake();
+    let store = open(&api, None, cx);
+    let other = std::env::temp_dir().to_string_lossy().into_owned();
+    import(&store, &[&other], &[], cx);
+    assert_eq!(api.imports.borrow()[0].0, std::slice::from_ref(&other));
+
+    put_imported(&api, "new", "가져온 말", 5);
+    api.files.borrow_mut().get_mut("claude:new").unwrap()["cwd"] = json!(other);
+    api.teams.borrow_mut().push(team("t1", "가져온 팀"));
+    api.profiles.borrow_mut().push(Profile { id: "p1".into(), agent_id: "claude".into(), name: "회사".into() });
+    let folders = vec![counted(&other, 1, 0, 0), counted("/없는/폴더", 0, 0, 2)];
+    let done = Imported { folders, accounts: 1, teams: 1, changed_keys: vec!["claude:new".into()], failed: vec![] };
+    give_import(&api, done, cx);
+
+    let folder = api.folder();
+    read(&store, cx, |store| {
+        assert_eq!(store.state.workspaces, [folder.clone(), other.clone()], "only folders that got chats");
+        assert_eq!(store.state.workspace, Some(folder), "the selection stays");
+        assert_eq!(store.state.teams[0].name, "가져온 팀");
+        assert_eq!(store.state.profiles[0].name, "회사");
+        assert!(store.state.session("claude:new").unwrap().is_imported());
+    });
+    assert_eq!(api.ui_file().read().folders.len(), 2, "remembered");
+    wait(BUSY_SAVE, cx);
+    assert!(api.disk.borrow().is_empty(), "what was just read isn't written again");
+}
+
+#[gpui::test]
+fn without_a_folder_the_first_imported_one_is_selected(cx: &mut TestAppContext) {
+    let api = fake();
+    api.source.set(true);
+    let store = start(&api, cx);
+    assert!(read(&store, cx, |s| s.can_import && s.state.workspace.is_none()));
+    let (folder, second) = (api.folder(), std::env::temp_dir().to_string_lossy().into_owned());
+    import(&store, &[&folder, &second], &[], cx);
+    put_imported(&api, "a", "말", 5);
+    let worktree = json!({ "cwd": second.clone() + "/worktree", "parent": { "key": "claude:a", "taskId": "t" } });
+    put(&api, "task", worktree);
+    let folders = vec![counted(&folder, 1, 0, 0), counted(&second, 1, 0, 0)];
+    give_import(&api, Imported { folders, changed_keys: vec!["claude:a".into()], ..Imported::default() }, cx);
+    let state = read(&store, cx, |s| (s.state.workspaces.clone(), s.state.workspace.clone()));
+    assert_eq!(state, (vec![folder.clone(), second], Some(folder)), "a task's folder isn't one of the user's");
+}
+
+#[gpui::test]
+fn conversations_in_use_are_named_to_the_import_and_kept(cx: &mut TestAppContext) {
+    let api = fake();
+    let active = put_imported(&api, "active", "옛 말", 1);
+    let closed = put_imported(&api, "closed", "옛 말", 1);
+    let shown = put_imported(&api, "shown", "옛 말", 1);
+    let store = open(&api, Some(&active), cx);
+    api.opens.borrow()[0].give(Ok(json!({})));
+    cx.run_until_parked();
+    let draft = new_chat(&api, &store, "draft", cx);
+    import(&store, &[&api.folder()], &[&shown], cx);
+    // Opening the draft saved the chat that was attached before; that goes first.
+    wait(Duration::from_millis(50), cx);
+    let mut named = api.imports.borrow()[0].1.clone();
+    named.sort();
+    assert_eq!(named, [active.clone(), draft, shown]);
+
+    // Nothing is reconnected while files are being replaced, but it is right after.
+    store.update(cx, |store, cx| store.activate(closed.clone(), cx));
+    send(&store, &closed, "기다리는 말", cx);
+    wait(BUSY_SAVE, cx);
+    assert!(!api.calls.borrow().contains(&"resume closed".to_owned()));
+    assert!(!api.disk.borrow().contains(&"save claude:closed".to_owned()));
+
+    for id in ["active", "closed"] {
+        put_imported(&api, id, "새 말", 9);
+    }
+    let changed_keys = vec![active.clone(), closed.clone()];
+    give_import(&api, Imported { folders: vec![counted(&api.folder(), 0, 2, 0)], changed_keys, ..Imported::default() }, cx);
+    assert_eq!(items(&store, &active, cx), ["user: 옛 말"], "attached");
+    assert_eq!(items(&store, &closed, cx), ["user: 새 말"]);
+    assert_eq!(api.calls.borrow().last().unwrap(), "resume closed");
+    assert_eq!(read(&store, cx, |s| s.state.session(&closed).unwrap().queued.len()), 1);
+    api.opens.borrow().last().unwrap().give(Ok(json!({})));
+    cx.run_until_parked();
+    wait(BUSY_SAVE, cx);
+    let files = api.files.borrow();
+    assert_eq!(files[&closed]["items"][0]["text"], "새 말", "the old version never comes back");
+    assert_eq!(files[&closed]["importedAt"], 9);
+}
+
+#[gpui::test]
+fn an_import_waits_for_what_is_being_saved(cx: &mut TestAppContext) {
+    let api = fake();
+    let key = put_imported(&api, "1", "말", 1);
+    let store = open(&api, None, cx);
+    api.slow_disk.set(true);
+    store.update(cx, |store, cx| {
+        store.apply(Action::Notice { key: key.clone(), text: "알림".into(), tone: NoticeTone::Info }, cx);
+    });
+    import(&store, &[&api.folder()], &[], cx);
+    wait(Duration::from_millis(1), cx);
+    assert_eq!(*api.disk.borrow(), ["save claude:1"], "without the usual delay");
+    assert!(api.imports.borrow().is_empty());
+    api.saves.borrow()[0].give(Ok(()));
+    wait(Duration::from_millis(50), cx);
+    assert_eq!(api.imports.borrow()[0].1, Vec::<String>::new());
+}
+
+#[gpui::test]
+fn a_chat_that_cannot_be_saved_is_left_out_of_an_import(cx: &mut TestAppContext) {
+    let api = fake();
+    let key = put_imported(&api, "1", "말", 1);
+    let store = open(&api, None, cx);
+    api.slow_disk.set(true);
+    store.update(cx, |store, cx| {
+        store.apply(Action::Notice { key: key.clone(), text: "알림".into(), tone: NoticeTone::Info }, cx);
+    });
+    import(&store, &[&api.folder()], &[], cx);
+    wait(Duration::from_millis(1), cx);
+    api.saves.borrow()[0].give(Err("디스크가 꽉 찼어요".into()));
+    wait(Duration::from_millis(50), cx);
+    assert_eq!(api.imports.borrow()[0].1, [key]);
+}
+
+#[gpui::test]
+fn a_deleted_chat_comes_back_with_an_import(cx: &mut TestAppContext) {
+    let api = fake();
+    let key = put_imported(&api, "1", "말", 1);
+    let store = open(&api, None, cx);
+    let delete = |cx: &mut TestAppContext| {
+        store.update(cx, |store, cx| store.delete_chat(key.clone(), cx));
+        cx.run_until_parked();
+    };
+    delete(cx);
+    assert_eq!(*api.disk.borrow(), ["delete claude:1"]);
+
+    let done = || Imported { folders: vec![counted("/f", 1, 0, 0)], changed_keys: vec![key.clone()], ..Imported::default() };
+    import(&store, &["/f"], &[], cx);
+    put_imported(&api, "1", "다시 온 말", 2);
+    give_import(&api, done(), cx);
+    assert_eq!(items(&store, &key, cx), ["user: 다시 온 말"]);
+    store.update(cx, |store, cx| {
+        store.apply(Action::Notice { key: key.clone(), text: "알림".into(), tone: NoticeTone::Info }, cx);
+    });
+    wait(BUSY_SAVE, cx);
+    assert_eq!(api.disk.borrow().last().unwrap(), "save claude:1", "it is saved like any other");
+
+    // Deleting it in the middle of an import counts more than what the import writes.
+    import(&store, &["/f"], &[], cx);
+    delete(cx);
+    put_imported(&api, "1", "또 온 말", 3);
+    give_import(&api, done(), cx);
+    assert!(read(&store, cx, |s| s.state.session(&key).is_none()));
+    assert!(!api.files.borrow().contains_key(&key));
+}
+
+#[gpui::test]
+fn deleting_an_imported_chat_keeps_the_agents_record(cx: &mut TestAppContext) {
+    let api = fake();
+    let lead = put(&api, "lead", json!({ "importedAt": 1, "lead": { "teamId": "auto" } }));
+    put(&api, "task", json!({ "parent": { "key": lead, "taskId": "t1" } }));
+    let own = put(&api, "own", json!({}));
+    let store = open(&api, None, cx);
+    for key in [lead, own] {
+        store.update(cx, |store, cx| store.delete_chat(key, cx));
+    }
+    cx.run_until_parked();
+    assert!(api.files.borrow().is_empty());
+    assert_eq!(*api.calls.borrow(), ["forget own"]);
+}
+
+#[gpui::test]
+fn opening_an_imported_chat_keeps_its_dates_in_the_file(cx: &mut TestAppContext) {
+    let api = fake();
+    let key = put_imported(&api, "1", "말", 7);
+    let _store = open(&api, Some(&key), cx);
+    api.opens.borrow()[0].give(Ok(json!({ "configOptions": [{ "id": "model", "type": "select", "currentValue": "x" }] })));
+    cx.run_until_parked();
+    wait(BUSY_SAVE, cx);
+    assert_eq!(*api.disk.borrow(), ["save claude:1"]);
+    let files = api.files.borrow();
+    assert_eq!((&files[&key]["updatedAt"], &files[&key]["importedAt"]), (&json!(7), &json!(7)));
+}
+
+#[gpui::test]
+fn a_failed_import_lets_chats_go_on(cx: &mut TestAppContext) {
+    let api = fake();
+    let key = put(&api, "1", json!({}));
+    let store = open(&api, None, cx);
+    let result = import(&store, &["/f"], &[], cx);
+    let second = import(&store, &["/f"], &[], cx);
+    assert!(second.0.lock().unwrap().0.as_ref().unwrap().is_err(), "one at a time");
+    api.imports.borrow()[0].2.give(Err("실패했어요".into()));
+    cx.run_until_parked();
+    assert_eq!(result.0.lock().unwrap().0.take().unwrap(), Err("실패했어요".to_owned()));
+    store.update(cx, |store, cx| store.activate(key, cx));
+    assert_eq!(api.calls.borrow().last().unwrap(), "resume 1");
 }

@@ -2,10 +2,10 @@
 
 use std::{future::Future, path::PathBuf, pin::Pin, time::Duration};
 
-use baton_bridge::{Backend, SessionSave};
+use baton_bridge::{Backend, Imported, Preview, SessionSave};
 use baton_model::{
-    AgentInfo, ApplyOutcome, ConfigOption, HubError, InboxItem, Launch, MergeReport, SessionModes, TaskChanges, Team,
-    UnmergedPatch,
+    AgentInfo, ApplyOutcome, ConfigOption, HubError, InboxItem, Launch, MergeReport, Profile, SessionModes, TaskChanges,
+    Team, UnmergedPatch,
 };
 use serde_json::Value;
 
@@ -54,6 +54,14 @@ pub trait Api {
     fn list_unmerged(&self, folder: &str) -> Reply<Result<Vec<UnmergedPatch>, String>>;
     fn apply_unmerged(&self, folder: &str, file: &str) -> Reply<Result<ApplyOutcome, String>>;
     fn delete_unmerged(&self, folder: &str, file: &str) -> Reply<Result<(), String>>;
+
+    // The shipping app's chats, accounts and teams.
+    fn list_profiles(&self) -> Vec<Profile>;
+    fn has_import_source(&self) -> Reply<bool>;
+    /// Also looks in the `known` folders.
+    fn import_preview(&self, known: Vec<String>) -> Reply<Result<Preview, String>>;
+    /// Leaves the files of the `open` conversations alone.
+    fn import_apply(&self, folders: Vec<String>, open: Vec<String>) -> Reply<Result<Imported, String>>;
 }
 
 /// The same data in another crate's type. The shapes match, so this only fails on a mistake in them.
@@ -242,6 +250,23 @@ impl Api for Backend {
 
     fn delete_unmerged(&self, folder: &str, file: &str) -> Reply<Result<(), String>> {
         Box::pin(Backend::delete_unmerged(self, folder, file))
+    }
+
+    fn list_profiles(&self) -> Vec<Profile> {
+        Backend::list_profiles(self).into_iter().filter_map(|profile| convert(profile).ok()).collect()
+    }
+
+    fn has_import_source(&self) -> Reply<bool> {
+        let reply = self.has_desktop_source();
+        Box::pin(async move { reply.await.unwrap_or_default() })
+    }
+
+    fn import_preview(&self, known: Vec<String>) -> Reply<Result<Preview, String>> {
+        Box::pin(Backend::import_preview(self, known))
+    }
+
+    fn import_apply(&self, folders: Vec<String>, open: Vec<String>) -> Reply<Result<Imported, String>> {
+        Box::pin(Backend::import_apply(self, folders, open))
     }
 }
 

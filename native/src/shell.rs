@@ -23,6 +23,7 @@ use crate::{
     code_view::CodeView,
     file_tree::FileTree,
     git_panel::GitPanel,
+    import_dialog,
     panel_views::{HEAD_HEIGHT, PanelHead, PanelPage},
     search_panel::SearchPanel,
     shell_demo,
@@ -61,7 +62,10 @@ enum Content {
     /// The agents aren't known yet; showing "nothing installed" would be wrong.
     Starting,
     NoAgent,
-    NoFolder,
+    NoFolder {
+        /// The shipping app has something to import from.
+        can_import: bool,
+    },
     /// Holds the agent's name.
     Connecting(SharedString),
     Chat(String),
@@ -186,7 +190,7 @@ impl Shell {
         let content = if !state.agents.is_empty() && installed_agents(&state.agents).is_empty() {
             Content::NoAgent
         } else if state.workspace.is_none() {
-            if state.agents.is_empty() { Content::Starting } else { Content::NoFolder }
+            if state.agents.is_empty() { Content::Starting } else { Content::NoFolder { can_import: store.can_import } }
         } else if let Some(doc) = frame.code.read(cx).front() {
             Content::Doc(doc.clone())
         } else if let Some(agent) = &store.connecting {
@@ -539,7 +543,7 @@ impl Shell {
             )
             .child(div().text_color(muted).child("설치한 다음 Baton을 다시 열어 주세요."))
             .into_any_element(),
-            Content::NoFolder => welcome(
+            &Content::NoFolder { can_import } => welcome(
                 "작업할 폴더를 열어 주세요",
                 "에이전트는 선택한 워크스페이스 안에서 파일을 읽고 수정해요.",
             )
@@ -549,8 +553,20 @@ impl Shell {
                     .mt(px(14.))
                     .icon(IconName::FolderPlus)
                     .label("폴더 열기")
-                    .on_click(move |_, _, cx| frame.update(cx, Frame::pick_folder)),
+                    .on_click({
+                        let frame = frame.clone();
+                        move |_, _, cx| frame.update(cx, Frame::pick_folder)
+                    }),
             )
+            .when(can_import, |column| {
+                column.child(
+                    Button::new("open-import")
+                        .debug_selector(|| "open-import".into())
+                        .mt(px(4.))
+                        .label("기존 Baton에서 가져오기")
+                        .on_click(move |_, window, cx| import_dialog::open(&frame, window, cx)),
+                )
+            })
             .into_any_element(),
             Content::Connecting(agent) => middle()
                 .gap(px(12.))
@@ -682,7 +698,7 @@ impl AuthActions {
 impl Render for Shell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let blocked = matches!(self.content, Content::Starting | Content::NoAgent | Content::NoFolder);
+        let blocked = matches!(self.content, Content::Starting | Content::NoAgent | Content::NoFolder { .. });
         let part = |width: Length, height: Length| {
             let mut style = StyleRefinement::default().flex_none();
             (style.size.width, style.size.height) = (Some(width), Some(height));
@@ -1144,7 +1160,8 @@ mod tests {
         app.apply(Action::Agents { agents: vec![shell_demo::agent("claude", "Claude Code", false)] }, cx);
         assert_eq!(content(cx), Content::NoAgent);
         app.apply(Action::Agents { agents: vec![shell_demo::agent("claude", "Claude Code", true)] }, cx);
-        assert_eq!(content(cx), Content::NoFolder);
+        assert_eq!(content(cx), Content::NoFolder { can_import: false });
+        assert!(cx.debug_bounds("open-import").is_none());
         app.apply(Action::WorkspaceAdd { path: "/a".into() }, cx);
         assert_eq!(content(cx), Content::NoChat);
         app.store.update(cx, |store, cx| {
@@ -1153,6 +1170,34 @@ mod tests {
         });
         cx.run_until_parked();
         assert_eq!(content(cx), Content::Connecting("Claude Code".into()));
+    }
+
+    #[gpui::test]
+    fn the_empty_window_offers_an_import(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let api = backend::fake();
+        api.source.set(true);
+        let store = backend::start(&api, cx);
+        let (app, cx) = show(store, Saved::default(), cx);
+        app.click("open-import", MouseButton::Left, cx);
+        assert!(cx.debug_bounds("import-searching").is_some());
+
+        // The first imported chat is shown behind the dialog, which keeps the keys.
+        let folder = api.folder();
+        let found = baton_bridge::Preview { folders: vec![backend::counted(&folder, 1, 0, 0)], ..Default::default() };
+        api.previews.borrow()[0].1.give(Ok(found));
+        cx.run_until_parked();
+        app.click("import-main", MouseButton::Left, cx);
+        let key = backend::put(&api, "1", serde_json::json!({ "importedAt": 1 }));
+        let folders = vec![backend::counted(&folder, 1, 0, 0)];
+        let done = baton_bridge::Imported { folders, changed_keys: vec![key.clone()], ..Default::default() };
+        api.imports.borrow()[0].2.give(Ok(done));
+        cx.run_until_parked();
+        assert_eq!(app.shell.read_with(cx, |shell, _| shell.content.clone()), Content::Chat(key));
+        assert!(cx.debug_bounds("import-done").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
     }
 
     fn prompt(message: &str, methods: Vec<AuthMethod>) -> AuthPrompt {

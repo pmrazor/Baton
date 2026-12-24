@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use baton_core::hub::Hub;
+use baton_core::profiles::Profiles;
 use baton_core::terminal::Terminals;
-use baton_core::{EventSink, history, ops};
+use baton_core::{EventSink, history, import, ops};
 use serde_json::Value;
 use tokio::sync::RwLock;
 
@@ -33,13 +34,19 @@ pub use baton_core::files::{FileContent, FsEntry, FsError};
 pub use baton_core::git::{Branch, Commit, CommitFile, GitStatus, StatusFile};
 pub use baton_core::gitblame::BlameHunk;
 pub use baton_core::gitdiff::GitDiffTexts;
+pub use baton_core::import::{FolderPreview, Imported, Preview, Source};
 pub use baton_core::orchestra::InboxItem;
+pub use baton_core::profiles::Profile;
 pub use baton_core::search::{FileMatches, LineMatch, SearchOptions, SearchResult};
 pub use baton_core::teams::Team;
 pub use baton_core::worktree::{ApplyOutcome, UnmergedPatch};
 pub use baton_core::hub::{AgentInfo, HubError, InstallInfo, Launch};
 pub use baton_core::{Core, Dirs, Options};
 
+/// OS config/data folder identifier for the shipping desktop app (read-only import source).
+pub const DESKTOP_IDENTIFIER: &str = "app.baton.desktop";
+/// History subfolder under `<workspace>/.baton/` used by the shipping desktop app.
+pub const DESKTOP_SESSIONS_DIR: &str = "sessions";
 /// OS config/data folder identifier for the native app (separate from the shipping app).
 pub const NATIVE_IDENTIFIER: &str = "app.baton.native";
 /// History subfolder under `<workspace>/.baton/` used by the native app.
@@ -333,6 +340,62 @@ impl Backend {
         self.spawn_str(move |core| async move { history::load_sessions(&core, workspaces).await })
     }
 
+    /// Accounts besides each agent's own login.
+    pub fn list_profiles(&self) -> Vec<Profile> {
+        self.core.state::<Arc<Profiles>>().list()
+    }
+
+    /// Whether the shipping desktop app was used on this computer.
+    pub fn has_desktop_source(&self) -> impl Future<Output = Result<bool, String>> + Send + 'static {
+        self.spawn_str(|_| async { Ok(desktop_source().is_some()) })
+    }
+
+    /// Preview what can be imported (read-only) from the shipping desktop app.
+    pub fn import_preview(
+        &self,
+        known: Vec<String>,
+    ) -> impl Future<Output = Result<Preview, String>> + Send + 'static {
+        self.import_preview_from(desktop_source(), known)
+    }
+
+    fn import_preview_from(
+        &self,
+        source: Option<Source>,
+        known: Vec<String>,
+    ) -> impl Future<Output = Result<Preview, String>> + Send + 'static {
+        self.spawn_str(move |core| async move {
+            let Some(source) = source else {
+                return Ok(Preview::default());
+            };
+            import::import_preview(&core, source, known).await
+        })
+    }
+
+    /// Import chats, accounts, and teams from the shipping desktop app (read-only source).
+    pub fn import_apply(
+        &self,
+        folders: Vec<String>,
+        open: Vec<String>,
+    ) -> impl Future<Output = Result<Imported, String>> + Send + 'static {
+        self.import_apply_from(desktop_source(), folders, open)
+    }
+
+    fn import_apply_from(
+        &self,
+        source: Option<Source>,
+        folders: Vec<String>,
+        open: Vec<String>,
+    ) -> impl Future<Output = Result<Imported, String>> + Send + 'static {
+        let writing = self.disk.clone().try_read_owned();
+        self.spawn_str(move |core| async move {
+            let _writing = writing;
+            let Some(source) = source else {
+                return Ok(Imported::default());
+            };
+            import::import_apply(&core, source, folders, open).await
+        })
+    }
+
     /// Delete a transcript from `<workspace>/.baton/native-sessions/`.
     pub fn delete_session(
         &self,
@@ -471,6 +534,37 @@ fn default_dirs_from(home_override: Option<OsString>) -> io::Result<Dirs> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "데이터 폴더를 찾을 수 없어요."))?
         .join(NATIVE_IDENTIFIER);
     Ok(Dirs { config, data })
+}
+
+/// Read-only import source for the shipping desktop app, or `None` when neither folder exists.
+///
+/// When `BATON_NATIVE_HOME` is set and non-empty, points at `<dir>/desktop/{config,data}` and
+/// `<dir>/desktop/home` so tests and demos never touch the user's real app or agent folders.
+pub fn desktop_source() -> Option<Source> {
+    desktop_source_from(std::env::var_os(HOME_ENV))
+}
+
+fn desktop_source_from(home_override: Option<OsString>) -> Option<Source> {
+    let (config, data, agent_home) = match home_override.filter(|s| !s.is_empty()) {
+        Some(home) => {
+            let root = PathBuf::from(home).join("desktop");
+            (root.join("config"), root.join("data"), Some(root.join("home")))
+        }
+        None => (
+            dirs::config_dir()?.join(DESKTOP_IDENTIFIER),
+            dirs::data_dir()?.join(DESKTOP_IDENTIFIER),
+            None,
+        ),
+    };
+    if !config.is_dir() && !data.is_dir() {
+        return None;
+    }
+    Some(Source {
+        config,
+        data,
+        sessions_dir: DESKTOP_SESSIONS_DIR,
+        agent_home,
+    })
 }
 
 fn shutdown_runtime(rt: tokio::runtime::Runtime) {
@@ -719,5 +813,95 @@ mod tests {
 
         let empty = default_dirs_from(Some(OsString::new())).unwrap();
         assert_eq!(empty.config.file_name().and_then(|s| s.to_str()), Some(NATIVE_IDENTIFIER));
+    }
+
+    #[test]
+    fn desktop_source_respects_override_and_missing_dirs() {
+        let tmp = TempDir::new("desktop-source");
+        let override_home = Some(tmp.path().as_os_str().to_os_string());
+        assert!(desktop_source_from(override_home.clone()).is_none());
+
+        let desktop_data = tmp.path().join("desktop/data");
+        std::fs::create_dir_all(&desktop_data).unwrap();
+        let src = desktop_source_from(override_home).unwrap();
+        assert_eq!(src.config, tmp.path().join("desktop/config"));
+        assert_eq!(src.data, desktop_data);
+        assert_eq!(src.sessions_dir, DESKTOP_SESSIONS_DIR);
+        assert_eq!(src.agent_home, Some(tmp.path().join("desktop/home")));
+    }
+
+    #[test]
+    fn import_preview_and_apply_copy_from_desktop_source() {
+        let tmp = TempDir::new("import-e2e");
+        let (backend, _rx) = Backend::start(tmp.dirs(), "0.1.0").unwrap();
+
+        let empty_preview = futures_executor::block_on(backend.import_preview_from(None, Vec::new())).unwrap();
+        assert_eq!(empty_preview, Preview::default());
+        let empty_apply =
+            futures_executor::block_on(backend.import_apply_from(None, Vec::new(), Vec::new())).unwrap();
+        assert_eq!(empty_apply, Imported::default());
+
+        let desktop = tmp.path().join("desktop");
+        let (d_config, d_data, d_home) = (desktop.join("config"), desktop.join("data"), desktop.join("home"));
+        let p_home = d_data.join("profiles/claude/p1");
+        std::fs::create_dir_all(&d_config).unwrap();
+        std::fs::create_dir_all(&p_home).unwrap();
+        std::fs::create_dir_all(&d_home).unwrap();
+
+        let ws = tmp.path().join("ws");
+        let ws_sessions = ws.join(".baton/sessions");
+        std::fs::create_dir_all(&ws_sessions).unwrap();
+        let ws_str = ws.to_string_lossy().into_owned();
+        let chat_bytes = serde_json::to_vec(&json!({
+            "key": "claude:s1",
+            "updatedAt": 123,
+            "cwd": ws_str
+        }))
+        .unwrap();
+        let chat_file = ws_sessions.join("claude_s1.json");
+        std::fs::write(&chat_file, &chat_bytes).unwrap();
+        std::fs::write(
+            d_home.join(".claude.json"),
+            serde_json::to_vec(&json!({ "projects": { ws_str.clone(): {} } })).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            d_config.join("profiles.json"),
+            serde_json::to_vec(&json!([{ "id": "p1", "agentId": "claude", "name": "Work" }])).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            d_config.join("teams.json"),
+            serde_json::to_vec(&json!([{
+                "id": "team1",
+                "name": "Imported",
+                "members": [{ "id": "m1", "name": "M1", "agentId": "claude" }]
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let src = desktop_source_from(Some(tmp.path().as_os_str().to_os_string())).unwrap();
+        let preview = futures_executor::block_on(backend.import_preview_from(Some(src.clone()), Vec::new())).unwrap();
+        assert_eq!(preview.folders, vec![FolderPreview { path: ws_str.clone(), new: 1, updated: 0, diverged: 0 }]);
+        assert_eq!((preview.accounts, preview.teams), (1, 1));
+
+        let applied = futures_executor::block_on(backend.import_apply_from(Some(src), vec![ws_str.clone()], Vec::new()))
+            .unwrap();
+        assert!(applied.failed.is_empty(), "{:?}", applied.failed);
+        assert_eq!(applied.changed_keys, vec!["claude:s1"]);
+        assert_eq!((applied.accounts, applied.teams), (1, 1));
+
+        let loaded = futures_executor::block_on(backend.load_sessions(vec![ws_str.clone()])).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0]["key"], "claude:s1");
+        assert_eq!(loaded[0]["importedAt"], 123);
+        assert_eq!(
+            backend.core().state::<Arc<baton_core::profiles::Profiles>>().home("claude", "p1"),
+            Some(p_home)
+        );
+        assert_eq!(backend.list_profiles().iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Work"]);
+        assert!(backend.list_teams().iter().any(|t| t.id == "team1"));
+        assert_eq!(std::fs::read(&chat_file).unwrap(), chat_bytes);
     }
 }

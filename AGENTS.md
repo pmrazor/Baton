@@ -43,7 +43,7 @@ Core modules:
   `target`, `.venv`, `venv`); three-way per-file merge back; `native_path` for git's `C:/…` output.
 - `agents.rs` — agent definitions (`agents.json` in config dir, defaults for claude/codex/antigravity/dsh), install/launch. `upgrade_builtins` also raises older `pkg@x.y.z` pins in `args`/`login_args`/`usage_args` to the built-in's (`upgrade_pin`; never downgrades). `use_system_cli` (claude, default true) + `find_system_claude` + `set_use_system_cli` (Settings → 에이전트 toggle, applies after restart); `hub.rs` then sets `CLAUDE_CODE_EXECUTABLE` to the installed `claude` (Windows: `claude.exe` only) unless env already sets it; `agent_cli_info` reports path/version. `adapter_pin` (pure: the `pkg@x.y.z` in `args`), commands `adapter_info`/`adapter_check` (npm registry `latest`, offline → `latest: None`)/`adapter_update` (rewrites the pin in `args`/`login_args`/`usage_args` of agents.json; the hub's defs are immutable, so it applies after a restart; `upgrade_builtins` keeps newer pins). UI: `AdapterSettings` in `SettingsModal.tsx`, text helpers in `components/adapterUpdate.ts`.
 - `teams.rs` — team rosters the lead may delegate to (agent + profile + settings + role line; "auto" built in); `teams_export`/`teams_import_read` read and write `.baton-team.json` team files (format/version checks, 1 MB limit).
-- `profiles.rs` — named accounts per agent (own home dir via `profileEnv`); `login.rs` — terminal-based ACP auth.
+- `profiles.rs` — named accounts per agent (own home dir via `profileEnv`, optional `home` for accounts adopted from another app); `login.rs` — terminal-based ACP auth.
 - `usage.rs` — plan limits read outside ACP (same `groups/buckets` shape for UI and `list_agents`).
 - `history.rs` — chat transcripts as JSON in `<workspace>/.baton/<options.sessions_dir>/` (async commands, one lock; skips `<data>/sessions` when `options.migrate_legacy` is `false`); `legacy.rs` — migration from "Agent Hub".
 - `guide.rs` — project-guide presence + staleness signals from git; per-workspace mode in `.baton/settings.json`; note
@@ -52,6 +52,7 @@ Core modules:
 - `extensions.rs` — downloadable data-only extensions: registry fetch over https/local path, sha256-checked install into
   app data, `state.json`.
 - `migrate.rs` — "대화 이전하기": rewrites an old project path to the new one in `.baton/sessions`, Claude `projects/*` (+`.claude.json`) and Codex sessions (only `cwd` keys), backups first to `<app data>/migrate-backups/<ms>/`; verifies Claude's folder-name encoding at runtime; commands `migrate_scan/migrate_orphans/migrate_apply`.
+- `import.rs` — read-only import from another Baton app (e.g. `app.baton.desktop` into `app.baton.native`): previews/copies chats with `importedAt` tracking, adopts accounts by referencing existing homes, and merges missing user teams (`import_preview`/`import_apply`).
 - `atomic.rs` — `write_atomic_bytes`: power-loss-safe replace (unique tmp, fsync, rename, fsync parent dir); use it for every config/state write instead of `fs::write`.
 - `files.rs` — sandboxed workspace fs (list/read/atomic write/stat/rename/trash); defines `FsError`; rejects `..`/escaping symlinks.
 - `git.rs` — Source-control commands (status, stage, commit, branches, push/pull, log); `gitdiff.rs` — original/modified
@@ -103,7 +104,8 @@ no legacy migration; set `BATON_NATIVE_HOME=<temp dir>` for every test run. Comm
   (a cached view inside another is redrawn whenever the outer one is). `panel_views.rs` — the panel's own tabs (`PanelHead`) and `PanelPage`: 활동 (tool calls of the shown chat,
   rows from `chat_tool::tool_row`) and 로그 (agent log), made only while shown. Panel open/tab/height are in `shell.json`; login starts from the dialog in `shell.rs`.
 - `src/store.rs` — `Store`: owns `AppState`, the only caller of the backend (`store_api.rs` = `Api` trait, faked in `store_tests.rs`; `store_saver.rs` = when chats
-  are saved, copied in 1 ms steps; `store_ui.rs` = `ui.json`; `store_answer.rs` = texts of answered questions; `store_team.rs` = agent mode: teams, mode switch, merge, handoff). Views read it and redraw on `StoreEvent::Changed`.
+  are saved, copied in 1 ms steps; `store_ui.rs` = `ui.json`; `store_answer.rs` = texts of answered questions; `store_team.rs` = agent mode: teams, mode switch, merge, handoff;
+  `store_import.rs` = importing the shipping app's chats, accounts and teams: saves first, then holds saving and reconnecting of chats not in use until the files are read again). Views read it and redraw on `StoreEvent::Changed`.
 - `src/chat_pane.rs` — one conversation (`chat_rows.rs` turns → rows, `chat_tool.rs` tool details and the row of a tool call,
   `task_card.rs` = the tasks a lead handed out in a turn), `pending.rs` (permission/question cards, `question_form.rs` =
   port of `questionForm.ts`), `composer.rs` (message box below the transcript: mode switch, queue, attachments, `/` menu; `composer_tests.rs`),
@@ -121,6 +123,8 @@ no legacy migration; set `BATON_NATIVE_HOME=<temp dir>` for every test run. Comm
   don't edit or format it otherwise, and redo or drop it when `gpui-pre` is upgraded (`native/README.md`).
 - `src/about.rs` — "Baton Preview 정보" dialog (version, repository, licence list from `native/assets/licenses.json`, parsed when it opens). Opened by the macOS app menu
   and the gear at the bottom of the left bar (`shell_menu::app_menu`). `npm run licenses` writes that file too.
+- `src/import_dialog.rs` — "기존 Baton에서 가져오기" dialog (`OpenImport`: gear menu, macOS app menu, and the empty window when `Store::can_import`): search, folder list, result.
+  The copying is `baton_core::import`. An imported chat has `importedAt` in `Session::extra`; deleting it keeps the agent's record, which the other app shares.
 - `src/terminal_view.rs` — one terminal: keys, IME, mouse, focus, blinking; `terminal_paint.rs` — its drawing (cells shaped one by one, box/block characters drawn by us).
 - `src/update.rs` — `Updates` (on `Frame`; `UpdateApi` trait, faked in `update_tests.rs`) and the card above the content: checks 5 s after start and every 6 h, asks before a restart
   ends work. `crates/bridge/src/updater.rs` — `Updater`/`InstallKind` on `cargo-packager-updater` (own threads; endpoint: release `native-latest`); its test package in `crates/bridge/fixtures/` is signed with a throwaway key.

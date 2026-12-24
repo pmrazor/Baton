@@ -142,6 +142,11 @@ impl Tabs {
         self.open.values().flatten().any(|k| k == key)
     }
 
+    /// The open tabs of every folder.
+    pub fn open_keys(&self) -> impl Iterator<Item = &String> {
+        self.open.values().flatten()
+    }
+
     pub fn can_step(&self, back: bool, state: &AppState) -> bool {
         self.step_target(back, state).is_some()
     }
