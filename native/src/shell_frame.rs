@@ -6,14 +6,17 @@
 
 use std::time::Duration;
 
-use baton_model::Changes;
-use gpui::{AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, Subscription, WindowBounds};
+use baton_bridge::LoginRequest;
+use baton_model::{Changes, Launch};
+use gpui::{AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, Pixels, Subscription, WindowBounds};
 use serde_json::Value;
 
 use crate::{
     shell_saved::{Saved, Writer},
     shell_tabs::{Tabs, parent_key},
     store::{Store, StoreEvent},
+    terminal_panel::DEFAULT_HEIGHT,
+    terminals::{Terminal, Terminals},
 };
 
 const SAVE_DELAY: Duration = Duration::from_millis(500);
@@ -24,6 +27,13 @@ pub struct Problem(pub String);
 pub struct Frame {
     pub store: Entity<Store>,
     pub tabs: Tabs,
+    pub terminals: Entity<Terminals>,
+    /// Whether the bottom panel with the terminals is shown.
+    pub panel_open: bool,
+    /// The height the user gave it; less is shown in a low window.
+    pub panel_height: Pixels,
+    /// The selected folder, to notice a change.
+    folder: Option<String>,
     connecting: Option<String>,
     window: Option<WindowBounds>,
     /// `None` in tests and in the demo: nothing is saved.
@@ -69,6 +79,10 @@ impl Frame {
         let mut this = Self {
             store,
             tabs: Tabs::new(saved.tabs, saved.last_shown),
+            terminals: cx.new(|_| Terminals::default()),
+            panel_open: saved.panel_open,
+            panel_height: saved.panel_height.unwrap_or(DEFAULT_HEIGHT),
+            folder: None,
             connecting: None,
             window: saved.window,
             writer,
@@ -87,6 +101,11 @@ impl Frame {
         let next = self.tabs.sync(&store.state, self.connecting.is_some());
         if let Some(key) = next {
             self.store.update(cx, |store, cx| store.activate(key, cx));
+        }
+        let folder = self.store.read(cx).state.workspace.clone();
+        if folder != self.folder {
+            self.folder = folder;
+            self.fill_panel(cx);
         }
         self.changed(cx);
     }
@@ -126,6 +145,69 @@ impl Frame {
         }
     }
 
+    /// Shows or hides the terminals.
+    pub fn toggle_panel(&mut self, cx: &mut Context<Self>) {
+        if self.store.read(cx).state.workspace.is_none() {
+            return;
+        }
+        self.panel_open = !self.panel_open;
+        self.fill_panel(cx);
+        self.changed(cx);
+    }
+
+    /// Opens a shell if the panel is shown and the folder has no terminal.
+    fn fill_panel(&mut self, cx: &mut Context<Self>) {
+        let folder = self.store.read(cx).state.workspace.clone();
+        if let Some(folder) = folder.filter(|folder| self.panel_open && self.terminals.read(cx).tabs(folder).is_empty()) {
+            self.terminals.update(cx, |terminals, cx| {
+                terminals.add(&folder, None, cx);
+            });
+        }
+    }
+
+    pub fn new_terminal(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = self.store.read(cx).state.workspace.clone() else { return };
+        self.terminals.update(cx, |terminals, cx| {
+            terminals.add(&folder, None, cx);
+        });
+    }
+
+    /// Saved but not announced: only the window redraws while the panel is resized.
+    pub fn set_panel_height(&mut self, height: Pixels, cx: &mut Context<Self>) {
+        self.panel_height = height;
+        self.save(cx);
+    }
+
+    /// Shows the panel with a new tab that runs the login.
+    pub fn login(&mut self, login: LoginRequest, title: String, cx: &mut Context<Self>) {
+        let Some(folder) = self.store.read(cx).state.workspace.clone() else { return };
+        self.panel_open = true;
+        self.terminals.update(cx, |terminals, cx| {
+            terminals.add(&folder, Some(login), cx).update(cx, |tab, _| tab.title = Some(title));
+        });
+        self.changed(cx);
+    }
+
+    /// Closes the login tab and tries again in its folder. Does nothing if the tab is closed already.
+    pub fn finish_login(&mut self, tab: &Entity<Terminal>, cx: &mut Context<Self>) {
+        let Some(login) = tab.read(cx).login.clone() else { return };
+        let folder = tab.read(cx).cwd.clone();
+        if self.terminals.update(cx, |terminals, cx| terminals.close_tab(tab, cx)) {
+            if self.store.read(cx).state.workspace.as_ref() != Some(&folder) {
+                self.select_folder(folder, cx);
+            }
+            self.retry(login.agent_id, login.profile_id, cx);
+        }
+    }
+
+    /// Starts a new conversation with the agent and account whose login was asked for.
+    pub fn retry(&mut self, agent_id: String, profile_id: String, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| {
+            store.dismiss_auth(cx);
+            store.new_chat_with(Some(agent_id), Launch::from([("profile".to_owned(), profile_id)]), cx);
+        });
+    }
+
     /// Without a folder there is nowhere to start a conversation, so that is asked first.
     pub fn new_chat(&mut self, agent_id: Option<String>, cx: &mut Context<Self>) {
         if self.store.read(cx).state.workspace.is_none() {
@@ -150,6 +232,7 @@ impl Frame {
     }
 
     pub fn remove_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        self.terminals.update(cx, |terminals, cx| terminals.close_folder(&path, cx));
         self.store.update(cx, |store, cx| store.remove_workspace(path, cx));
     }
 
@@ -189,7 +272,9 @@ impl Frame {
 
     fn save(&mut self, cx: &mut Context<Self>) {
         let (tabs, last_shown) = self.tabs.to_save(&self.store.read(cx).state);
-        let value = Saved { tabs, last_shown, window: self.window }.to_json();
+        let panel_height = Some(self.panel_height).filter(|height| *height != DEFAULT_HEIGHT);
+        let saved = Saved { tabs, last_shown, window: self.window, panel_open: self.panel_open, panel_height };
+        let value = saved.to_json();
         if value == self.to_save {
             return;
         }

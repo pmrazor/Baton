@@ -3,11 +3,14 @@
 //!
 //! One step per line: `open <folder>`, `new <agent id>`, `type <text>`, `key <keystroke>`,
 //! `mode <id>`, `allow` (first option of the first permission request), `idle` (until no agent works or one asks something),
-//! `wait <ms>`, `snap <file.png>`, `quit`.
+//! `wait <ms>`, `gap <ms>` (waits and prints how long the main thread was blocked at most), `right <x> <y>`
+//! (right click), `snap <file.png>`, `quit`.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use gpui::{App, AsyncWindowContext, Entity, Keystroke, Window};
+use gpui::{
+    App, AsyncWindowContext, Entity, Keystroke, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, Window, point, px,
+};
 
 use crate::shell_frame::Frame;
 
@@ -68,6 +71,25 @@ async fn run_step(frame: &Entity<Frame>, step: &str, arg: &str, cx: &mut AsyncWi
             }
         },
         "wait" => cx.background_executor().timer(pause(arg.parse()?)).await,
+        "gap" => {
+            let (start, length, mut longest) = (Instant::now(), pause(arg.parse()?), Duration::ZERO);
+            while start.elapsed() < length {
+                let before = Instant::now();
+                cx.background_executor().timer(pause(1)).await;
+                longest = longest.max(before.elapsed());
+            }
+            println!("longest gap {longest:?}");
+        }
+        "right" => {
+            let (x, y) = arg.split_once(' ').ok_or("two numbers")?;
+            let (position, button) = (point(px(x.parse()?), px(y.parse()?)), MouseButton::Right);
+            cx.update(|window, cx| {
+                let down = MouseDownEvent { button, position, click_count: 1, ..Default::default() };
+                window.dispatch_event(PlatformInput::MouseDown(down), cx);
+                let up = MouseUpEvent { button, position, click_count: 1, ..Default::default() };
+                window.dispatch_event(PlatformInput::MouseUp(up), cx);
+            })?;
+        }
         "snap" => cx.update(|window, _| window.render_to_image().map(|image| image.save(arg)))???,
         "quit" => cx.update(|_, cx| cx.quit())?,
         _ => return Err("unknown step".into()),

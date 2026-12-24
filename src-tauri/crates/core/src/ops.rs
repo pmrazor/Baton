@@ -11,6 +11,7 @@ use crate::hub::{AgentInfo, Hub, HubError, Launch};
 use crate::orchestra::{InboxItem, Orchestra};
 use crate::profiles::{self, Profile, Profiles, DEFAULT_PROFILE};
 use crate::teams::{self, Team, Teams};
+use crate::terminal::TermCommand;
 use crate::{agents, guide, login, mcp, shell_env, worktree};
 
 /// Read PATH again (an agent may have just been installed) and list agents.
@@ -435,30 +436,43 @@ fn profile_env(hub: &Hub, agent_id: &str, profile_id: Option<&str>) -> Result<Ve
     Ok(vec![(var, home.display().to_string())])
 }
 
-/// Run one of the agent's ACP `terminal` auth methods (its `args` appended to
-/// the agent command) in a system terminal, for the given profile.
+/// The command that logs an agent in, for the given profile: with `extra_args`, one of its ACP
+/// `terminal` auth methods (appended to the agent command), else its own `loginArgs`.
+pub fn login_command(
+    core: &Core,
+    agent_id: &str,
+    extra_args: Option<&[String]>,
+    profile_id: Option<&str>,
+) -> Result<TermCommand, HubError> {
+    let hub = core.state::<Hub>();
+    let def = hub.def(agent_id)?;
+    let args = match extra_args {
+        Some(extra) => def.args.iter().chain(extra).cloned().collect(),
+        None if def.login_args.is_empty() => {
+            return Err(plain_error("이 에이전트는 로그인 명령이 설정돼 있지 않아요"));
+        }
+        None => def.login_args.clone(),
+    };
+    Ok(TermCommand { program: def.command.clone(), args, env: profile_env(&hub, agent_id, profile_id)? })
+}
+
+fn login_in_system_terminal(c: TermCommand) -> Result<(), HubError> {
+    login::open_in_terminal(&login::command_line(&c.program, &c.args, &c.env)).map_err(plain_error)
+}
+
+/// Run one of the agent's ACP `terminal` auth methods in a system terminal, for the given profile.
 pub fn open_login_terminal(
     core: &Core,
     agent_id: &str,
     extra_args: Vec<String>,
     profile_id: Option<String>,
 ) -> Result<(), HubError> {
-    let hub = core.state::<Hub>();
-    let def = hub.def(agent_id)?;
-    let args: Vec<String> = def.args.iter().chain(&extra_args).cloned().collect();
-    let env = profile_env(&hub, agent_id, profile_id.as_deref())?;
-    login::open_in_terminal(&login::command_line(&def.command, &args, &env)).map_err(plain_error)
+    login_in_system_terminal(login_command(core, agent_id, Some(&extra_args), profile_id.as_deref())?)
 }
 
-/// Run the agent's own login command (`loginArgs`) for a profile.
+/// Run the agent's own login command (`loginArgs`) for a profile, in a system terminal.
 pub fn login_profile(core: &Core, agent_id: &str, profile_id: &str) -> Result<(), HubError> {
-    let hub = core.state::<Hub>();
-    let def = hub.def(agent_id)?;
-    if def.login_args.is_empty() {
-        return Err(plain_error("이 에이전트는 로그인 명령이 설정돼 있지 않아요"));
-    }
-    let env = profile_env(&hub, agent_id, Some(profile_id))?;
-    login::open_in_terminal(&login::command_line(&def.command, &def.login_args, &env)).map_err(plain_error)
+    login_in_system_terminal(login_command(core, agent_id, None, Some(profile_id))?)
 }
 
 pub fn create_profile(core: &Core, agent_id: &str, name: &str) -> Result<Profile, HubError> {

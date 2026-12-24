@@ -83,6 +83,35 @@ fn dark() -> Tokens {
     }
 }
 
+/// What a terminal is drawn with; `theme()` of the Tauri app's `TerminalView.tsx`.
+#[derive(Clone, PartialEq)]
+pub struct TerminalColours {
+    pub foreground: Rgba,
+    pub background: Rgba,
+    pub selection: Rgba,
+    /// 0–7 normal, 8–15 bright.
+    pub ansi: [Rgba; 16],
+}
+
+pub fn terminal_colours(cx: &App) -> TerminalColours {
+    if cx.theme().is_dark() { terminal(&dark(), true) } else { terminal(&light(), false) }
+}
+
+fn terminal(t: &Tokens, dark: bool) -> TerminalColours {
+    let cyan = rgb(if dark { 0x4cc2c9 } else { 0x1b8a9b });
+    // Black and white must stay readable on either background.
+    let (black, white, bright_white) = if dark { (t.surface_3, t.text_2, t.text) } else { (t.text, t.muted, t.text_2) };
+    TerminalColours {
+        foreground: t.text,
+        background: t.bg,
+        selection: Rgba { a: if dark { 0x59 as f32 / 255. } else { 0x40 as f32 / 255. }, ..t.accent },
+        ansi: [
+            black, t.danger, t.ok, t.warn, t.accent, t.brand, cyan, white, //
+            t.muted, t.danger, t.ok, t.warn, t.accent, t.brand, cyan, bright_white,
+        ],
+    }
+}
+
 /// Loads the light or dark theme that matches the system, then overrides it with Baton's tokens.
 pub fn apply(window: &mut Window, cx: &mut App) {
     Theme::sync_system_appearance(Some(window), cx);
@@ -127,4 +156,28 @@ pub fn apply(window: &mut Window, cx: &mut App) {
         // The gutter paints this colour from the syntax theme rather than from the UI theme.
         std::sync::Arc::make_mut(&mut theme.highlight_theme).style.editor_background = Some(c(t.bg));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_colours_match_the_tauri_app() {
+        let hex = |colours: TerminalColours| colours.ansi.map(|c| u32::from(c) >> 8);
+        assert_eq!(
+            hex(terminal(&dark(), true)),
+            [
+                0x363636, 0xf0625d, 0x4cc27f, 0xe0a83a, 0x4f8cff, 0x8f80f5, 0x4cc2c9, 0xcfcfcf, //
+                0x8e8e8e, 0xf0625d, 0x4cc27f, 0xe0a83a, 0x4f8cff, 0x8f80f5, 0x4cc2c9, 0xececec,
+            ]
+        );
+        assert_eq!(
+            hex(terminal(&light(), false)),
+            [
+                0x1d1d1f, 0xd93f3a, 0x2e9b5a, 0xc98a12, 0x2f6fed, 0x5a48d0, 0x1b8a9b, 0x86868b, //
+                0x86868b, 0xd93f3a, 0x2e9b5a, 0xc98a12, 0x2f6fed, 0x5a48d0, 0x1b8a9b, 0x3c3c40,
+            ]
+        );
+    }
 }

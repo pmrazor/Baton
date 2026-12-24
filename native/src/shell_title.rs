@@ -6,7 +6,7 @@ use gpui_kit_assets::IconName;
 
 use crate::{
     shell_frame::Frame,
-    shell_menu::{Trigger, back_label, folder_menu, forward_label, icon_button},
+    shell_menu::{Trigger, back_label, folder_menu, forward_label, icon_button, panel_label},
     shell_tabs::base_name,
     theme::tokens,
 };
@@ -22,6 +22,8 @@ struct Shown {
     folder: Option<SharedString>,
     back: bool,
     forward: bool,
+    /// Whether the bottom panel is open; `None` without a folder, where there is none.
+    panel: Option<bool>,
 }
 
 pub struct Title {
@@ -53,11 +55,27 @@ impl Title {
             folder: state.workspace.as_deref().map(|path| base_name(path).to_owned().into()),
             back: frame.tabs.can_step(true, state),
             forward: frame.tabs.can_step(false, state),
+            panel: state.workspace.as_ref().map(|_| frame.panel_open),
         };
         if shown != self.shown {
             self.shown = shown;
             cx.notify();
         }
+    }
+
+    fn panel_button(&self, open: bool, cx: &App) -> impl IntoElement {
+        let t = tokens(cx);
+        let frame = self.frame.clone();
+        let mut button = icon_button("toggle-panel", IconName::PanelBottom, 15., 26., cx)
+            .named(panel_label())
+            .aria_selected(open)
+            .cursor_pointer()
+            .on_click(move |_, _, cx| frame.update(cx, Frame::toggle_panel));
+        if open {
+            button = button.bg(t.surface_3).text_color(t.text);
+        }
+        // Occluding keeps a press on it from dragging the window.
+        div().occlude().child(button)
     }
 
     fn step_button(&self, back: bool, cx: &App) -> impl IntoElement {
@@ -144,7 +162,12 @@ impl Render for Title {
                             )
                             .child(div().occlude().child(search)),
                     )
-                    .child(side()),
+                    .child(
+                        side()
+                            .flex()
+                            .justify_end()
+                            .children(self.shown.panel.map(|open| self.panel_button(open, cx))),
+                    ),
             )
     }
 }

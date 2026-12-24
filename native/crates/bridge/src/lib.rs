@@ -20,6 +20,10 @@ use baton_core::{EventSink, history, ops};
 use serde_json::Value;
 use tokio::sync::RwLock;
 
+mod terminals;
+
+pub use terminals::{LoginRequest, TermEvent, TerminalBackend};
+
 pub use baton_core::hub::{AgentInfo, HubError, InstallInfo, Launch};
 pub use baton_core::{Core, Dirs, Options};
 
@@ -35,14 +39,25 @@ pub type Event = (String, Value);
 
 const STOP_AGENTS_TIMEOUT: Duration = Duration::from_secs(2);
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Each holds up to about 64 KB of output.
+const MAX_TERMINAL_EVENTS: usize = 16;
 const SHUTDOWN_MESSAGE: &str = "백엔드가 종료됐어요.";
 
-struct ChannelSink(async_channel::Sender<Event>);
+struct ChannelSink {
+    events: async_channel::Sender<Event>,
+    terminals: async_channel::Sender<TermEvent>,
+}
 
 impl EventSink for ChannelSink {
-    fn emit(&self, event: &str, payload: Value) {
+    fn emit(&self, event: &str, mut payload: Value) {
+        if let Some(event) = TermEvent::parse(event, &mut payload) {
+            // Comes from the terminal's own thread, which may wait: that slows down a program that
+            // writes faster than the window draws. Closed on shutdown.
+            let _ = self.terminals.send_blocking(event);
+            return;
+        }
         // Unbounded channel: never blocks and preserves emission order.
-        let _ = self.0.try_send((event.to_owned(), payload));
+        let _ = self.events.try_send((event.to_owned(), payload));
     }
 }
 
@@ -86,6 +101,7 @@ pub struct Backend {
     core: Core,
     handle: tokio::runtime::Handle,
     event_tx: async_channel::Sender<Event>,
+    terminal_events: async_channel::Receiver<TermEvent>,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     /// Read-held by every transcript save and deletion, so `flush_sessions` can wait for them.
     disk: Arc<RwLock<()>>,
@@ -115,6 +131,7 @@ impl Backend {
             .build()?;
         let handle = runtime.handle().clone();
         let (event_tx, rx) = async_channel::unbounded();
+        let (terminals, terminal_events) = async_channel::bounded(MAX_TERMINAL_EVENTS);
         let options = Options {
             migrate_legacy: false,
             sessions_dir: NATIVE_SESSIONS_DIR,
@@ -122,7 +139,7 @@ impl Backend {
         let core = match baton_core::start(
             dirs,
             version,
-            Arc::new(ChannelSink(event_tx.clone())),
+            Arc::new(ChannelSink { events: event_tx.clone(), terminals }),
             handle.clone(),
             options,
         ) {
@@ -137,6 +154,7 @@ impl Backend {
                 core,
                 handle,
                 event_tx,
+                terminal_events,
                 runtime: Mutex::new(Some(runtime)),
                 disk: Arc::default(),
             },
@@ -147,6 +165,11 @@ impl Backend {
     /// Borrow the underlying [`Core`] context.
     pub fn core(&self) -> &Core {
         &self.core
+    }
+
+    /// The terminals' commands and events.
+    pub fn terminals(&self) -> TerminalBackend {
+        TerminalBackend { core: self.core.clone(), handle: self.handle.clone(), events: self.terminal_events.clone() }
     }
 
     /// List configured agents without refreshing `PATH`.
@@ -360,12 +383,14 @@ impl Backend {
         self.core.state::<Terminals>().kill_all();
         let core = self.core.clone();
         let event_tx = self.event_tx.clone();
+        let terminal_events = self.terminal_events.clone();
         let finish = move || {
             rt.block_on(async {
                 let _ = tokio::time::timeout(STOP_AGENTS_TIMEOUT, core.state::<Hub>().stop_all()).await;
             });
             rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
             event_tx.close();
+            terminal_events.close();
         };
         run_shutdown(rt_id, finish);
     }

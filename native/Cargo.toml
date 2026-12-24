@@ -7,7 +7,7 @@ description = "GPUI prototype of the Baton chat and editor, for the UI migration
 
 # Its own workspace; the backend comes from src-tauri as a path dependency.
 [workspace]
-members = ["crates/bridge", "crates/model"]
+members = ["crates/bridge", "crates/model", "crates/term"]
 
 [features]
 # Development only: `BATON_NATIVE_SCRIPT` drives the window and saves pictures of it (src/dev_script.rs).
@@ -18,6 +18,7 @@ snapshot = ["gpui/test-support", "gpui_platform/test-support"]
 baton-core = { path = "../src-tauri/crates/core" }
 baton-bridge = { path = "crates/bridge" }
 baton-model = { path = "crates/model" }
+baton-term = { path = "crates/term" }
 gpui = { package = "gpui-pre", version = "=0.3.16" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 gpui-component = { version = "=0.13.0", features = [

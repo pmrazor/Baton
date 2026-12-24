@@ -1,4 +1,4 @@
-//! `shell.json`: open tabs and the window's place, kept between runs.
+//! `shell.json`: open tabs, the window's place and the bottom panel, kept between runs.
 
 use baton_core::atomic::write_atomic_bytes;
 use std::{
@@ -11,6 +11,8 @@ use std::{
 use gpui::{App, Bounds, Pixels, Size, WindowBounds, point, px, size};
 use serde_json::{Map, Value, json};
 
+use crate::terminal_panel::MIN_HEIGHT;
+
 const DEFAULT_SIZE: Size<Pixels> = size(px(1280.), px(820.));
 pub const MIN_SIZE: Size<Pixels> = size(px(860.), px(560.));
 /// How much of the title bar must be on a screen for the window to be reachable.
@@ -21,6 +23,9 @@ pub struct Saved {
     pub tabs: BTreeMap<String, Vec<String>>,
     pub last_shown: BTreeMap<String, String>,
     pub window: Option<WindowBounds>,
+    pub panel_open: bool,
+    /// `None`: the default height.
+    pub panel_height: Option<Pixels>,
 }
 
 impl Saved {
@@ -42,13 +47,27 @@ impl Saved {
             Some((folder.clone(), keys))
         });
         let last_shown = object("lastShown").filter_map(|(folder, key)| Some((folder.clone(), text(key)?)));
-        Self { tabs: tabs.collect(), last_shown: last_shown.collect(), window: value.get("window").and_then(parse_window) }
+        let panel = |key: &str| value.get("panel").and_then(|panel| panel.get(key));
+        let height = panel("height").and_then(Value::as_f64).filter(|n| (0. ..100_000.).contains(n));
+        Self {
+            tabs: tabs.collect(),
+            last_shown: last_shown.collect(),
+            window: value.get("window").and_then(parse_window),
+            panel_open: panel("open").and_then(Value::as_bool).unwrap_or(false),
+            panel_height: height.map(|n| px(n as f32).max(MIN_HEIGHT)),
+        }
     }
 
     pub fn to_json(&self) -> Value {
         let mut out = Map::new();
         out.insert("tabs".into(), json!(self.tabs));
         out.insert("lastShown".into(), json!(self.last_shown));
+        let mut panel = Map::new();
+        panel.insert("open".into(), json!(self.panel_open));
+        if let Some(height) = self.panel_height {
+            panel.insert("height".into(), json!(f64::from(height).round()));
+        }
+        out.insert("panel".into(), Value::Object(panel));
         if let Some(window) = self.window {
             let (state, bounds) = match window {
                 WindowBounds::Windowed(bounds) => ("windowed", bounds),
@@ -140,10 +159,22 @@ mod tests {
             tabs: BTreeMap::from([("/a".into(), vec!["c:1".into()]), ("/b".into(), vec![])]),
             last_shown: BTreeMap::from([("/a".into(), "c:1".into())]),
             window: Some(WindowBounds::Maximized(Bounds { origin: point(px(-10.), px(20.)), size: size(px(900.), px(700.)) })),
+            panel_open: true,
+            panel_height: Some(px(312.)),
         };
         let read = Saved::parse(&saved.to_json());
         assert_eq!((read.tabs, read.last_shown), (saved.tabs, saved.last_shown));
         assert_eq!(read.window, saved.window);
+        assert_eq!((read.panel_open, read.panel_height), (true, Some(px(312.))));
+    }
+
+    #[test]
+    fn a_malformed_panel_falls_back_to_closed_and_the_default_height() {
+        for panel in [json!(null), json!(3), json!({ "open": "yes", "height": "tall" }), json!({ "height": -5 })] {
+            let read = Saved::parse(&json!({ "panel": panel }));
+            assert_eq!((read.panel_open, read.panel_height), (false, None), "{panel}");
+        }
+        assert_eq!(Saved::parse(&json!({ "panel": { "height": 10 } })).panel_height, Some(MIN_HEIGHT));
     }
 
     #[test]

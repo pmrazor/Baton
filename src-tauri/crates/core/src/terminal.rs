@@ -30,6 +30,9 @@ use crate::context::Core;
 const BATCH: Duration = Duration::from_millis(8);
 /// Send at once when this much is waiting.
 const MAX_BATCH: usize = 64 * 1024;
+/// Reads waiting to be forwarded. When a front end takes output slower than it comes, the reader waits
+/// and the PTY slows the program down, instead of memory filling up.
+const MAX_CHUNKS: usize = 64;
 /// After the shell exits, how long to wait for the rest of its output (a
 /// background job may keep the PTY open).
 const EXIT_GRACE: Duration = Duration::from_millis(500);
@@ -63,7 +66,16 @@ pub struct Terminals {
 impl Terminals {
     /// Start a shell for `id`. Does nothing (returns false) if one is running,
     /// so a reloaded webview reattaches to it.
-    fn open(&self, app: &Core, id: String, cwd: &str, cols: u16, rows: u16) -> Result<bool, String> {
+    /// `command` runs instead of the shell when given.
+    fn open(
+        &self,
+        app: &Core,
+        id: String,
+        cwd: &str,
+        command: Option<&TermCommand>,
+        cols: u16,
+        rows: u16,
+    ) -> Result<bool, String> {
         if !Path::new(cwd).is_dir() {
             return Err(format!("폴더를 찾을 수 없어요: {cwd}"));
         }
@@ -87,7 +99,12 @@ impl Terminals {
         };
         let (exit_app, exit_id) = (app.clone(), id.clone());
         let on_exit = move || exit_app.state::<Terminals>().forget(&exit_id, gen);
-        let term = start(shell_command(cwd), cols, rows, gen, emit, on_exit)?;
+        let builder = command.map_or_else(|| shell_command(cwd), |c| c.builder(cwd));
+        let term = start(builder, cols, rows, gen, emit, on_exit).map_err(|e| match command {
+            // The PTY library's message can list the whole `PATH`.
+            Some(_) => "명령을 실행할 수 없어요. 에이전트가 설치돼 있는지 확인해 주세요.".into(),
+            None => e,
+        })?;
         map.insert(id, Term { cwd: PathBuf::from(cwd), gone, ..term });
         Ok(true)
     }
@@ -179,6 +196,33 @@ fn size(cols: u16, rows: u16) -> PtySize {
     PtySize { rows: rows.max(1), cols: cols.max(1), pixel_width: 0, pixel_height: 0 }
 }
 
+/// A program to run in a terminal instead of the shell, such as an agent's login.
+/// `env` may point at an account's folder, so this never leaves the backend.
+pub struct TermCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+impl TermCommand {
+    fn builder(&self, cwd: &str) -> CommandBuilder {
+        // npm's launchers are `.cmd` files, which only cmd.exe can start.
+        let mut cmd = if cfg!(windows) {
+            let mut cmd = CommandBuilder::new("cmd.exe");
+            cmd.args(["/C", &self.program]);
+            cmd
+        } else {
+            CommandBuilder::new(&self.program)
+        };
+        cmd.args(&self.args);
+        prepare(&mut cmd, cwd);
+        for (key, value) in &self.env {
+            cmd.env(key, value);
+        }
+        cmd
+    }
+}
+
 /// The user's shell, in `cwd`.
 fn shell_command(cwd: &str) -> CommandBuilder {
     #[cfg(unix)]
@@ -198,14 +242,19 @@ fn shell_command(cwd: &str) -> CommandBuilder {
             .unwrap_or_else(|| "cmd.exe".into());
         CommandBuilder::new(shell)
     };
-    crate::shell_env::clean_pty_command(&mut cmd);
+    prepare(&mut cmd, cwd);
+    cmd
+}
+
+/// Folder and environment of everything started here.
+fn prepare(cmd: &mut CommandBuilder, cwd: &str) {
+    crate::shell_env::clean_pty_command(cmd);
     cmd.cwd(cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
     if let Some(path) = crate::shell_env::refreshed_path() {
         cmd.env("PATH", path);
     }
-    cmd
 }
 
 /// Spawn `cmd` in a new PTY and start its threads. `emit` gets the output and,
@@ -226,7 +275,7 @@ fn start(
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
 
-    let (tx, rx) = mpsc::channel::<Msg>();
+    let (tx, rx) = mpsc::sync_channel::<Msg>(MAX_CHUNKS);
     let out = tx.clone();
     std::thread::spawn(move || {
         let mut chunk = [0u8; 8192];
@@ -334,8 +383,31 @@ fn incomplete_tail(bytes: &[u8]) -> usize {
 }
 
 pub async fn terminal_open(core: &Core, id: String, cwd: String, cols: u16, rows: u16) -> Result<bool, String> {
+    open_blocking(core, id, cwd, None, cols, rows).await
+}
+
+/// Like `terminal_open`, but runs `command`; `terminal-exit` reports its exit code.
+pub async fn terminal_open_command(
+    core: &Core,
+    id: String,
+    cwd: String,
+    command: TermCommand,
+    cols: u16,
+    rows: u16,
+) -> Result<bool, String> {
+    open_blocking(core, id, cwd, Some(command), cols, rows).await
+}
+
+async fn open_blocking(
+    core: &Core,
+    id: String,
+    cwd: String,
+    command: Option<TermCommand>,
+    cols: u16,
+    rows: u16,
+) -> Result<bool, String> {
     let app = core.clone();
-    tokio::task::spawn_blocking(move || app.state::<Terminals>().open(&app, id, &cwd, cols, rows))
+    tokio::task::spawn_blocking(move || app.state::<Terminals>().open(&app, id, &cwd, command.as_ref(), cols, rows))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -362,6 +434,8 @@ pub async fn terminal_close(core: &Core, id: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::context::{tests::Recorder, Dirs, Options};
 
     #[test]
     fn keeps_a_split_character_for_the_next_read() {
@@ -404,6 +478,43 @@ mod tests {
         };
         assert!(text.contains("hi"), "output was {text:?}");
         assert_eq!(code, 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_opens_with_its_args_and_env_and_reports_its_exit() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let sink = Arc::<Recorder>::default();
+        let dirs = Dirs { config: "config".into(), data: "data".into() };
+        let core = Core::new(dirs, "1.2.3", sink.clone(), rt.handle().clone(), Options::default());
+        core.manage(Terminals::default());
+        let cwd = std::env::temp_dir().display().to_string();
+        let open = |id: &str, program: &str| {
+            let command = TermCommand {
+                program: program.into(),
+                // The sleep keeps the PTY open while the output is read.
+                args: vec!["-c".into(), "printf '%s/%s' \"$BATON_TEST\" \"$0\"; sleep 1; exit 4".into(), "arg".into()],
+                env: vec![("BATON_TEST".into(), "env".into())],
+            };
+            rt.block_on(terminal_open_command(&core, id.into(), cwd.clone(), command, 80, 24))
+        };
+
+        assert_eq!(open("run#1", "/bin/sh"), Ok(true));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (text, code) = loop {
+            let events = sink.0.lock().unwrap().clone();
+            let text: String = events.iter().filter_map(|(_, p)| p["data"].as_str()).collect();
+            if let Some((_, exit)) = events.iter().find(|(name, _)| name == "terminal-exit") {
+                break (text, exit["code"].as_u64());
+            }
+            assert!(Instant::now() < deadline, "terminal timed out");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(text.contains("env/arg"), "output was {text:?}");
+        assert_eq!(code, Some(4));
+
+        let error = open("run#2", "baton-no-such-program").unwrap_err();
+        assert!(!error.contains("PATH") && !error.contains('/'), "{error}");
     }
 
     #[test]

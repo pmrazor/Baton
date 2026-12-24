@@ -1,0 +1,10 @@
+[package]
+name = "baton-term"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Terminal emulator model for the native front end: grid, input encoding, selection, links. No UI toolkit, no PTY."
+
+[dependencies]
+# Its PTY and event loop are not used; baton-core owns the PTY.
+alacritty_terminal = { version = "=0.26.0", default-features = false }

@@ -23,6 +23,10 @@ mod store_answer;
 mod store_api;
 mod store_saver;
 mod store_ui;
+mod terminal_paint;
+mod terminal_panel;
+mod terminal_view;
+mod terminals;
 mod theme;
 mod viewer;
 

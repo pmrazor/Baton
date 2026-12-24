@@ -19,9 +19,12 @@ use crate::{
     theme::tokens,
 };
 
-actions!(baton_shell, [NewChat, OpenFolder, CloseTab, GoBack, GoForward, Quit]);
+actions!(baton_shell, [NewChat, OpenFolder, CloseTab, GoBack, GoForward, TogglePanel, Quit]);
 
-icon_assets!(ExtraIcons, [FolderPlus, Lock, MessageCircleQuestionMark, MessageSquare, ShieldCheck, Square, SquarePen, Workflow]);
+icon_assets!(
+    ExtraIcons,
+    [FolderPlus, Lock, MessageCircleQuestionMark, MessageSquare, PanelBottom, ShieldCheck, Square, SquarePen, Workflow]
+);
 
 /// gpui-component's icons plus the ones only the window frame uses.
 pub struct ShellAssets;
@@ -51,6 +54,10 @@ pub fn forward_label() -> &'static str {
     if MAC { "앞으로 (⌃⇧-)" } else { "앞으로 (Alt+→)" }
 }
 
+pub fn panel_label() -> &'static str {
+    if MAC { "하단 패널 토글 (⌘J)" } else { "하단 패널 토글 (Ctrl+J)" }
+}
+
 /// Registers the shortcuts, what they do, and the macOS menu bar.
 pub fn install(frame: &Entity<Frame>, cx: &mut App) {
     fn on<A: Action>(frame: &Entity<Frame>, cx: &mut App, run: fn(&mut Frame, &mut Context<Frame>)) {
@@ -63,16 +70,18 @@ pub fn install(frame: &Entity<Frame>, cx: &mut App) {
     on::<OpenFolder>(frame, cx, Frame::pick_folder);
     on::<CloseTab>(frame, cx, Frame::close_shown);
     on::<GoBack>(frame, cx, |frame, cx| frame.step(true, cx));
+    on::<TogglePanel>(frame, cx, Frame::toggle_panel);
     on::<GoForward>(frame, cx, |frame, cx| frame.step(false, cx));
     cx.on_action(|_: &Quit, cx| cx.quit());
 
     // `KeyBinding::new` doesn't know `secondary-`, so the modifier is chosen here.
-    let [new, open, close, quit] =
-        if MAC { ["cmd-n", "cmd-o", "cmd-w", "cmd-q"] } else { ["ctrl-n", "ctrl-o", "ctrl-w", "ctrl-q"] };
+    let [new, open, close, panel, quit] =
+        if MAC { ["cmd-n", "cmd-o", "cmd-w", "cmd-j", "cmd-q"] } else { ["ctrl-n", "ctrl-o", "ctrl-w", "ctrl-j", "ctrl-q"] };
     cx.bind_keys([
         KeyBinding::new(new, NewChat, None),
         KeyBinding::new(open, OpenFolder, None),
         KeyBinding::new(close, CloseTab, None),
+        KeyBinding::new(panel, TogglePanel, None),
         KeyBinding::new(quit, Quit, None),
     ]);
     if MAC {
@@ -85,6 +94,7 @@ pub fn install(frame: &Entity<Frame>, cx: &mut App) {
     } else {
         cx.bind_keys([KeyBinding::new("alt-left", GoBack, None), KeyBinding::new("alt-right", GoForward, None)]);
     }
+    crate::terminal_view::bind_keys(cx);
     cx.set_menus([
         Menu::new("Baton Native").items([MenuItem::action("종료", Quit)]),
         Menu::new("파일").items([
@@ -102,6 +112,7 @@ pub fn install(frame: &Entity<Frame>, cx: &mut App) {
             MenuItem::os_action("붙여넣기", input::Paste, OsAction::Paste),
             MenuItem::os_action("모두 선택", input::SelectAll, OsAction::SelectAll),
         ]),
+        Menu::new("보기").items([MenuItem::action("터미널 보기/숨기기", TogglePanel)]),
     ]);
 }
 
@@ -314,7 +325,8 @@ mod tests {
 
     #[test]
     fn every_icon_of_the_frame_is_bundled() {
-        for icon in [IconName::FolderPlus, IconName::Lock, IconName::Workflow, IconName::Search, IconName::Close] {
+        let panel = IconName::PanelBottom;
+        for icon in [IconName::FolderPlus, IconName::Lock, IconName::Workflow, IconName::Search, IconName::Close, panel] {
             assert!(ShellAssets.load(&icon.path()).unwrap().is_some());
         }
     }
