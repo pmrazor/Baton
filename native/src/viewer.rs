@@ -105,15 +105,16 @@ pub fn run() {
 
     gpui_platform::application().with_assets(gpui_kit_assets::Assets).run(move |cx: &mut App| {
         gpui_component::init(cx);
+        theme::register_fonts(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         let quit = if cfg!(target_os = "macos") { "cmd-q" } else { "ctrl-q" };
         cx.bind_keys([KeyBinding::new(quit, Quit, None)]);
-        cx.set_menus(vec![Menu::new("Baton Native").items([MenuItem::action("종료", Quit)])]);
+        cx.set_menus(vec![Menu::new("Baton Preview").items([MenuItem::action("종료", Quit)])]);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
 
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1400.), px(900.)), cx))),
-            titlebar: Some(TitlebarOptions { title: Some("Baton Native".into()), ..Default::default() }),
+            titlebar: Some(TitlebarOptions { title: Some("Baton Preview".into()), ..Default::default() }),
             ..Default::default()
         };
         let opened = cx.open_window(options, move |window, cx| {

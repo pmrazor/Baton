@@ -4,36 +4,109 @@
 //! bar, tab strip, content) after anything else. Each of those compares what it would draw with
 //! what it drew last and redraws only when that differs.
 
-use std::time::Duration;
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Duration,
+};
 
 use baton_bridge::LoginRequest;
-use baton_model::{Changes, Launch};
-use gpui::{AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, Pixels, Subscription, WindowBounds};
+use baton_model::{AppState, Changes, Launch, MergeState};
+use gpui::{AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, Pixels, Subscription, WindowBounds, px};
 use serde_json::Value;
 
 use crate::{
+    code::Code,
     shell_saved::{Saved, Writer},
-    shell_tabs::{Tabs, parent_key},
+    shell_tabs::{Tabs, home, parent_key},
     store::{Store, StoreEvent},
     terminal_panel::DEFAULT_HEIGHT,
     terminals::{Terminal, Terminals},
+    update::Updates,
 };
 
 const SAVE_DELAY: Duration = Duration::from_millis(500);
 
+pub const SIDE_WIDTH: Pixels = px(260.);
+pub const SIDE_MIN: Pixels = px(180.);
+pub const SIDE_MAX: Pixels = px(480.);
+
+/// What the side bar shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SideView {
+    #[default]
+    Files,
+    Search,
+    Git,
+}
+
+impl SideView {
+    pub const ALL: [Self; 3] = [Self::Files, Self::Search, Self::Git];
+
+    /// Its name in `shell.json`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Search => "search",
+            Self::Git => "git",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|view| view.id() == id)
+    }
+}
+
 /// Something went wrong that the user should read.
 pub struct Problem(pub String);
+
+/// The agents' work in the selected folder. When some of it ends, files may have changed.
+#[derive(Default)]
+struct Working {
+    busy: HashSet<String>,
+    merges: BTreeMap<String, MergeState>,
+}
+
+impl Working {
+    fn of(state: &AppState) -> Self {
+        let Some(folder) = state.workspace.as_deref() else { return Self::default() };
+        let mut this = Self::default();
+        for session in state.sessions.iter().filter(|session| home(session, state) == folder) {
+            if session.busy {
+                this.busy.insert(session.key.clone());
+            }
+            this.merges.extend(session.tasks.iter().filter_map(|task| Some((task.id.clone(), task.merge_state?))));
+        }
+        this
+    }
+
+    fn ended(&self, now: &Self) -> bool {
+        self.merges != now.merges || !self.busy.is_subset(&now.busy)
+    }
+}
 
 pub struct Frame {
     pub store: Entity<Store>,
     pub tabs: Tabs,
     pub terminals: Entity<Terminals>,
+    /// The open files and diffs. Its commands run in place until `shell::run` gives it the backend's.
+    pub code: Entity<Code>,
+    /// A newer version of the app. Looks for one once `shell::run` has connected it.
+    pub updates: Entity<Updates>,
     /// Whether the bottom panel with the terminals is shown.
     pub panel_open: bool,
     /// The height the user gave it; less is shown in a low window.
     pub panel_height: Pixels,
+    /// The view in the side bar; `None` while it is hidden.
+    pub side: Option<SideView>,
+    /// What the side bar shows when it comes back.
+    last_side: SideView,
+    /// The width the user gave it; less is shown in a narrow window.
+    pub side_width: Pixels,
+    /// Whether the question about unsaved files is on screen.
+    pub asking: bool,
     /// The selected folder, to notice a change.
     folder: Option<String>,
+    working: Working,
     connecting: Option<String>,
     window: Option<WindowBounds>,
     /// `None` in tests and in the demo: nothing is saved.
@@ -42,10 +115,15 @@ pub struct Frame {
     to_save: Value,
     version: u64,
     saving: bool,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl EventEmitter<Problem> for Frame {}
+
+/// The keys go to this view of the side bar.
+pub struct FocusSide(pub SideView);
+
+impl EventEmitter<FocusSide> for Frame {}
 
 /// Whether anything besides transcripts and usage numbers changed.
 fn matters(changes: &Changes) -> bool {
@@ -61,7 +139,9 @@ fn matters(changes: &Changes) -> bool {
 
 impl Frame {
     pub fn new(store: Entity<Store>, saved: Saved, writer: Option<Writer>, cx: &mut Context<Self>) -> Self {
+        let code = cx.new(|_| Code::default());
         let subscriptions = [
+            cx.observe(&code, |this, _, cx| this.changed(cx)),
             cx.subscribe(&store, |this, _, event: &StoreEvent, cx| {
                 let StoreEvent::Changed(changes) = event;
                 if matters(changes) {
@@ -80,9 +160,16 @@ impl Frame {
             store,
             tabs: Tabs::new(saved.tabs, saved.last_shown),
             terminals: cx.new(|_| Terminals::default()),
+            code,
+            updates: cx.new(|_| Updates::default()),
             panel_open: saved.panel_open,
             panel_height: saved.panel_height.unwrap_or(DEFAULT_HEIGHT),
+            side: saved.side,
+            last_side: saved.last_side,
+            side_width: saved.side_width.unwrap_or(SIDE_WIDTH),
+            asking: false,
             folder: None,
+            working: Working::default(),
             connecting: None,
             window: saved.window,
             writer,
@@ -102,12 +189,28 @@ impl Frame {
         if let Some(key) = next {
             self.store.update(cx, |store, cx| store.activate(key, cx));
         }
-        let folder = self.store.read(cx).state.workspace.clone();
+        let state = &self.store.read(cx).state;
+        let (folder, working) = (state.workspace.clone(), Working::of(state));
+        let before = std::mem::replace(&mut self.working, working);
         if folder != self.folder {
-            self.folder = folder;
+            self.folder = folder.clone();
+            self.code.update(cx, |code, cx| code.set_folder(folder, cx));
             self.fill_panel(cx);
+        } else if before.ended(&self.working) {
+            self.disk_changed(cx);
         }
         self.changed(cx);
+    }
+
+    /// Files of the selected folder may have changed.
+    pub fn disk_changed(&mut self, cx: &mut Context<Self>) {
+        if let Some(folder) = &self.folder {
+            self.code.update(cx, |code, cx| code.disk_changed(folder, cx));
+        }
+    }
+
+    fn show_chat(&mut self, cx: &mut Context<Self>) {
+        self.code.update(cx, Code::show_chat);
     }
 
     /// After a change here: redraw and save what differs.
@@ -119,6 +222,7 @@ impl Frame {
     /// Shows the conversation in its folder's tabs.
     pub fn open(&mut self, key: &str, cx: &mut Context<Self>) {
         self.tabs.open(key, &self.store.read(cx).state);
+        self.show_chat(cx);
         self.store.update(cx, |store, cx| store.activate(key.to_owned(), cx));
         self.sync(cx);
     }
@@ -131,8 +235,11 @@ impl Frame {
         self.changed(cx);
     }
 
+    /// Closes the document or the conversation on screen.
     pub fn close_shown(&mut self, cx: &mut Context<Self>) {
-        if let Some(key) = self.tabs.shown(&self.store.read(cx).state).map(str::to_owned) {
+        if let Some(doc) = self.code.read(cx).front().cloned() {
+            self.code.update(cx, |code, cx| code.close(&doc, cx));
+        } else if let Some(key) = self.tabs.shown(&self.store.read(cx).state).map(str::to_owned) {
             self.close(&key, cx);
         }
     }
@@ -140,6 +247,7 @@ impl Frame {
     /// Goes back or forward through the conversations shown recently.
     pub fn step(&mut self, back: bool, cx: &mut Context<Self>) {
         if let Some(key) = self.tabs.step(back, &self.store.read(cx).state) {
+            self.show_chat(cx);
             self.store.update(cx, |store, cx| store.activate(key, cx));
             self.changed(cx);
         }
@@ -178,6 +286,40 @@ impl Frame {
         self.save(cx);
     }
 
+    /// Shows the view in the side bar, or hides the bar if it shows it already.
+    pub fn show_side(&mut self, view: SideView, cx: &mut Context<Self>) {
+        self.set_side((self.side != Some(view)).then_some(view), cx);
+    }
+
+    pub fn reveal_side(&mut self, view: SideView, cx: &mut Context<Self>) {
+        self.set_side(Some(view), cx);
+    }
+
+    /// For the shortcuts: shows the view and gives it the keys, also when it was shown already.
+    pub fn go_to_side(&mut self, view: SideView, cx: &mut Context<Self>) {
+        self.reveal_side(view, cx);
+        cx.emit(FocusSide(view));
+    }
+
+    pub fn toggle_side(&mut self, cx: &mut Context<Self>) {
+        self.set_side(if self.side.is_some() { None } else { Some(self.last_side) }, cx);
+    }
+
+    /// Without a folder there is nothing to show, and the bar stays as it was.
+    fn set_side(&mut self, side: Option<SideView>, cx: &mut Context<Self>) {
+        if side != self.side && self.folder.is_some() {
+            self.last_side = side.unwrap_or(self.last_side);
+            self.side = side;
+            self.changed(cx);
+        }
+    }
+
+    /// Saved but not announced, like the panel's height.
+    pub fn set_side_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
+        self.side_width = width.clamp(SIDE_MIN, SIDE_MAX);
+        self.save(cx);
+    }
+
     /// Shows the panel with a new tab that runs the login.
     pub fn login(&mut self, login: LoginRequest, title: String, cx: &mut Context<Self>) {
         let Some(folder) = self.store.read(cx).state.workspace.clone() else { return };
@@ -202,6 +344,7 @@ impl Frame {
 
     /// Starts a new conversation with the agent and account whose login was asked for.
     pub fn retry(&mut self, agent_id: String, profile_id: String, cx: &mut Context<Self>) {
+        self.show_chat(cx);
         self.store.update(cx, |store, cx| {
             store.dismiss_auth(cx);
             store.new_chat_with(Some(agent_id), Launch::from([("profile".to_owned(), profile_id)]), cx);
@@ -213,6 +356,7 @@ impl Frame {
         if self.store.read(cx).state.workspace.is_none() {
             return self.pick_folder(cx);
         }
+        self.show_chat(cx);
         self.store.update(cx, |store, cx| store.new_chat(agent_id, cx));
     }
 
@@ -233,6 +377,7 @@ impl Frame {
 
     pub fn remove_folder(&mut self, path: String, cx: &mut Context<Self>) {
         self.terminals.update(cx, |terminals, cx| terminals.close_folder(&path, cx));
+        self.code.update(cx, |code, cx| code.forget(&path, cx));
         self.store.update(cx, |store, cx| store.remove_workspace(path, cx));
     }
 
@@ -273,7 +418,16 @@ impl Frame {
     fn save(&mut self, cx: &mut Context<Self>) {
         let (tabs, last_shown) = self.tabs.to_save(&self.store.read(cx).state);
         let panel_height = Some(self.panel_height).filter(|height| *height != DEFAULT_HEIGHT);
-        let saved = Saved { tabs, last_shown, window: self.window, panel_open: self.panel_open, panel_height };
+        let saved = Saved {
+            tabs,
+            last_shown,
+            window: self.window,
+            panel_open: self.panel_open,
+            panel_height,
+            side: self.side,
+            last_side: self.last_side,
+            side_width: Some(self.side_width).filter(|width| *width != SIDE_WIDTH),
+        };
         let value = saved.to_json();
         if value == self.to_save {
             return;
@@ -300,8 +454,22 @@ impl Frame {
         .detach();
     }
 
-    /// Writes changes that are still waiting. Called when the app quits.
-    pub fn flush(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
+    /// What `shell.json` should say.
+    #[cfg(test)]
+    pub fn saved(&self) -> &Value {
+        &self.to_save
+    }
+
+    /// Saves everything and stops the agents and terminals: when the app quits, or before an
+    /// installer replaces it. `shell.json` is written once the future has ended.
+    pub fn shutdown(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
+        let saved = self.flush(cx);
+        self.store.update(cx, |store, _| store.shutdown());
+        saved
+    }
+
+    /// Writes changes that are still waiting.
+    fn flush(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
         let pending = self.writer.clone().filter(|_| self.saving).map(|writer| {
             let (version, value) = (self.version, self.to_save.clone());
             cx.background_spawn(async move { writer.write(version, &value) })

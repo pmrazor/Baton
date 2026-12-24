@@ -1,12 +1,13 @@
 //! The title bar: back/forward and the button with the folder's name, centred in the window.
 
 use gpui::{prelude::*, *};
-use gpui_component::{Icon, TitleBar, menu::DropdownMenu as _};
+use gpui_component::{Icon, TitleBar};
 use gpui_kit_assets::IconName;
 
 use crate::{
+    quick_open,
     shell_frame::Frame,
-    shell_menu::{Trigger, back_label, folder_menu, forward_label, icon_button, panel_label},
+    shell_menu::{Trigger, back_label, forward_label, icon_button, panel_label, quick_open_label},
     shell_tabs::base_name,
     theme::tokens,
 };
@@ -103,7 +104,7 @@ impl Render for Title {
         let t = tokens(cx);
         let mac = cfg!(target_os = "macos");
         let mut search = Trigger::new("search")
-            // The menu's wrapper doesn't stretch, and the smallest window has room for this.
+            // The smallest window has room for this.
             .w(px(480.))
             .h(px(26.))
             .px(px(10.))
@@ -116,15 +117,19 @@ impl Render for Title {
             .text_size(px(12.5))
             .text_color(t.text_2)
             .cursor_pointer()
-            .named("폴더 바꾸기");
+            .named(if self.shown.folder.is_some() { quick_open_label() } else { "폴더 열기" });
         search.hovered = Some((t.surface_3.into(), t.text_2.into()));
         let label = self.shown.folder.clone().unwrap_or("폴더 열기".into());
         let search = search
             .child(Icon::new(IconName::Search).size(px(13.)).text_color(t.muted))
             .child(div().min_w_0().truncate().child(label));
         let frame = self.frame.clone();
-        let search = search.dropdown_menu_with_anchor(Anchor::TopCenter, move |menu, window, cx| {
-            folder_menu(&frame, menu.min_w(px(480.)), window, cx)
+        let search = search.on_click(move |_, window, cx| {
+            if frame.read(cx).store.read(cx).state.workspace.is_none() {
+                return frame.update(cx, Frame::pick_folder);
+            }
+            let frame = frame.clone();
+            window.defer(cx, move |window, cx| quick_open::toggle(&frame, window, cx));
         });
         let side = || div().flex_1().min_w(if mac { px(84.) } else { px(0.) });
         TitleBar::new()

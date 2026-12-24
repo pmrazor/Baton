@@ -1,26 +1,30 @@
-// Collect third-party license info into src/assets/licenses.json for the
-// app's About tab. Run with `npm run licenses` after changing dependencies.
+// Collect third-party license info for the apps' About screens. Run with
+// `npm run licenses` after changing dependencies.
 //
+// src/assets/licenses.json (Tauri app):
 // - Rust crates: every package `cargo metadata` resolves for the app.
 // - npm packages: the production dependency tree (what ships in the bundle).
 // - Fonts: full license texts (the OFL asks for them to travel with the font).
+// native/assets/licenses.json (native app):
+// - Rust crates: the normal dependencies on any OS it ships for.
+// - Fonts and icons it bundles: full license texts.
 
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
-function cargoPackages() {
-  const meta = JSON.parse(
-    execFileSync("cargo", ["metadata", "--format-version", "1", "--manifest-path", join(root, "src-tauri/Cargo.toml")], {
-      maxBuffer: 64 * 1024 * 1024,
-    }),
-  );
-  return meta.packages
-    // Our own crates are not third-party.
-    .filter((p) => !meta.workspace_members.includes(p.id))
+const cargo = (args) => execFileSync("cargo", args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+
+const cargoMetadata = (manifest, ...args) =>
+  JSON.parse(cargo(["metadata", "--format-version", "1", "--manifest-path", join(root, manifest), ...args]));
+
+const cargoPackages = (meta) =>
+  meta.packages
+    // Our own crates (workspace members and path dependencies) are not third-party.
+    .filter((p) => !meta.workspace_members.includes(p.id) && p.source !== null)
     .map((p) => ({
       name: p.name,
       version: p.version,
@@ -28,6 +32,29 @@ function cargoPackages() {
       url: p.repository ?? `https://crates.io/crates/${p.name}`,
       source: "cargo",
     }));
+
+const NATIVE_TARGETS = [
+  "aarch64-apple-darwin",
+  "x86_64-apple-darwin",
+  "x86_64-pc-windows-msvc",
+  "x86_64-unknown-linux-gnu",
+];
+
+// `cargo metadata` can't leave out dev and build dependencies (nor their features); `cargo tree` can.
+function nativePackages(meta) {
+  const shipped = new Set();
+  for (const target of NATIVE_TARGETS) {
+    const tree = cargo([
+      "tree", "--locked", "--manifest-path", join(root, "native/Cargo.toml"), "--workspace",
+      "--edges", "normal", "--target", target, "--prefix", "none", "--format", "{p}",
+    ]);
+    for (const line of tree.split("\n")) {
+      // "name v1.2.3", then "(proc-macro)", a path or "(*)".
+      const [name, version] = line.split(" ");
+      if (version) shipped.add(`${name}@${version.slice(1)}`);
+    }
+  }
+  return cargoPackages(meta).filter((p) => shipped.has(`${p.name}@${p.version}`));
 }
 
 function npmPackages() {
@@ -59,7 +86,8 @@ function npmPackages() {
   return [...seen.values()];
 }
 
-const font = (name, license, file) => ({ name, license, text: readFileSync(join(root, file), "utf8").trim() });
+const notice = (name, license, file) => ({ name, license, text: readFileSync(file, "utf8").trim() });
+const font = (name, license, file) => notice(name, license, join(root, file));
 
 const fonts = [
   font("Pretendard", "SIL Open Font License 1.1", "node_modules/pretendard/dist/LICENSE.txt"),
@@ -67,6 +95,23 @@ const fonts = [
   font("D2Coding", "SIL Open Font License 1.1", "src/assets/fonts/D2Coding-LICENSE.txt"),
 ];
 
-const packages = [...cargoPackages(), ...npmPackages()].sort((a, b) => a.name.localeCompare(b.name));
-writeFileSync(join(root, "src/assets/licenses.json"), JSON.stringify({ fonts, packages }, null, 1) + "\n");
-console.log(`licenses.json: ${fonts.length} fonts, ${packages.length} packages`);
+function write(file, data) {
+  writeFileSync(join(root, file), JSON.stringify(data, null, 1) + "\n");
+  console.log(`${file}: ${data.fonts.length} fonts, ${data.packages.length} packages`);
+}
+
+const byName = (a, b) => a.name.localeCompare(b.name);
+
+const tauri = cargoPackages(cargoMetadata("src-tauri/Cargo.toml"));
+write("src/assets/licenses.json", { fonts, packages: [...tauri, ...npmPackages()].sort(byName) });
+
+const native = cargoMetadata("native/Cargo.toml", "--locked");
+const iconCrate = native.packages.find((p) => p.name === "gpui-kit-assets");
+write("native/assets/licenses.json", {
+  fonts: [
+    font("Pretendard", "SIL Open Font License 1.1", "native/assets/fonts/Pretendard-LICENSE.txt"),
+    font("D2Coding", "SIL Open Font License 1.1", "native/assets/fonts/D2Coding-LICENSE.txt"),
+  ],
+  icons: [notice("Lucide", "ISC, MIT", join(dirname(iconCrate.manifest_path), "LICENSE-LUCIDE"))],
+  packages: nativePackages(native).sort(byName),
+});

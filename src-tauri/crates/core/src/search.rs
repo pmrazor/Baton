@@ -321,16 +321,25 @@ pub(crate) fn search(
 }
 
 pub async fn search_text(root: String, query: String, opts: SearchOptions) -> Result<SearchResult, FsError> {
+    let cancelled = next_search();
+    tokio::task::spawn_blocking(move || search(&root, &query, &opts, &cancelled))
+        .await
+        .map_err(|e| FsError::io(format!("작업 실행에 실패했어요: {e}")))?
+}
+
+/// Like [`search_text`], on the calling thread.
+pub fn search_text_blocking(root: &str, query: &str, opts: &SearchOptions) -> Result<SearchResult, FsError> {
+    search(root, query, opts, &next_search())
+}
+
+/// Stops the search that is running; the returned check says whether a later one has stopped this one.
+fn next_search() -> impl Fn() -> bool + Send {
     let seq = SEARCH_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
-    tokio::task::spawn_blocking(move || {
-        search(&root, &query, &opts, &|| SEARCH_SEQ.load(Ordering::SeqCst) != seq)
-    })
-    .await
-    .map_err(|e| FsError::io(format!("작업 실행에 실패했어요: {e}")))?
+    move || SEARCH_SEQ.load(Ordering::SeqCst) != seq
 }
 
 /// Walk `root` with the same ignore/hidden rules as [`search`] and return `/`-separated relative file paths.
-pub(crate) fn list_files_in(root: &str, limit: Option<usize>) -> Result<Vec<String>, FsError> {
+pub fn list_files_in(root: &str, limit: Option<usize>) -> Result<Vec<String>, FsError> {
     let canon = canonical_root(root)?;
     let max = limit.filter(|&n| n > 0).unwrap_or(DEFAULT_MAX_FILES);
 

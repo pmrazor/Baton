@@ -1,15 +1,31 @@
 //! Baton's native (GPUI) front end. See README.md.
 
+// No console window next to the app on Windows; debug builds keep it for their output.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod about;
 mod bench;
 mod chat_banners;
 mod chat_pane;
 mod chat_rows;
 mod chat_tool;
+mod code;
+mod code_diff;
+mod code_text;
+mod code_view;
 #[cfg(feature = "snapshot")]
 mod dev_script;
+mod file_tree;
+mod file_tree_rows;
+mod fuzzy;
+mod git_graph;
+mod git_model;
+mod git_panel;
 mod pending;
 mod pickers;
 mod question_form;
+mod quick_open;
+mod search_panel;
 mod shell;
 mod shell_demo;
 mod shell_frame;
@@ -31,6 +47,7 @@ mod terminal_panel;
 mod terminal_view;
 mod terminals;
 mod theme;
+mod update;
 mod viewer;
 
 fn main() {

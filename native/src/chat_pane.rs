@@ -25,6 +25,7 @@ use gpui_component::{
 use crate::{
     chat_banners::ChatBanners,
     chat_rows::{Row, difference, tasks_by_turn, turn_rows},
+    code::Doc,
     chat_tool::{Block, Details, Mark, details, duration_label, has_details, is_last_level, status_label},
     pending::PendingCards,
     pickers::ComposerPickers,
@@ -43,6 +44,11 @@ struct Markdown {
     /// How much of the item's text it holds.
     len: usize,
 }
+
+/// A changed file of a task was clicked.
+pub struct OpenDiff(pub Doc);
+
+impl EventEmitter<OpenDiff> for ChatPane {}
 
 pub struct ChatPane {
     store: Entity<Store>,
@@ -248,7 +254,10 @@ impl ChatPane {
             let (store, key, ids) = (self.store.clone(), self.key.clone(), ids.clone());
             let card = cx.new(|cx| TaskCard::new(store, key, ids, cx));
             let turn_key = turn.key.clone();
-            let resized = cx.subscribe(&card, move |this, _, CardEvent::Resized, cx| {
+            let resized = cx.subscribe(&card, move |this, _, event, cx| {
+                if let CardEvent::OpenDiff(doc) = event {
+                    return cx.emit(OpenDiff(doc.clone()));
+                }
                 let turn = this.turns.iter().position(|turn| turn.key == turn_key);
                 let row = turn.and_then(|turn| this.rows.iter().position(|&row| row == Row::Tasks(turn)));
                 if let Some(row) = row {

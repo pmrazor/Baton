@@ -88,7 +88,7 @@ Frontend `src/`:
 - `extensions/` — registry content: `index.json` + `<id>/extension.json` per extension (see `extensions/README.md`);
   `lang-*` grammar and `theme-*` color-theme extensions. `scripts/build-extension-index.mjs` regenerates the index with sha256.
 
-Native front end (in progress, not shipped): `native/` — GPUI app that will replace the Tauri UI; a separate cargo workspace (binary `baton-native`,
+Native front end (in progress; shipped only as the preview app "Baton Preview"): `native/` — GPUI app that will replace the Tauri UI; a separate cargo workspace (binary `baton-native`,
 own `Cargo.lock`, `baton-core` by path). Its data is apart from the shipping app's: identifier `app.baton.native`, chats in `.baton/native-sessions`,
 no legacy migration; set `BATON_NATIVE_HOME=<temp dir>` for every test run. Commands, numbers and dependency rules are in `native/README.md`.
 - `crates/bridge` (`baton-bridge`, no GPUI) — `Backend`: tokio runtime, events as a channel, async commands awaitable from any executor, `shutdown`.
@@ -107,15 +107,30 @@ no legacy migration; set `BATON_NATIVE_HOME=<temp dir>` for every test run. Comm
   `task_card.rs` = the tasks a lead handed out in a turn), `pending.rs` (permission/question cards, `question_form.rs` =
   port of `questionForm.ts`), `pickers.rs` (model/mode options, context usage), `team_picker.rs` (chat/agent mode and team menus, team file import), `chat_banners.rs`
   (usage limit → handoff, other work in the same folder, lines above the composer).
-- `src/shell.rs` — window; `shell_frame.rs` (`Frame`: tabs + user actions), `shell_tabs.rs` (pure tab/history logic), `shell_title.rs`/`shell_rail.rs`/`shell_strip.rs`
-  (cached views that redraw only when what they show changes), `shell_menu.rs`, `shell_saved.rs` (`shell.json`), `shell_demo.rs` (`--demo`), `theme.rs` (tokens from `styles.css`).
+- `src/code.rs` — `Code`: open files/diffs per folder, which one is in front of the chat, and the events (`CodeEvent`) between the side views, the editor and the window.
+  `code_view.rs` (the one editor/diff view; `code_text.rs` line ends/places/languages, `code_diff.rs` patches and gutter marks), `file_tree.rs` (+`file_tree_rows.rs`, pure rows/icons),
+  `git_panel.rs` (+`git_model.rs` pure groups/labels, `git_graph.rs` commit lanes), `search_panel.rs`, `quick_open.rs` (+`fuzzy.rs`); their file, search and Git commands are in `crates/bridge/src/work.rs` (`Work`).
+- `src/shell.rs` — window, side bar and splitters; `shell_frame.rs` (`Frame`: tabs, side bar state + user actions), `shell_tabs.rs` (pure tab/history logic), `shell_title.rs`/`shell_rail.rs`/`shell_strip.rs`
+  (cached views that redraw only when what they show changes), `shell_menu.rs`, `shell_saved.rs` (`shell.json`), `shell_demo.rs` (`--demo`), `theme.rs` (tokens from `styles.css`, bundled fonts).
+- Fonts: `native/assets/fonts/` (static Pretendard 400/500/600/700 = UI, D2Coding Regular = code and terminals, with their OFL texts), embedded and registered by
+  `theme::register_fonts` before the first window; no variable fonts (slow to shape).
+- `src/about.rs` — "Baton Preview 정보" dialog (version, repository, licence list from `native/assets/licenses.json`, parsed when it opens). Opened by the macOS app menu;
+  Windows/Linux have no general menu to open it from yet. `npm run licenses` writes that file too.
 - `src/terminal_view.rs` — one terminal: keys, IME, mouse, focus, blinking; `terminal_paint.rs` — its drawing (cells shaped one by one, box/block characters drawn by us).
+- `src/update.rs` — `Updates` (on `Frame`; `UpdateApi` trait, faked in `update_tests.rs`) and the card above the content: checks 5 s after start and every 6 h, asks before a restart
+  ends work. `crates/bridge/src/updater.rs` — `Updater`/`InstallKind` on `cargo-packager-updater` (own threads; endpoint: release `native-latest`); its test package in `crates/bridge/fixtures/` is signed with a throwaway key.
 - `src/viewer.rs`/`bench.rs` — `--session <file>` read-only viewer and `--bench*`. `src/dev_script.rs` (feature `snapshot`) — drives the window from a script and saves PNGs.
 - `.github/workflows/native-test-build.yml` — manual Windows/Linux builds as artifacts.
 
 Packaging: `packaging/arch/` — `PKGBUILD.in` (Arch/CachyOS `baton-bin`, repackages the release `.deb`; the `arch-pkgbuild` job in
 `.github/workflows/release.yml` fills version/sha256 and uploads `PKGBUILD` to the release) and a Korean `README.md`.
 Bundle targets (`src-tauri/tauri.conf.json`): app, dmg, nsis, deb, rpm, appimage.
+Baton Preview (native app; installs next to Baton): `cargo-packager` 0.11.8 configured in `native/Cargo.toml`
+(`[package.metadata.packager]`; app/dmg, nsis, deb/appimage), `native/build.rs` (Windows icon/version; GPUI embeds the manifest),
+`native/packaging/main.desktop` (`StartupWMClass` = the window's `app_id`), `packaging/arch/PKGBUILD-preview.in`.
+`.github/workflows/native-release.yml` (tags `native-v*`: draft pre-release; `scripts/native-collect.sh` names the files,
+`scripts/native-manifest.mjs` writes `latest.json`) and `native-latest.yml` (on publish: copies it to the `native-latest`
+release). A native release must never become "latest" (the Tauri updater reads `releases/latest`). Steps: `native/README.md` 배포.
 
 ## How a request flows
 1. UI action → `api.ts` wrapper → `invoke("cmd", args)` → wrapper in `src-tauri/src/commands/` → `baton_core` (`ops::` or a module) → hub/module logic.
@@ -137,7 +152,7 @@ New command checklist: plain fn in `baton-core` (takes `&Core` or the state it n
   - `cd native && cargo test --locked --workspace && cargo clippy --locked --workspace --all-targets` (when `native/` or `baton-core` changed)
   - `cd src-tauri && cargo test --locked --workspace && cargo clippy --locked --workspace` (one pre-existing `single_match` clippy warning is expected)
 - `npm run extensions:index` after editing `extensions/` (regenerates `extensions/index.json` with sha256).
-- `npm run licenses` after dependency changes (regenerates `src/assets/licenses.json`). CI runs typecheck, tests, build, `cargo test --locked --workspace`.
+- `npm run licenses` after dependency changes (regenerates `src/assets/licenses.json` and `native/assets/licenses.json`). CI runs typecheck, tests, build, `cargo test --locked --workspace`.
 
 ## Conventions
 - Open links only via `openExternal` (`src/openExternal.ts`), never `openUrl`/`window.open` directly.

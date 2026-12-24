@@ -22,10 +22,19 @@ use tokio::sync::RwLock;
 
 mod team;
 mod terminals;
+mod updater;
+mod work;
 
 pub use terminals::{LoginRequest, TermEvent, TerminalBackend};
+pub use updater::{Download, Downloading, InstallKind, RELEASES_URL, Release, Updater};
+pub use work::Work;
 
+pub use baton_core::files::{FileContent, FsEntry, FsError};
+pub use baton_core::git::{Branch, Commit, CommitFile, GitStatus, StatusFile};
+pub use baton_core::gitblame::BlameHunk;
+pub use baton_core::gitdiff::GitDiffTexts;
 pub use baton_core::orchestra::InboxItem;
+pub use baton_core::search::{FileMatches, LineMatch, SearchOptions, SearchResult};
 pub use baton_core::teams::Team;
 pub use baton_core::worktree::{ApplyOutcome, UnmergedPatch};
 pub use baton_core::hub::{AgentInfo, HubError, InstallInfo, Launch};
@@ -174,6 +183,11 @@ impl Backend {
     /// The terminals' commands and events.
     pub fn terminals(&self) -> TerminalBackend {
         TerminalBackend { core: self.core.clone(), handle: self.handle.clone(), events: self.terminal_events.clone() }
+    }
+
+    /// Files, search and Git.
+    pub fn work(&self) -> Work {
+        Work::new(self.handle.clone())
     }
 
     /// List configured agents without refreshing `PATH`.

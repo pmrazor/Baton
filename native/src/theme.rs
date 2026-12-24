@@ -1,7 +1,32 @@
-//! Baton's colour tokens (`src/styles.css`) applied to the gpui-component theme.
+//! Baton's colour tokens (`src/styles.css`) and bundled fonts applied to the gpui-component theme.
+
+use std::borrow::Cow;
 
 use gpui::{App, Hsla, Rgba, Window, px, rgb, rgba};
 use gpui_component::{ActiveTheme as _, Theme};
+
+/// The families of the bundled fonts, as named inside the files.
+const UI_FONT: &str = "Pretendard";
+const MONO_FONT: &str = "D2Coding";
+
+/// Static faces only: shaping a variable font is much slower. There is no bold or italic
+/// D2Coding; text that asks for one gets the regular face (or one the system slants or thickens).
+const FONTS: [&[u8]; 5] = [
+    include_bytes!("../assets/fonts/Pretendard-Regular.otf"),
+    include_bytes!("../assets/fonts/Pretendard-Medium.otf"),
+    include_bytes!("../assets/fonts/Pretendard-SemiBold.otf"),
+    include_bytes!("../assets/fonts/Pretendard-Bold.otf"),
+    include_bytes!("../assets/fonts/D2Coding-Regular.ttf"),
+];
+
+/// Makes the bundled fonts available, ahead of installed ones of the same name. Call before the
+/// first window opens. Characters they lack (emoji, ideographs) come from the system's fonts.
+pub fn register_fonts(cx: &App) {
+    if let Err(error) = cx.text_system().add_fonts(FONTS.map(Cow::Borrowed).into()) {
+        // The system's fonts are used instead.
+        eprintln!("글꼴을 불러올 수 없어요: {error:#}");
+    }
+}
 
 /// The tokens as they are in the CSS; `apply` maps the ones gpui-component has a name for.
 #[derive(Clone, Copy)]
@@ -118,11 +143,8 @@ pub fn apply(window: &mut Window, cx: &mut App) {
     Theme::update(cx, |theme| {
         let t = if theme.is_dark() { dark() } else { light() };
         let c = |color: Rgba| Hsla::from(color);
-        // The prototype bundles no fonts (Baton ships Pretendard). This is the closest installed
-        // font; the variable system font also makes shaping Korean text about twice as slow.
-        if cfg!(target_os = "macos") {
-            theme.font_family = "Apple SD Gothic Neo".into();
-        }
+        theme.font_family = UI_FONT.into();
+        theme.mono_font_family = MONO_FONT.into();
         theme.font_size = px(14.);
         theme.mono_font_size = px(12.5);
         theme.radius = px(8.);
@@ -161,6 +183,108 @@ pub fn apply(window: &mut Window, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{AppContext as _, Empty, TestAppContext};
+    use std::prelude::v1::test;
+
+    /// The few things a test needs to read from a TrueType or OpenType file.
+    struct Sfnt<'a>(&'a [u8]);
+
+    impl<'a> Sfnt<'a> {
+        fn u16(&self, at: usize) -> u16 {
+            u16::from_be_bytes([self.0[at], self.0[at + 1]])
+        }
+
+        fn u32(&self, at: usize) -> u32 {
+            u32::from(self.u16(at)) << 16 | u32::from(self.u16(at + 2))
+        }
+
+        fn table(&self, tag: &str) -> usize {
+            let record = (0..usize::from(self.u16(4))).map(|i| 12 + 16 * i).find(|&at| &self.0[at..at + 4] == tag.as_bytes());
+            self.u32(record.unwrap_or_else(|| panic!("no {tag} table")) + 8) as usize
+        }
+
+        /// A Windows English entry of the name table.
+        fn name(&self, id: u16) -> Option<String> {
+            let table = self.table("name");
+            let strings = table + usize::from(self.u16(table + 4));
+            let mut records = (0..usize::from(self.u16(table + 2))).map(|i| table + 6 + 12 * i);
+            let at = records.find(|&at| [0, 4, 6].map(|field| self.u16(at + field)) == [3, 0x409, id])?;
+            let (length, start) = (usize::from(self.u16(at + 8)), strings + usize::from(self.u16(at + 10)));
+            let units: Vec<u16> = (0..length / 2).map(|i| self.u16(start + 2 * i)).collect();
+            Some(String::from_utf16_lossy(&units))
+        }
+
+        /// The family that systems group the faces by.
+        fn family(&self) -> String {
+            self.name(16).or_else(|| self.name(1)).expect("a family name")
+        }
+
+        fn weight(&self) -> u16 {
+            self.u16(self.table("OS/2") + 4)
+        }
+
+        fn glyph(&self, c: char) -> u16 {
+            let (cmap, code) = (self.table("cmap"), c as u16);
+            let mut subtables = (0..usize::from(self.u16(cmap + 2))).map(|i| cmap + self.u32(cmap + 8 + 8 * i) as usize);
+            let at = subtables.find(|&at| self.u16(at) == 4).expect("a cmap of format 4");
+            let segments = usize::from(self.u16(at + 6)) / 2;
+            let (ends, starts) = (at + 14, at + 16 + 2 * segments);
+            let (deltas, offsets) = (starts + 2 * segments, starts + 4 * segments);
+            let Some(i) = (0..segments).find(|i| self.u16(ends + 2 * i) >= code) else { return 0 };
+            let (start, delta, offset) = (self.u16(starts + 2 * i), self.u16(deltas + 2 * i), self.u16(offsets + 2 * i));
+            match offset {
+                _ if code < start => 0,
+                0 => code.wrapping_add(delta),
+                _ => match self.u16(offsets + 2 * i + usize::from(offset) + 2 * usize::from(code - start)) {
+                    0 => 0,
+                    glyph => glyph.wrapping_add(delta),
+                },
+            }
+        }
+
+        fn advance(&self, c: char) -> u16 {
+            let glyph = self.glyph(c);
+            assert_ne!(glyph, 0, "no glyph for {c}");
+            let count = self.u16(self.table("hhea") + 34);
+            self.u16(self.table("hmtx") + 4 * usize::from(glyph.min(count - 1)))
+        }
+    }
+
+    #[test]
+    fn bundled_fonts_have_the_families_and_weights_asked_for() {
+        let faces = FONTS.map(|bytes| {
+            assert!(!bytes.is_empty());
+            (Sfnt(bytes).family(), Sfnt(bytes).weight())
+        });
+        let expected = [(UI_FONT, 400), (UI_FONT, 500), (UI_FONT, 600), (UI_FONT, 700), (MONO_FONT, 400)];
+        assert_eq!(faces, expected.map(|(family, weight)| (family.to_owned(), weight)));
+    }
+
+    /// A terminal gives Hangul two cells; a font of another proportion would leave gaps or overlap.
+    #[test]
+    fn hangul_is_two_cells_of_the_mono_font() {
+        let mono = Sfnt(FONTS[4]);
+        let cell = mono.advance('0');
+        assert!(['M', 'i', ' ', '~'].into_iter().all(|c| mono.advance(c) == cell));
+        assert!(['가', '한', '힣', 'ㄱ', 'ㅎ', '漢'].into_iter().all(|c| mono.advance(c) == 2 * cell));
+    }
+
+    #[gpui::test]
+    fn the_theme_uses_the_bundled_fonts(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            register_fonts(cx);
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            apply(window, cx);
+            gpui_component::Root::new(cx.new(|_| Empty), window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(cx.theme().font_family, UI_FONT);
+            assert_eq!(cx.theme().mono_font_family, MONO_FONT);
+        });
+    }
 
     #[test]
     fn terminal_colours_match_the_tauri_app() {

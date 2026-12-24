@@ -40,6 +40,11 @@ sudo pacman -R baton-bin
 설정과 대화 기록은 홈 폴더(`~/.config/app.baton.desktop` 등)와 각 작업 폴더의 `.baton/`에 남아요.
 필요 없으면 직접 지워 주세요.
 
+## Baton Preview (네이티브 미리 보기)
+
+네이티브 앱은 `baton-preview-bin` 패키지예요. `baton-bin`과 나란히 설치돼요. [릴리스 목록](https://github.com/pmrazor/Baton/releases)의
+`native-v*` 릴리스에서 `PKGBUILD`를 받아 위와 같은 방법(`makepkg -si`)으로 설치해요. 템플릿은 `PKGBUILD-preview.in`이에요.
+
 ## Fedora
 
 Fedora에서는 릴리스의 `.rpm`을 내려받아 `sudo dnf install ./Baton-*.x86_64.rpm`으로 설치해요.

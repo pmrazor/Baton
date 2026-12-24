@@ -1,9 +1,9 @@
 [package]
 name = "baton-native"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 publish = false
-description = "GPUI prototype of the Baton chat and editor, for the UI migration decision"
+description = "One workspace for all your coding agents"
 
 # Its own workspace; the backend comes from src-tauri as a path dependency.
 [workspace]
@@ -39,6 +39,61 @@ gpui-kit-assets = "=0.13.0"
 libc = "=0.2.191"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.157"
+similar = "=2.7.0"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "=0.1.31"
 
 [dev-dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.16", features = ["test-support"] }
+
+# `cargo packager` (0.11.8) builds "Baton Preview" from this; see README.md (배포). It is here and not in a
+# Packager.toml so that the version comes from `[package]`. Paths are relative to this folder.
+[package.metadata.packager]
+productName = "Baton Preview"
+identifier = "app.baton.native"
+publisher = "pmrazor"
+authors = ["pmrazor"]
+homepage = "https://github.com/pmrazor/Baton"
+category = "DeveloperTool"
+longDescription = "Preview of the native Baton app. It installs next to Baton and keeps its own data."
+icons = [
+    "../src-tauri/icons/32x32.png",
+    "../src-tauri/icons/128x128.png",
+    "../src-tauri/icons/128x128@2x.png",
+    "../src-tauri/icons/icon.png",
+    "../src-tauri/icons/icon.icns",
+    "../src-tauri/icons/icon.ico",
+]
+
+[package.metadata.packager.macos]
+signingIdentity = "-" # ad-hoc: no Apple developer certificate
+minimumSystemVersion = "11.0"
+
+[package.metadata.packager.nsis]
+installMode = "currentUser" # no administrator rights
+languages = ["English", "Korean"]
+installerIcon = "../src-tauri/icons/icon.ico"
+
+[package.metadata.packager.deb]
+packageName = "baton-preview"
+section = "devel"
+desktopTemplate = "packaging/main.desktop" # the AppImage uses it too
+# libfontconfig, freetype, xkbcommon and xcb are linked; Wayland, EGL and Vulkan are loaded at run time;
+# folder dialogs go through the desktop portal. glibc 2.35 is Ubuntu 22.04, where releases are built.
+depends = [
+    "libc6 (>= 2.35)",
+    "libgcc-s1",
+    "libstdc++6",
+    "libfontconfig1",
+    "libfreetype6",
+    "libxkbcommon0",
+    "libxkbcommon-x11-0",
+    "libxcb1",
+    "libwayland-client0",
+    "libwayland-egl1",
+    "libegl1",
+    "libvulkan1",
+    "mesa-vulkan-drivers | vulkan-icd",
+    "xdg-desktop-portal",
+]

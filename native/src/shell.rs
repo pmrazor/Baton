@@ -1,11 +1,11 @@
-//! The window: title bar, left bar, conversation tabs and the active conversation.
+//! The window: title bar, left bar, side bar, tabs, and the active conversation or document.
 //!
 //! [`Frame`] holds what the parts share. The parts are cached views that redraw on their own, so
 //! streamed text only redraws the conversation.
 
 use std::{cell::Cell, collections::HashMap, process::exit, rc::Rc};
 
-use baton_bridge::{Backend, LoginRequest};
+use baton_bridge::{Backend, LoginRequest, Updater};
 use baton_model::{AgentInfo, AuthPrompt, DEFAULT_PROFILE, installed_agents};
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -18,9 +18,14 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use crate::{
-    chat_pane::ChatPane,
+    chat_pane::{ChatPane, OpenDiff},
+    code::{Code, CodeEvent, Doc},
+    code_view::CodeView,
+    file_tree::FileTree,
+    git_panel::GitPanel,
+    search_panel::SearchPanel,
     shell_demo,
-    shell_frame::{Frame, Problem},
+    shell_frame::{FocusSide, Frame, Problem, SIDE_MAX, SIDE_MIN, SIDE_WIDTH, SideView},
     shell_menu::{self, ShellAssets},
     shell_rail::{self, Rail},
     shell_saved::{self, Writer},
@@ -30,7 +35,24 @@ use crate::{
     terminal_panel::{CONTENT_MIN, DEFAULT_HEIGHT, GAP, HEAD_HEIGHT, MIN_HEIGHT, TerminalPanel, clamp_height},
     terminals::TerminalsEvent,
     theme::{self, tokens},
+    update,
 };
+
+/// What the content card keeps when the side bar gets wide.
+const CONTENT_MIN_WIDTH: Pixels = px(360.);
+
+/// The width shown for the wanted one, in a row of the side bar and the content this wide.
+fn clamp_side(wanted: Pixels, row: Pixels) -> Pixels {
+    wanted.min(row - CONTENT_MIN_WIDTH - GAP).clamp(SIDE_MIN, SIDE_MAX)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Splitter {
+    /// Above the bottom panel.
+    Panel,
+    /// Right of the side bar.
+    Side,
+}
 
 /// What the content card shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,6 +64,8 @@ enum Content {
     /// Holds the agent's name.
     Connecting(SharedString),
     Chat(String),
+    /// The document in front, in the one [`CodeView`].
+    Doc(Doc),
     NoChat,
 }
 
@@ -52,21 +76,42 @@ struct Shell {
     strip: Entity<TabStrip>,
     panel: Entity<TerminalPanel>,
     panel_open: bool,
-    /// While the splitter is dragged: the panel's height plus the pointer's place from the top.
-    resizing: Option<Pixels>,
-    /// Where the two cards were last drawn.
+    code: Entity<CodeView>,
+    files: Entity<FileTree>,
+    search: Entity<SearchPanel>,
+    git: Entity<GitPanel>,
+    side: Option<SideView>,
+    /// While a splitter is dragged: the panel's height plus the pointer's place from the top, or
+    /// the side bar's width less the pointer's place from the left.
+    resizing: Option<(Splitter, Pixels)>,
+    /// Where the content and the panel below it were last drawn.
     column: Rc<Cell<Bounds<Pixels>>>,
+    /// Where the side bar and that column were last drawn.
+    row: Rc<Cell<Bounds<Pixels>>>,
     /// One per tab shown so far, so that going back to it is instant.
     panes: HashMap<String, Entity<ChatPane>>,
     content: Content,
     auth: Option<(AuthPrompt, DialogId)>,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 9],
 }
 
 impl Shell {
     fn new(frame: Entity<Frame>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let terminals = frame.read(cx).terminals.clone();
+        let code = frame.read(cx).code.clone();
+        let updates = frame.read(cx).updates.clone();
+        let closing = frame.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            closing.upgrade().is_none_or(|frame| shell_menu::may_discard(&frame, None, window, cx, |cx| cx.quit()))
+        });
         let subscriptions = [
+            cx.subscribe_in(&code, window, Self::on_code),
+            cx.subscribe_in(&frame, window, |this, _, FocusSide(view), window, cx| this.focus_side(*view, window, cx)),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.frame.update(cx, Frame::disk_changed);
+                }
+            }),
             cx.subscribe_in(&terminals, window, |this, _, event, window, cx| {
                 let TerminalsEvent::LoginEnded { tab, code, .. } = event;
                 if *code == 0 {
@@ -80,6 +125,8 @@ impl Shell {
             cx.subscribe_in(&frame, window, |_, _, Problem(message), window, cx| {
                 window.push_notification(Notification::error(message.clone()), cx);
             }),
+            cx.observe(&updates, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&updates, window, |this, _, event, window, cx| update::on_event(&this.frame, event, window, cx)),
             cx.observe_window_bounds(window, |this, window, cx| {
                 let bounds = window.window_bounds();
                 this.frame.update(cx, |frame, cx| frame.window_moved(bounds, cx));
@@ -91,8 +138,14 @@ impl Shell {
             strip: cx.new(|cx| TabStrip::new(frame.clone(), cx)),
             panel: cx.new(|cx| TerminalPanel::new(frame.clone(), cx)),
             panel_open: frame.read(cx).panel_open,
+            code: cx.new(|cx| CodeView::new(code.clone(), window, cx)),
+            files: cx.new(|cx| FileTree::new(code.clone(), window, cx)),
+            search: cx.new(|cx| SearchPanel::new(code.clone(), window, cx)),
+            git: cx.new(|cx| GitPanel::new(code, window, cx)),
+            side: frame.read(cx).side,
             resizing: None,
             column: Rc::default(),
+            row: Rc::default(),
             frame,
             panes: HashMap::new(),
             content: Content::Starting,
@@ -101,6 +154,20 @@ impl Shell {
         };
         this.refresh(window, cx);
         this
+    }
+
+    fn on_code(&mut self, code: &Entity<Code>, event: &CodeEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            CodeEvent::Problem(message) => window.push_notification(Notification::error(message.clone()), cx),
+            CodeEvent::RevealInTree { .. } => self.frame.update(cx, |frame, cx| frame.reveal_side(SideView::Files, cx)),
+            CodeEvent::Moved { .. } => {
+                // The same document under its new path: the focus stays where it is.
+                if let (Content::Doc(shown), Some(front)) = (&mut self.content, code.read(cx).front()) {
+                    shown.clone_from(front);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -112,6 +179,8 @@ impl Shell {
             Content::NoAgent
         } else if state.workspace.is_none() {
             if state.agents.is_empty() { Content::Starting } else { Content::NoFolder }
+        } else if let Some(doc) = frame.code.read(cx).front() {
+            Content::Doc(doc.clone())
         } else if let Some(agent) = &store.connecting {
             Content::Connecting(agent_name(agent).into())
         } else {
@@ -127,7 +196,7 @@ impl Shell {
             (title, agent, prompt)
         });
         let store = frame.store.clone();
-        let panel_open = frame.panel_open;
+        let (panel_open, side) = (frame.panel_open, frame.side);
 
         // A conversation that got a new key keeps its pane, and with it the text being typed.
         for old in self.panes.keys().cloned().collect::<Vec<_>>() {
@@ -145,6 +214,12 @@ impl Shell {
             && !self.panes.contains_key(key)
         {
             let pane = cx.new(|cx| ChatPane::new(store.clone(), key.clone(), window, cx));
+            // Ends with the pane.
+            cx.subscribe(&pane, |this, _, OpenDiff(doc), cx| {
+                let code = this.frame.read(cx).code.clone();
+                code.update(cx, |code, cx| code.open(doc.clone(), None, cx));
+            })
+            .detach();
             self.panes.insert(key.clone(), pane);
         }
         let moved = content != self.content;
@@ -156,27 +231,50 @@ impl Shell {
                 if panel_open {
                     self.focus_panel(window, cx);
                 } else {
-                    self.focus_composer(window, cx);
+                    self.focus_content(window, cx);
+                }
+            }
+            cx.notify();
+        }
+        if side != self.side {
+            self.side = side;
+            self.resizing = None;
+            if !moved {
+                match side {
+                    Some(view) => self.focus_side(view, window, cx),
+                    None => self.focus_content(window, cx),
                 }
             }
             cx.notify();
         }
         if moved {
             self.content = content;
-            // Typing goes to the conversation that was just opened.
-            self.focus_composer(window, cx);
+            // Typing goes to the conversation or document that was just opened.
+            self.focus_content(window, cx);
             cx.notify();
         }
         self.show_auth(auth, store, window, cx);
     }
 
-    fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Content::Chat(key) = &self.content
+    fn focus_content(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Content::Doc(_) = &self.content {
+            let code = self.code.clone();
+            window.defer(cx, move |window, cx| code.update(cx, |code, cx| code.focus(window, cx)));
+        } else if let Content::Chat(key) = &self.content
             && let Some(pane) = self.panes.get(key)
         {
             let focus = pane.focus_handle(cx);
             window.defer(cx, move |window, cx| focus.focus(window, cx));
         }
+    }
+
+    fn focus_side(&self, view: SideView, window: &mut Window, cx: &mut Context<Self>) {
+        let (files, search, git) = (self.files.clone(), self.search.clone(), self.git.clone());
+        window.defer(cx, move |window, cx| match view {
+            SideView::Files => files.update(cx, |files, cx| files.focus(window, cx)),
+            SideView::Search => search.update(cx, |search, cx| search.focus(window, cx)),
+            SideView::Git => git.update(cx, |git, cx| git.focus(window, cx)),
+        });
     }
 
     fn focus_panel(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -232,27 +330,46 @@ impl Shell {
         });
     }
 
-    fn grab_splitter(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn grab_splitter(&mut self, splitter: Splitter, event: &MouseDownEvent, cx: &mut Context<Self>) {
         cx.stop_propagation();
-        let wanted = self.frame.read(cx).panel_height;
-        if event.click_count == 2 {
-            self.resizing = None;
-            self.frame.update(cx, |frame, cx| frame.set_panel_height(DEFAULT_HEIGHT, cx));
-        } else {
-            self.resizing = Some(clamp_height(wanted, self.column.get().size.height) + event.position.y);
+        let frame = self.frame.read(cx);
+        let (height, width) = (frame.panel_height, frame.side_width);
+        self.resizing = match splitter {
+            _ if event.click_count == 2 => {
+                self.frame.update(cx, |frame, cx| match splitter {
+                    Splitter::Panel => frame.set_panel_height(DEFAULT_HEIGHT, cx),
+                    Splitter::Side => frame.set_side_width(SIDE_WIDTH, cx),
+                });
+                None
+            }
+            Splitter::Panel => Some(clamp_height(height, self.column.get().size.height) + event.position.y),
+            Splitter::Side => Some(clamp_side(width, self.row.get().size.width) - event.position.x),
         }
+        .map(|grab| (splitter, grab));
         cx.notify();
     }
 
     fn drag_splitter(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some(grab) = self.resizing else { return };
+        let Some((splitter, grab)) = self.resizing else { return };
         if event.pressed_button != Some(MouseButton::Left) {
             return self.drop_splitter(cx);
         }
-        let height = clamp_height(grab - event.position.y, self.column.get().size.height);
-        if height != self.frame.read(cx).panel_height {
-            self.frame.update(cx, |frame, cx| frame.set_panel_height(height, cx));
-            cx.notify();
+        let frame = self.frame.read(cx);
+        match splitter {
+            Splitter::Panel => {
+                let height = clamp_height(grab - event.position.y, self.column.get().size.height);
+                if height != frame.panel_height {
+                    self.frame.update(cx, |frame, cx| frame.set_panel_height(height, cx));
+                    cx.notify();
+                }
+            }
+            Splitter::Side => {
+                let width = clamp_side(grab + event.position.x, self.row.get().size.width);
+                if width != frame.side_width {
+                    self.frame.update(cx, |frame, cx| frame.set_side_width(width, cx));
+                    cx.notify();
+                }
+            }
         }
     }
 
@@ -274,7 +391,7 @@ impl Shell {
             .h(px(6.))
             .occlude()
             .cursor_row_resize()
-            .on_mouse_down(MouseButton::Left, cx.listener(Self::grab_splitter));
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, event, _, cx| this.grab_splitter(Splitter::Panel, event, cx)));
         let mut head = StyleRefinement::default().flex_none();
         (head.size.width, head.size.height) = (Some(relative(1.).into()), Some(HEAD_HEIGHT.into()));
         // Flexbox keeps the wanted height within what the conversation leaves.
@@ -294,15 +411,52 @@ impl Shell {
             .child(splitter)
     }
 
-    /// Measures the column and follows the splitter. Not a GPUI drag, which would redraw every view.
-    fn splitter_tracker(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (column, shell, resizing) = (self.column.clone(), cx.entity(), self.resizing.is_some());
+    /// The side bar's card with the splitter over the gap right of it.
+    fn side_card(&self, view: SideView, card: Div, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let splitter = div()
+            .id("side-splitter")
+            .debug_selector(|| "side-splitter".into())
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .right(-GAP / 2. - px(3.))
+            .w(px(6.))
+            .occlude()
+            .cursor_col_resize()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, event, _, cx| this.grab_splitter(Splitter::Side, event, cx)));
+        let shown: AnyView = match view {
+            SideView::Files => self.files.clone().into(),
+            SideView::Search => self.search.clone().into(),
+            SideView::Git => self.git.clone().into(),
+        };
+        // Flexbox keeps the wanted width within what the content leaves.
+        div()
+            .debug_selector(|| "side-bar".into())
+            .relative()
+            .flex()
+            .flex_col()
+            .h_full()
+            .w(self.frame.read(cx).side_width)
+            .min_w(SIDE_MIN)
+            .child(card.flex_1().min_h_0().child(shown.cached(StyleRefinement::default().size_full())))
+            .child(splitter)
+    }
+
+    /// Measures the area a splitter divides and follows the splitter. Not a GPUI drag, which would
+    /// redraw every view.
+    fn splitter_tracker(&self, splitter: Splitter, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (area, cursor) = match splitter {
+            Splitter::Panel => (self.column.clone(), CursorStyle::ResizeRow),
+            Splitter::Side => (self.row.clone(), CursorStyle::ResizeColumn),
+        };
+        let (shell, resizing) = (cx.entity(), self.resizing.is_some_and(|(dragged, _)| dragged == splitter));
         canvas(
-            move |bounds, _, _| column.set(bounds),
+            move |bounds, _, _| area.set(bounds),
             move |_, _, window, _| {
-                if resizing {
-                    window.set_window_cursor_style(CursorStyle::ResizeRow);
+                if !resizing {
+                    return;
                 }
+                window.set_window_cursor_style(cursor);
                 let moved = shell.clone();
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture {
@@ -365,6 +519,7 @@ impl Shell {
                 Some(pane) => pane.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
                 None => div().into_any_element(),
             },
+            Content::Doc(_) => self.code.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
             Content::NoChat => middle()
                 .gap(px(12.))
                 .child(div().text_color(muted).child("열린 대화가 없어요."))
@@ -493,6 +648,7 @@ impl Render for Shell {
         let full = Length::from(relative(1.));
         let card = || div().flex().flex_col().border_1().border_color(t.border).rounded(px(10.)).overflow_hidden();
         let panel = !blocked && self.panel_open;
+        let side = self.side.filter(|_| !blocked);
         div()
             .flex()
             .flex_col()
@@ -512,21 +668,35 @@ impl Render for Shell {
                     .child(
                         div()
                             .flex()
-                            .flex_col()
                             .flex_1()
                             .min_w_0()
                             .relative()
                             .gap(GAP)
+                            .children(side.map(|view| self.side_card(view, card(), cx)))
                             .child(
-                                card()
+                                div()
+                                    .debug_selector(|| "content".into())
+                                    .flex()
+                                    .flex_col()
                                     .flex_1()
-                                    .min_h(if panel { CONTENT_MIN } else { px(0.) })
-                                    .when(!blocked, |d| {
-                                        d.child(self.strip.clone().cached(part(full, shell_strip::HEIGHT.into())))
-                                    })
-                                    .child(div().flex_1().min_h_0().child(self.content(cx))),
+                                    .min_w(if side.is_some() { CONTENT_MIN_WIDTH } else { px(0.) })
+                                    .relative()
+                                    .gap(GAP)
+                                    .children(update::card(&self.frame, cx))
+                                    .child(
+                                        card()
+                                            .flex_1()
+                                            .min_h(if panel { CONTENT_MIN } else { px(0.) })
+                                            .when(!blocked, |d| {
+                                                d.child(self.strip.clone().cached(part(full, shell_strip::HEIGHT.into())))
+                                            })
+                                            .child(div().flex_1().min_h_0().child(self.content(cx))),
+                                    )
+                                    .when(panel, |d| {
+                                        d.child(self.lower_card(card(), cx)).child(self.splitter_tracker(Splitter::Panel, cx))
+                                    }),
                             )
-                            .when(panel, |d| d.child(self.lower_card(card(), cx)).child(self.splitter_tracker(cx))),
+                            .when(side.is_some(), |d| d.child(self.splitter_tracker(Splitter::Side, cx))),
                     ),
             )
     }
@@ -537,11 +707,13 @@ fn window_options(saved: Option<WindowBounds>, cx: &App) -> WindowOptions {
         window_bounds: Some(shell_saved::window_bounds(saved, cx)),
         window_min_size: Some(shell_saved::MIN_SIZE),
         titlebar: Some(TitlebarOptions {
-            title: Some("Baton Native".into()),
+            title: Some("Baton Preview".into()),
             appears_transparent: true,
             traffic_light_position: Some(TRAFFIC_LIGHTS),
         }),
         window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client),
+        // Wayland app id / X11 WM_CLASS: the .desktop file's StartupWMClass (packaging/main.desktop).
+        app_id: Some(baton_bridge::NATIVE_IDENTIFIER.into()),
         ..TitleBar::window_options()
     }
 }
@@ -568,7 +740,9 @@ pub fn run() {
     };
     gpui_platform::application().with_assets(ShellAssets).run(move |cx: &mut App| {
         gpui_component::init(cx);
+        theme::register_fonts(cx);
         let terminals = backend.as_ref().map(|(backend, _)| backend.terminals());
+        let work = backend.as_ref().map(|(backend, _)| backend.work()).unwrap_or_default();
         let store = cx.new(|cx| match backend {
             Some((backend, events)) => Store::new(backend, events, cx),
             None => shell_demo::store(demo.flatten().as_deref()),
@@ -577,17 +751,15 @@ pub fn run() {
         let options = window_options(saved.window, cx);
         let frame = cx.new(|cx| Frame::new(store.clone(), saved, writer, cx));
         shell_menu::install(&frame, cx);
+        frame.read(cx).code.clone().update(cx, |code, _| code.work = work);
         if let Some(backend) = terminals {
             frame.read(cx).terminals.clone().update(cx, |terminals, cx| terminals.connect(backend, cx));
+            let updater = Rc::new(Updater::new(env!("CARGO_PKG_VERSION")));
+            frame.read(cx).updates.clone().update(cx, |updates, cx| updates.connect(updater, cx));
         }
 
         let quitting = frame.clone();
-        cx.on_app_quit(move |cx| {
-            let saved = quitting.update(cx, |frame, cx| frame.flush(cx));
-            store.update(cx, |store, _| store.shutdown());
-            saved
-        })
-        .detach();
+        cx.on_app_quit(move |cx| quitting.update(cx, Frame::shutdown)).detach();
         cx.on_window_closed(|cx, _| cx.quit()).detach();
         #[cfg(feature = "snapshot")]
         let scripted = frame.clone();
@@ -604,10 +776,17 @@ pub fn run() {
     });
 }
 
+/// The whole window's content, for tests of its parts.
+#[cfg(test)]
+pub fn test_view(frame: Entity<Frame>, window: &mut Window, cx: &mut App) -> AnyView {
+    cx.new(|cx| Shell::new(frame, window, cx)).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
+        code::tests::TempFolder,
         shell_demo::{chunk, sample},
         shell_frame::Frame,
         shell_saved::Saved,
@@ -719,6 +898,175 @@ mod tests {
         assert!(app.store.read_with(cx, |store, _| store.state.session("claude:4").is_some()));
     }
 
+    impl Opened {
+        fn code(&self, cx: &mut VisualTestContext) -> Entity<Code> {
+            self.frame.read_with(cx, |frame, _| frame.code.clone())
+        }
+
+        fn open_file(&self, path: &str, cx: &mut VisualTestContext) {
+            self.code(cx).update(cx, |code, cx| code.open(Doc::file(path), None, cx));
+            cx.run_until_parked();
+        }
+
+        fn content(&self, cx: &mut VisualTestContext) -> Content {
+            self.shell.read_with(cx, |shell, _| shell.content.clone())
+        }
+    }
+
+    /// The sample with its folder's conversations in a folder that exists.
+    fn sample_in(folder: &TempFolder) -> AppState {
+        let mut state = sample();
+        let old = state.workspace.replace(folder.path().to_owned()).unwrap();
+        state.workspaces.iter_mut().filter(|path| **path == old).for_each(|path| *path = folder.path().to_owned());
+        state.sessions.iter_mut().filter(|s| s.cwd == old).for_each(|s| s.cwd = folder.path().to_owned());
+        state
+    }
+
+    fn command(keys: &str) -> String {
+        format!("{}-{keys}", if cfg!(target_os = "macos") { "cmd" } else { "ctrl" })
+    }
+
+    #[gpui::test]
+    fn a_changed_file_of_a_task_opens_as_a_tab(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("shell-task-diff", &[("a.rs", "fn a() {}\n")]);
+        let (app, cx) = open(sample_in(&folder), cx);
+        let doc = Doc::commit("a.rs", "abc", None);
+        let pane = app.shell.read_with(cx, |shell, _| shell.panes["codex:2"].clone());
+        pane.update(cx, |_, cx| cx.emit(OpenDiff(doc.clone())));
+        cx.run_until_parked();
+        assert_eq!(app.content(cx), Content::Doc(doc));
+    }
+
+    #[gpui::test]
+    fn the_shortcut_of_a_shown_view_goes_back_to_it(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("shell-side-focus", &[("a.rs", "fn a() {}\n")]);
+        let (app, cx) = open(sample_in(&folder), cx);
+        let keys = command("shift-f");
+        cx.simulate_keystrokes(&keys);
+        cx.run_until_parked();
+        let search = cx.update(|window, cx| window.focused(cx)).unwrap();
+        app.open_file("a.rs", cx);
+        app.shell.update_in(cx, |shell, window, cx| shell.focus_content(window, cx));
+        cx.run_until_parked();
+        assert_ne!(cx.update(|window, cx| window.focused(cx)), Some(search.clone()));
+        cx.simulate_keystrokes(&keys);
+        cx.run_until_parked();
+        assert_eq!(app.shell.read_with(cx, |shell, _| shell.side), Some(SideView::Search));
+        assert_eq!(cx.update(|window, cx| window.focused(cx)), Some(search));
+    }
+
+    #[gpui::test]
+    fn a_document_covers_the_conversation_until_its_tab_is_clicked(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("shell-docs", &[("a.rs", "fn a() {}\n"), ("b.rs", "fn b() {}\n")]);
+        let (app, cx) = open(sample_in(&folder), cx);
+        let chat = Content::Chat("codex:2".into());
+        assert_eq!(app.content(cx), chat);
+        app.open_file("a.rs", cx);
+        app.open_file("b.rs", cx);
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("b.rs")));
+        let strip = app.shell.read_with(cx, |shell, _| shell.strip.clone());
+        assert_eq!(strip.read_with(cx, |strip, _| strip.active()), ["doc-b.rs"]);
+
+        app.click("tab-codex:2", MouseButton::Left, cx);
+        assert_eq!(app.content(cx), chat);
+        assert_eq!(strip.read_with(cx, |strip, _| strip.active()), ["tab-codex:2"]);
+        app.click("doc-a.rs", MouseButton::Left, cx);
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
+        app.click("doc-b.rs", MouseButton::Middle, cx);
+        assert_eq!(app.code(cx).read_with(cx, |code, _| code.docs().len()), 1);
+
+        cx.simulate_keystrokes(&command("w"));
+        cx.run_until_parked();
+        assert_eq!((app.content(cx), app.tabs(cx)), (chat, vec!["codex:2".to_owned()]));
+        cx.simulate_keystrokes(&command("w"));
+        cx.run_until_parked();
+        assert!(app.tabs(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn the_side_bar_toggles_and_keeps_its_width(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("shell-side", &[("a.rs", "")]);
+        let (app, cx) = open(sample_in(&folder), cx);
+        cx.simulate_resize(size(px(1000.), px(700.)));
+        let side = |cx: &mut VisualTestContext| app.frame.read_with(cx, |frame, _| frame.side);
+        assert!(cx.debug_bounds("side-bar").is_none());
+        app.click("side-search", MouseButton::Left, cx);
+        assert_eq!(side(cx), Some(SideView::Search));
+        app.click("side-search", MouseButton::Left, cx);
+        assert_eq!(side(cx), None);
+        cx.simulate_keystrokes(&command("b"));
+        assert_eq!(side(cx), Some(SideView::Search), "the last one comes back");
+        cx.simulate_keystrokes(&command("shift-e"));
+        cx.run_until_parked();
+        assert_eq!(side(cx), Some(SideView::Files));
+
+        let width = |cx: &mut VisualTestContext| cx.debug_bounds("side-bar").unwrap().size.width;
+        assert_eq!(width(cx), SIDE_WIDTH);
+        let drag = |by: f32, cx: &mut VisualTestContext| {
+            let from = cx.debug_bounds("side-splitter").unwrap().center();
+            let to = point(from.x + px(by), from.y);
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+            cx.run_until_parked();
+            cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+            cx.run_until_parked();
+        };
+        drag(40., cx);
+        assert_eq!(width(cx), px(300.));
+        drag(-1000., cx);
+        assert_eq!(width(cx), SIDE_MIN);
+        drag(1000., cx);
+        assert_eq!(width(cx), SIDE_MAX);
+        // Only what is shown gives way to a narrower window.
+        cx.simulate_resize(size(px(860.), px(700.)));
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("content").unwrap().size.width, CONTENT_MIN_WIDTH);
+        assert!(width(cx) < SIDE_MAX);
+        let saved = app.frame.read_with(cx, |frame, _| frame.saved()["side"].clone());
+        assert_eq!(saved, serde_json::json!({ "view": "files", "last": "files", "width": 480.0 }));
+    }
+
+    #[gpui::test]
+    fn the_disk_is_read_again_when_an_agent_stops(cx: &mut TestAppContext) {
+        let (app, cx) = open(sample(), cx);
+        let changed = Rc::new(Cell::new(0));
+        let (code, count) = (app.code(cx), changed.clone());
+        let _subscription = cx.update(|_, cx| {
+            cx.subscribe(&code, move |_, event: &CodeEvent, _| {
+                if matches!(event, CodeEvent::DiskChanged { folder } if folder == "/예시/baton") {
+                    count.set(count.get() + 1);
+                }
+            })
+        });
+        app.apply(Action::Busy { key: "claude:4".into(), busy: true }, cx);
+        let before = changed.get();
+        app.apply(Action::Busy { key: "codex:2".into(), busy: false }, cx);
+        assert_eq!(changed.get(), before + 1);
+    }
+
+    #[gpui::test]
+    fn closing_the_window_with_unsaved_files_asks_first(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("shell-unsaved", &[("a.rs", "")]);
+        let (app, cx) = open(sample_in(&folder), cx);
+        let closes = |cx: &mut VisualTestContext| {
+            let closes = cx.simulate_close();
+            cx.run_until_parked();
+            (closes, cx.update(|window, cx| window.has_active_dialog(cx)))
+        };
+        app.open_file("a.rs", cx);
+        assert_eq!(closes(cx), (true, false));
+        app.code(cx).update(cx, |code, cx| code.set_dirty(folder.path(), &Doc::file("a.rs"), true, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(&command("q"));
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(app.frame.read_with(cx, |frame, _| frame.asking));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!app.frame.read_with(cx, |frame, _| frame.asking));
+        assert_eq!(closes(cx), (false, true));
+    }
+
     #[gpui::test]
     fn shortcuts_reach_the_frame(cx: &mut TestAppContext) {
         let (app, cx) = open(sample(), cx);
@@ -733,17 +1081,15 @@ mod tests {
     }
 
     #[gpui::test]
-    fn the_folder_buttons_open_their_menu(cx: &mut TestAppContext) {
+    fn the_folder_button_opens_its_menu(cx: &mut TestAppContext) {
         let (app, cx) = open(sample(), cx);
-        for button in ["search", "folders"] {
-            let before = cx.update(|window, cx| window.focused(cx));
-            app.click(button, MouseButton::Left, cx);
-            let menu = cx.update(|window, cx| window.focused(cx));
-            assert!(menu.is_some() && menu != before, "{button}: an open menu has the focus");
-            cx.simulate_keystrokes("escape");
-            cx.run_until_parked();
-            assert!(cx.update(|window, cx| window.focused(cx)) != menu, "{button}: escape closes it");
-        }
+        let before = cx.update(|window, cx| window.focused(cx));
+        app.click("folders", MouseButton::Left, cx);
+        let menu = cx.update(|window, cx| window.focused(cx));
+        assert!(menu.is_some() && menu != before, "an open menu has the focus");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.focused(cx)) != menu, "escape closes it");
     }
 
     #[gpui::test]

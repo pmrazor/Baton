@@ -4,8 +4,9 @@
 //! One step per line: `open <folder>`, `new <agent id>`, `type <text>`, `key <keystroke>`,
 //! `mode <id>`, `config <option> <value>`, `team <id>` (agent mode with that team), `chat` (back to a plain chat),
 //! `lead` / `task` (show the first lead or task chat), `merge` (the first task with changes), `allow` (first option of the first permission request), `idle` (until no agent works or one asks something),
-//! `wait <ms>`, `gap <ms>` (waits and prints how long the main thread was blocked at most), `right <x> <y>`
-//! (right click), `snap <file.png>`, `quit`.
+//! `side files|search|git`, `file <path>`, `diff <path>` (unstaged changes), `front` (closes the front document),
+//! `wait <ms>`, `gap <ms>` (waits and prints how long the main thread was blocked at most), `click <x> <y>`,
+//! `right <x> <y>` (right click), `about` (the about dialog), `snap <file.png>`, `quit`.
 
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,10 @@ use gpui::{
     App, AsyncWindowContext, Entity, Keystroke, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, Window, point, px,
 };
 
-use crate::shell_frame::Frame;
+use crate::{
+    code::Doc,
+    shell_frame::{Frame, SideView},
+};
 
 pub fn run(frame: Entity<Frame>, window: &mut Window, cx: &mut App) {
     let Ok(path) = std::env::var("BATON_NATIVE_SCRIPT") else { return };
@@ -96,6 +100,21 @@ async fn run_step(frame: &Entity<Frame>, step: &str, arg: &str, cx: &mut AsyncWi
                 break;
             }
         },
+        "side" => {
+            let view = SideView::from_id(arg).ok_or("files, search or git")?;
+            cx.update(|_, cx| frame.update(cx, |frame, cx| frame.reveal_side(view, cx)))?;
+        }
+        "file" | "diff" | "front" => cx.update(|_, cx| {
+            let code = frame.read(cx).code.clone();
+            code.update(cx, |code, cx| match step {
+                "file" => code.open(Doc::file(arg), None, cx),
+                "diff" => code.open(Doc::diff(arg, false), None, cx),
+                _ => match code.front().cloned() {
+                    Some(doc) => code.close(&doc, cx),
+                    None => eprintln!("no document in front"),
+                },
+            });
+        })?,
         "wait" => cx.background_executor().timer(pause(arg.parse()?)).await,
         "gap" => {
             let (start, length, mut longest) = (Instant::now(), pause(arg.parse()?), Duration::ZERO);
@@ -106,9 +125,10 @@ async fn run_step(frame: &Entity<Frame>, step: &str, arg: &str, cx: &mut AsyncWi
             }
             println!("longest gap {longest:?}");
         }
-        "right" => {
+        "click" | "right" => {
             let (x, y) = arg.split_once(' ').ok_or("two numbers")?;
-            let (position, button) = (point(px(x.parse()?), px(y.parse()?)), MouseButton::Right);
+            let position = point(px(x.parse()?), px(y.parse()?));
+            let button = if step == "right" { MouseButton::Right } else { MouseButton::Left };
             cx.update(|window, cx| {
                 let down = MouseDownEvent { button, position, click_count: 1, ..Default::default() };
                 window.dispatch_event(PlatformInput::MouseDown(down), cx);
@@ -116,6 +136,7 @@ async fn run_step(frame: &Entity<Frame>, step: &str, arg: &str, cx: &mut AsyncWi
                 window.dispatch_event(PlatformInput::MouseUp(up), cx);
             })?;
         }
+        "about" => cx.update(|window, cx| window.dispatch_action(Box::new(crate::about::OpenAbout), cx))?,
         "snap" => cx.update(|window, _| window.render_to_image().map(|image| image.save(arg)))???,
         "quit" => cx.update(|_, cx| cx.quit())?,
         _ => return Err("unknown step".into()),

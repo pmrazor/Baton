@@ -26,7 +26,7 @@ use crate::store_saver::{BUSY_SAVE, IDLE_SAVE};
 pub struct Later<T>(Arc<Mutex<(Option<T>, Option<Waker>)>>);
 
 impl<T> Later<T> {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self(Arc::new(Mutex::new((None, None))))
     }
 

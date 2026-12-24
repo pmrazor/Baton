@@ -14,16 +14,43 @@ use gpui_component::{
 use gpui_kit_assets::{Assets, IconName, icon_assets};
 
 use crate::{
-    shell_frame::Frame,
+    about::{self, OpenAbout},
+    quick_open,
+    shell_frame::{Frame, SideView},
     shell_tabs::{base_name, home, parent_key, waiting_keys},
     theme::tokens,
 };
 
-actions!(baton_shell, [NewChat, OpenFolder, CloseTab, GoBack, GoForward, TogglePanel, Quit]);
+actions!(baton_shell, [
+    NewChat, OpenFolder, CloseTab, GoBack, GoForward, TogglePanel, ToggleSide, ShowFiles, ShowSearch, ShowGit, QuickOpen, CheckUpdate, Quit
+]);
 
 icon_assets!(
     ExtraIcons,
-    [FolderPlus, Lock, MessageCircleQuestionMark, MessageSquare, PanelBottom, ShieldCheck, Square, SquarePen, Workflow]
+    [
+        ChevronsDownUp,
+        CloudDownload,
+        Columns2,
+        FileBraces,
+        FileCode,
+        FileDiff,
+        FilePlus,
+        Files,
+        FolderPlus,
+        GitBranch,
+        GitBranchPlus,
+        GitCommitHorizontal,
+        Lock,
+        MessageCircleQuestionMark,
+        MessageSquare,
+        PanelBottom,
+        Rows2,
+        ShieldCheck,
+        Square,
+        SquarePen,
+        Tally1,
+        Workflow
+    ]
 );
 
 /// gpui-component's icons plus the ones only the window frame uses.
@@ -58,6 +85,29 @@ pub fn panel_label() -> &'static str {
     if MAC { "하단 패널 토글 (⌘J)" } else { "하단 패널 토글 (Ctrl+J)" }
 }
 
+pub fn quick_open_label() -> &'static str {
+    if MAC { "파일과 대화 찾기 (⌘P)" } else { "파일과 대화 찾기 (Ctrl+P)" }
+}
+
+pub fn side_label(view: SideView) -> &'static str {
+    match view {
+        SideView::Files if MAC => "익스플로러 (⇧⌘E)",
+        SideView::Files => "익스플로러 (Ctrl+Shift+E)",
+        SideView::Search if MAC => "찾기 (⇧⌘F)",
+        SideView::Search => "찾기 (Ctrl+Shift+F)",
+        SideView::Git if MAC => "깃 (⇧⌘G)",
+        SideView::Git => "깃 (Ctrl+Shift+G)",
+    }
+}
+
+/// Runs something on the window once the key press or menu that asked for it is done with it.
+fn in_window(cx: &mut App, run: impl FnOnce(&mut Window, &mut App) + 'static) {
+    let Some(window) = cx.windows().first().copied() else { return };
+    cx.defer(move |cx| {
+        let _ = window.update(cx, |_, window, cx| run(window, cx));
+    });
+}
+
 /// Registers the shortcuts, what they do, and the macOS menu bar.
 pub fn install(frame: &Entity<Frame>, cx: &mut App) {
     fn on<A: Action>(frame: &Entity<Frame>, cx: &mut App, run: fn(&mut Frame, &mut Context<Frame>)) {
@@ -72,7 +122,25 @@ pub fn install(frame: &Entity<Frame>, cx: &mut App) {
     on::<GoBack>(frame, cx, |frame, cx| frame.step(true, cx));
     on::<TogglePanel>(frame, cx, Frame::toggle_panel);
     on::<GoForward>(frame, cx, |frame, cx| frame.step(false, cx));
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    on::<ToggleSide>(frame, cx, Frame::toggle_side);
+    on::<ShowFiles>(frame, cx, |frame, cx| frame.go_to_side(SideView::Files, cx));
+    on::<ShowSearch>(frame, cx, |frame, cx| frame.go_to_side(SideView::Search, cx));
+    on::<ShowGit>(frame, cx, |frame, cx| frame.go_to_side(SideView::Git, cx));
+    on::<CheckUpdate>(frame, cx, |frame, cx| frame.updates.update(cx, |updates, cx| updates.check(true, cx)));
+    cx.on_action(|_: &OpenAbout, cx| in_window(cx, about::open));
+    let opening = frame.downgrade();
+    cx.on_action(move |_: &QuickOpen, cx| {
+        let Some(frame) = opening.upgrade() else { return };
+        in_window(cx, move |window, cx| quick_open::toggle(&frame, window, cx));
+    });
+    let quitting = frame.downgrade();
+    cx.on_action(move |_: &Quit, cx| match quitting.upgrade() {
+        Some(frame) if !unsaved(&frame, None, cx).is_empty() => in_window(cx, move |window, cx| {
+            window.activate_window();
+            may_discard(&frame, None, window, cx, |cx| cx.quit());
+        }),
+        _ => cx.quit(),
+    });
 
     // `KeyBinding::new` doesn't know `secondary-`, so the modifier is chosen here.
     let [new, open, close, panel, quit] =
@@ -83,6 +151,18 @@ pub fn install(frame: &Entity<Frame>, cx: &mut App) {
         KeyBinding::new(close, CloseTab, None),
         KeyBinding::new(panel, TogglePanel, None),
         KeyBinding::new(quit, Quit, None),
+    ]);
+    let [side, files, search, git, find] = if MAC {
+        ["cmd-b", "cmd-shift-e", "cmd-shift-f", "cmd-shift-g", "cmd-p"]
+    } else {
+        ["ctrl-b", "ctrl-shift-e", "ctrl-shift-f", "ctrl-shift-g", "ctrl-p"]
+    };
+    cx.bind_keys([
+        KeyBinding::new(side, ToggleSide, None),
+        KeyBinding::new(files, ShowFiles, None),
+        KeyBinding::new(search, ShowSearch, None),
+        KeyBinding::new(git, ShowGit, None),
+        KeyBinding::new(find, QuickOpen, None),
     ]);
     if MAC {
         // With shift, some keyboards report `_` instead of `-`.
@@ -95,8 +175,15 @@ pub fn install(frame: &Entity<Frame>, cx: &mut App) {
         cx.bind_keys([KeyBinding::new("alt-left", GoBack, None), KeyBinding::new("alt-right", GoForward, None)]);
     }
     crate::terminal_view::bind_keys(cx);
+    crate::file_tree::bind_keys(cx);
+    crate::code_view::bind_keys(cx);
     cx.set_menus([
-        Menu::new("Baton Native").items([MenuItem::action("종료", Quit)]),
+        Menu::new("Baton Preview").items([
+            MenuItem::action("Baton Preview 정보", OpenAbout),
+            MenuItem::action("업데이트 확인…", CheckUpdate),
+            MenuItem::separator(),
+            MenuItem::action("종료", Quit),
+        ]),
         Menu::new("파일").items([
             MenuItem::action("새 대화", NewChat),
             MenuItem::action("폴더 열기…", OpenFolder),
@@ -112,7 +199,16 @@ pub fn install(frame: &Entity<Frame>, cx: &mut App) {
             MenuItem::os_action("붙여넣기", input::Paste, OsAction::Paste),
             MenuItem::os_action("모두 선택", input::SelectAll, OsAction::SelectAll),
         ]),
-        Menu::new("보기").items([MenuItem::action("터미널 보기/숨기기", TogglePanel)]),
+        Menu::new("보기").items([
+            MenuItem::action("파일과 대화 찾기…", QuickOpen),
+            MenuItem::separator(),
+            MenuItem::action("익스플로러", ShowFiles),
+            MenuItem::action("찾기", ShowSearch),
+            MenuItem::action("깃", ShowGit),
+            MenuItem::separator(),
+            MenuItem::action("사이드바 보기/숨기기", ToggleSide),
+            MenuItem::action("터미널 보기/숨기기", TogglePanel),
+        ]),
     ]);
 }
 
@@ -152,18 +248,33 @@ pub fn folder_menu(frame: &Entity<Frame>, menu: PopupMenu, window: &mut Window, 
         .icon(IconName::FolderPlus)
         .on_click(move |_, _, cx| opening.update(cx, Frame::pick_folder));
     if folders.is_empty() {
-        return menu.item(open);
+        return with_app_items(menu.item(open));
     }
     let frame = frame.clone();
-    menu.separator().item(open).submenu("목록에서 빼기", window, cx, move |menu, _, _| {
+    let menu = menu.separator().item(open).submenu("목록에서 빼기", window, cx, move |menu, _, _| {
         let note = "대화 기록은 폴더의 .baton에 남아요";
         folders.iter().fold(menu.label(note), |menu, (path, label)| {
             let (frame, path) = (frame.clone(), path.clone());
-            menu.item(PopupMenuItem::new(label.clone()).on_click(move |_, _, cx| {
-                frame.update(cx, |frame, cx| frame.remove_folder(path.clone(), cx));
+            menu.item(PopupMenuItem::new(label.clone()).on_click(move |_, window, cx| {
+                let (removing, removed) = (frame.clone(), path.clone());
+                let remove = move |cx: &mut App| removing.update(cx, |frame, cx| frame.remove_folder(removed.clone(), cx));
+                if may_discard(&frame, Some(&path), window, cx, remove.clone()) {
+                    remove(cx);
+                }
             }))
         })
-    })
+    });
+    with_app_items(menu)
+}
+
+/// What the macOS menu bar has under the app's name; elsewhere the folder menu is the only one.
+fn with_app_items(menu: PopupMenu) -> PopupMenu {
+    if MAC {
+        return menu;
+    }
+    menu.separator()
+        .menu("업데이트 확인…", Box::new(CheckUpdate))
+        .menu("Baton Preview 정보", Box::new(OpenAbout))
 }
 
 /// Starts a conversation with a chosen agent.
@@ -178,6 +289,60 @@ pub fn agent_menu(frame: &Entity<Frame>, menu: PopupMenu, cx: &App) -> PopupMenu
             frame.update(cx, |frame, cx| frame.new_chat(Some(id.clone()), cx));
         }))
     })
+}
+
+/// The names of the files with unsaved changes, in one folder or in all.
+fn unsaved(frame: &Entity<Frame>, folder: Option<&str>, cx: &App) -> Vec<String> {
+    let code = frame.read(cx).code.read(cx);
+    let lost = code.all().filter(|(path, open)| open.dirty && folder.is_none_or(|folder| folder == *path));
+    lost.map(|(_, open)| base_name(&open.doc.path).to_owned()).collect()
+}
+
+/// What closing would lose, if anything.
+pub fn unsaved_note(frame: &Entity<Frame>, folder: Option<&str>, cx: &App) -> Option<String> {
+    let names = unsaved(frame, folder, cx);
+    let more = names.len().saturating_sub(3);
+    let mut note = names[..names.len() - more].join(", ");
+    if more > 0 {
+        note += &format!(" 외 {more}개");
+    }
+    (!names.is_empty()).then(|| note + " 파일에서 고친 내용이 사라져요.")
+}
+
+/// Whether nothing unsaved would be lost, in one folder or in all. Otherwise asks, and runs `then`
+/// if the user agrees.
+pub fn may_discard(
+    frame: &Entity<Frame>,
+    folder: Option<&str>,
+    window: &mut Window,
+    cx: &mut App,
+    then: impl Fn(&mut App) + 'static,
+) -> bool {
+    let Some(message) = unsaved_note(frame, folder, cx) else { return true };
+    if frame.read(cx).asking {
+        return false;
+    }
+    frame.update(cx, |frame, _| frame.asking = true);
+    let (frame, then) = (frame.clone(), std::rc::Rc::new(then));
+    window.defer(cx, move |window, cx| {
+        window.open_alert_dialog(cx, move |dialog, _, _| {
+            let (closed, then) = (frame.clone(), then.clone());
+            dialog
+                .centered()
+                .title("저장하지 않은 파일이 있어요")
+                .description(message.clone())
+                .confirm()
+                .ok_text("저장하지 않고 닫기")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("취소")
+                .on_ok(move |_, _, cx| {
+                    then(cx);
+                    true
+                })
+                .on_close(move |_, _, cx| closed.update(cx, |frame, _| frame.asking = false))
+        });
+    });
+    false
 }
 
 /// Asks before deleting a conversation.
@@ -325,9 +490,23 @@ mod tests {
 
     #[test]
     fn every_icon_of_the_frame_is_bundled() {
-        let panel = IconName::PanelBottom;
-        for icon in [IconName::FolderPlus, IconName::Lock, IconName::Workflow, IconName::Search, IconName::Close, panel] {
-            assert!(ShellAssets.load(&icon.path()).unwrap().is_some());
+        for icon in [
+            IconName::Close,
+            IconName::File,
+            IconName::FileBraces,
+            IconName::FileCode,
+            IconName::FileDiff,
+            IconName::FileText,
+            IconName::Files,
+            IconName::FolderPlus,
+            IconName::GitBranch,
+            IconName::GitCommitHorizontal,
+            IconName::Lock,
+            IconName::PanelBottom,
+            IconName::Search,
+            IconName::Workflow,
+        ] {
+            assert!(ShellAssets.load(&icon.path()).unwrap().is_some(), "{icon:?} missing");
         }
     }
 }

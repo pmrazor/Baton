@@ -1,0 +1,32 @@
+# Template for the Arch Linux package of Baton Preview, the native app. It installs next to baton-bin.
+# The native release workflow fills in the version and sha256 placeholders and uploads the result as
+# `PKGBUILD` to the `native-v*` release. It repackages that release's .deb, so nothing is compiled.
+#
+# Install: makepkg -si   ·   Uninstall: sudo pacman -R baton-preview-bin
+
+pkgname=baton-preview-bin
+_version=@VERSION@
+# pkgver can't contain "-": 0.1.0-alpha.1 becomes 0.1.0_alpha.1.
+pkgver=@PKGVER@
+pkgrel=1
+pkgdesc="One workspace for all your coding agents (native preview)"
+arch=('x86_64')
+url="https://github.com/pmrazor/Baton"
+license=('unknown')
+# Linked: fontconfig, freetype2, xkbcommon, xcb. Loaded at run time: wayland, EGL (libglvnd), Vulkan.
+depends=('glibc' 'gcc-libs' 'fontconfig' 'freetype2' 'libxkbcommon' 'libxkbcommon-x11' 'libxcb'
+         'wayland' 'libglvnd' 'vulkan-icd-loader' 'xdg-desktop-portal')
+optdepends=('vulkan-driver: GPU rendering (vulkan-intel, vulkan-radeon, nvidia-utils, …)'
+            'xdg-desktop-portal-gtk: folder dialogs (or the GNOME/KDE portal)'
+            'nodejs: Claude Code / Codex agents'
+            'git: worktrees and source control')
+provides=('baton-preview')
+conflicts=('baton-preview')
+options=('!strip' '!debug')
+source=("https://github.com/pmrazor/Baton/releases/download/native-v${_version}/baton-preview_${_version}_amd64.deb")
+sha256sums=('@SHA256@')
+
+package() {
+  # makepkg already unpacked the .deb (an ar archive) into $srcdir.
+  bsdtar -xf "$srcdir"/data.tar.* -C "$pkgdir"
+}

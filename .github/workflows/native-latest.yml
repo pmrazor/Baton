@@ -1,0 +1,41 @@
+# Runs when a `native-v*` release is published: copies its latest.json to the rolling pre-release
+# `native-latest`, which is where the installed Baton Preview looks for updates.
+# (The Tauri app reads releases/latest, so neither release may ever become "latest".)
+
+name: Native Latest
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: native-latest
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: startsWith(github.event.release.tag_name, 'native-v')
+    runs-on: ubuntu-22.04
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # In case "pre-release" was unchecked while publishing.
+      - name: Keep it a pre-release
+        if: ${{ !github.event.release.prerelease }}
+        run: gh release edit "$TAG" --prerelease --latest=false
+
+      - name: Copy latest.json to native-latest
+        run: |
+          set -euo pipefail
+          gh release download "$TAG" --pattern latest.json
+          if ! gh release view native-latest >/dev/null 2>&1; then
+            gh release create native-latest --prerelease --latest=false --target "$GITHUB_SHA" \
+              --title "Baton Preview 업데이트 정보" \
+              --notes "Baton Preview 앱이 새 버전을 확인할 때 읽는 파일이에요. 설치 파일은 native-v* 릴리스에 있어요."
+          fi
+          gh release upload native-latest latest.json --clobber

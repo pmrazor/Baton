@@ -1,4 +1,4 @@
-//! The left bar: folder menu, new conversation, and the folder's conversations as icons.
+//! The left bar: folder menu, side views, new conversation, and the folder's conversations as icons.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -14,8 +14,8 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use crate::{
-    shell_frame::Frame,
-    shell_menu::{agent_menu, confirm_delete, folder_menu, folder_waits, icon_button},
+    shell_frame::{Frame, SideView},
+    shell_menu::{agent_menu, confirm_delete, folder_menu, folder_waits, icon_button, side_label},
     shell_tabs::{parent_key, waiting_keys},
     theme::{Tokens, tokens},
 };
@@ -152,6 +152,7 @@ pub struct Rail {
     has_folder: bool,
     /// A conversation in another folder waits for an answer.
     others_wait: bool,
+    side: Option<SideView>,
     unfolded: Unfolded,
     /// The row under the pointer, whose name is shown beside it.
     hovered: Option<usize>,
@@ -168,6 +169,7 @@ impl Rail {
             rows: Vec::new(),
             has_folder: false,
             others_wait: false,
+            side: None,
             unfolded: Unfolded::new(),
             hovered: None,
             #[cfg(test)]
@@ -185,11 +187,12 @@ impl Rail {
         let has_folder = state.workspace.is_some();
         let others = state.workspaces.iter().filter(|path| state.workspace.as_ref() != Some(path));
         let others_wait = others.into_iter().any(|path| folder_waits(path, state));
-        if (&rows, has_folder, others_wait) != (&self.rows, self.has_folder, self.others_wait) {
+        let side = frame.side;
+        if (&rows, has_folder, others_wait, side) != (&self.rows, self.has_folder, self.others_wait, self.side) {
             if rows.len() != self.rows.len() {
                 self.hovered = None;
             }
-            (self.rows, self.has_folder, self.others_wait) = (rows, has_folder, others_wait);
+            (self.rows, self.has_folder, self.others_wait, self.side) = (rows, has_folder, others_wait, side);
             cx.notify();
         }
     }
@@ -205,6 +208,22 @@ impl Rail {
             self.unfolded.insert(entry);
         }
         self.refresh(cx);
+    }
+
+    fn side_button(&self, view: SideView, cx: &App) -> impl IntoElement + use<> {
+        let (t, frame, shown) = (tokens(cx), self.frame.clone(), self.side == Some(view));
+        let (id, icon) = match view {
+            SideView::Files => ("side-files", IconName::Files),
+            SideView::Search => ("side-search", IconName::Search),
+            SideView::Git => ("side-git", IconName::GitBranch),
+        };
+        icon_button(id, icon, 18., 34., cx)
+            .rounded(px(9.))
+            .cursor_pointer()
+            .named(side_label(view))
+            .aria_selected(shown)
+            .when(shown, |d| d.bg(t.surface_3).text_color(t.text))
+            .on_click(move |_, _, cx| frame.update(cx, |frame, cx| frame.show_side(view, cx)))
     }
 
     fn row(&self, at: usize, row: &Row, cx: &mut Context<Self>) -> AnyElement {
@@ -371,13 +390,14 @@ impl Render for Rail {
             .on_click(move |_, _, cx| new_chat.update(cx, |frame, cx| frame.new_chat(None, cx)))
             .context_menu(move |menu, _, cx| agent_menu(&agents, menu, cx))
             .occlude(true);
+        let sides: Vec<_> = SideView::ALL.into_iter().filter(|_| self.has_folder).map(|view| self.side_button(view, cx)).collect();
         let rows: Vec<_> = self.rows.iter().enumerate().map(|(at, row)| self.row(at, row, cx)).collect();
         let column = || div().flex().flex_col().items_center();
         column()
             .size_full()
             .pt(px(2.))
             .pb(px(6.))
-            .child(column().flex_none().gap(px(4.)).child(folder_button).child(new_button))
+            .child(column().flex_none().gap(px(4.)).child(folder_button).children(sides).child(new_button))
             .when(self.has_folder, |d| {
                 d.child(div().flex_none().w(px(24.)).h(px(1.)).my(px(6.)).bg(t.border)).child(
                     column()

@@ -6,6 +6,7 @@ publish = false
 description = "Bridge between baton-core and the native front end (tokio runtime, event channel, commands). No UI toolkit."
 
 [dependencies]
+cargo-packager-updater = "=0.2.3"
 baton-core = { path = "../../../src-tauri/crates/core" }
 async-channel = "=2.5.0"
 dirs = "=6.0.0"

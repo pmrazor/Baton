@@ -1,4 +1,4 @@
-//! `shell.json`: open tabs, the window's place and the bottom panel, kept between runs.
+//! `shell.json`: open tabs, the window's place, the side bar and the bottom panel, kept between runs.
 
 use baton_core::atomic::write_atomic_bytes;
 use std::{
@@ -11,7 +11,10 @@ use std::{
 use gpui::{App, Bounds, Pixels, Size, WindowBounds, point, px, size};
 use serde_json::{Map, Value, json};
 
-use crate::terminal_panel::MIN_HEIGHT;
+use crate::{
+    shell_frame::{SIDE_MAX, SIDE_MIN, SideView},
+    terminal_panel::MIN_HEIGHT,
+};
 
 const DEFAULT_SIZE: Size<Pixels> = size(px(1280.), px(820.));
 pub const MIN_SIZE: Size<Pixels> = size(px(860.), px(560.));
@@ -26,6 +29,11 @@ pub struct Saved {
     pub panel_open: bool,
     /// `None`: the default height.
     pub panel_height: Option<Pixels>,
+    /// `None`: hidden.
+    pub side: Option<SideView>,
+    pub last_side: SideView,
+    /// `None`: the default width.
+    pub side_width: Option<Pixels>,
 }
 
 impl Saved {
@@ -48,13 +56,18 @@ impl Saved {
         });
         let last_shown = object("lastShown").filter_map(|(folder, key)| Some((folder.clone(), text(key)?)));
         let panel = |key: &str| value.get("panel").and_then(|panel| panel.get(key));
-        let height = panel("height").and_then(Value::as_f64).filter(|n| (0. ..100_000.).contains(n));
+        let side = |key: &str| value.get("side").and_then(|side| side.get(key));
+        let length = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|n| (0. ..100_000.).contains(n)).map(|n| px(n as f32));
+        let view = |key: &str| side(key).and_then(Value::as_str).and_then(SideView::from_id);
         Self {
             tabs: tabs.collect(),
             last_shown: last_shown.collect(),
             window: value.get("window").and_then(parse_window),
             panel_open: panel("open").and_then(Value::as_bool).unwrap_or(false),
-            panel_height: height.map(|n| px(n as f32).max(MIN_HEIGHT)),
+            panel_height: length(panel("height")).map(|height| height.max(MIN_HEIGHT)),
+            side: view("view"),
+            last_side: view("last").or(view("view")).unwrap_or_default(),
+            side_width: length(side("width")).map(|width| width.clamp(SIDE_MIN, SIDE_MAX)),
         }
     }
 
@@ -68,6 +81,13 @@ impl Saved {
             panel.insert("height".into(), json!(f64::from(height).round()));
         }
         out.insert("panel".into(), Value::Object(panel));
+        let mut side = Map::new();
+        side.insert("view".into(), json!(self.side.map(SideView::id)));
+        side.insert("last".into(), json!(self.last_side.id()));
+        if let Some(width) = self.side_width {
+            side.insert("width".into(), json!(f64::from(width).round()));
+        }
+        out.insert("side".into(), Value::Object(side));
         if let Some(window) = self.window {
             let (state, bounds) = match window {
                 WindowBounds::Windowed(bounds) => ("windowed", bounds),
@@ -161,11 +181,30 @@ mod tests {
             window: Some(WindowBounds::Maximized(Bounds { origin: point(px(-10.), px(20.)), size: size(px(900.), px(700.)) })),
             panel_open: true,
             panel_height: Some(px(312.)),
+            side: None,
+            last_side: SideView::Git,
+            side_width: Some(px(300.)),
         };
         let read = Saved::parse(&saved.to_json());
         assert_eq!((read.tabs, read.last_shown), (saved.tabs, saved.last_shown));
         assert_eq!(read.window, saved.window);
         assert_eq!((read.panel_open, read.panel_height), (true, Some(px(312.))));
+        assert_eq!((read.side, read.last_side, read.side_width), (None, SideView::Git, Some(px(300.))));
+        for view in SideView::ALL {
+            let saved = Saved { side: Some(view), last_side: view, ..Saved::default() };
+            let read = Saved::parse(&saved.to_json());
+            assert_eq!((read.side, read.last_side, read.side_width), (Some(view), view, None));
+        }
+    }
+
+    #[test]
+    fn a_malformed_side_bar_falls_back_to_hidden_files_and_the_default_width() {
+        for side in [json!(null), json!(3), json!({ "view": "mail", "last": 4, "width": "wide" }), json!({ "width": -5 })] {
+            let read = Saved::parse(&json!({ "side": side }));
+            assert_eq!((read.side, read.last_side, read.side_width), (None, SideView::Files, None), "{side}");
+        }
+        let width = |n: u32| Saved::parse(&json!({ "side": { "width": n } })).side_width;
+        assert_eq!((width(10), width(9000)), (Some(SIDE_MIN), Some(SIDE_MAX)));
     }
 
     #[test]

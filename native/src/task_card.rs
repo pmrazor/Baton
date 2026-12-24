@@ -24,6 +24,7 @@ use gpui_component::{
 };
 
 use crate::{
+    code::Doc,
     pending::PendingCards,
     shell_menu::tip,
     store::{Store, StoreEvent},
@@ -36,6 +37,8 @@ const INDENT: f32 = 56.;
 pub enum CardEvent {
     /// The card may have another height now.
     Resized,
+    /// Show what a task changed in a file.
+    OpenDiff(Doc),
 }
 
 /// The file list of one task with unmerged changes.
@@ -494,13 +497,20 @@ impl TaskCard {
                 .text_color(colour)
                 .tooltip(tip(meaning))
                 .child(letter.to_string());
+            let diff = list.map(|list| Doc::commit(path, &*list.result, None));
             let path_text = div()
                 .id(SharedString::from(format!("{name}-path")))
+                .debug_selector(|| format!("{name}-path"))
                 .flex_1()
                 .min_w_0()
                 .truncate()
                 .when(letter == 'D', |d| d.line_through())
-                .tooltip(tip(path.to_owned()))
+                .tooltip(tip(format!("{path} · 눌러서 변경 보기")))
+                .when_some(diff, |d, diff| {
+                    d.cursor_pointer()
+                        .hover(|s| s.underline())
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(CardEvent::OpenDiff(diff.clone()))))
+                })
                 .child(path.to_owned());
             h_flex()
                 .gap(px(7.))
