@@ -1280,7 +1280,7 @@ impl FileTree {
                 .text_color(t.danger)
                 .child(div().min_w_0().truncate().child(message))
                 .into_any_element(),
-            TreeRow::Entry { path, name, dir, depth, expanded } => {
+            TreeRow::Entry { path, name, dir, depth, expanded, ignored } => {
                 let renaming = match &self.inline {
                     Some(InlineEdit { kind: InlineKind::Rename { path: p, .. }, input, .. }) if p == &path => {
                         Some(input.clone())
@@ -1308,6 +1308,7 @@ impl FileTree {
                 let text_color = match mark {
                     Some(mark) => git_color(mark, t),
                     None if active => t.accent,
+                    None if ignored => t.muted,
                     None => t.text,
                 };
                 let icon = if dir {
@@ -1390,7 +1391,13 @@ impl FileTree {
                     })
                     .occlude(true)
                     .when(dir, |d| d.child(chevron_slot(Some(chevron), t)))
-                    .child(Icon::new(icon).flex_none().size(px(14.)).text_color(icon_color))
+                    .child(
+                        Icon::new(icon)
+                            .flex_none()
+                            .size(px(14.))
+                            .text_color(icon_color)
+                            .when(ignored, |i| i.opacity(0.6)),
+                    )
                     .child(div().flex_1().min_w_0().truncate().child(name))
                     .children(mark.map(|mark| {
                         if dir {

@@ -16,8 +16,8 @@ use serde::Serialize;
 /// Maximum text file size the editor will open (2 MiB).
 pub(crate) const MAX_READ_BYTES: u64 = 2 * 1024 * 1024;
 
-/// Folders always hidden in the tree, even outside a git repository.
-const ALWAYS_HIDDEN: &[&str] = &[".git", "node_modules", "target", ".baton"];
+/// Entries always hidden in the tree, even outside a git repository.
+const ALWAYS_HIDDEN: &[&str] = &[".git", ".baton", ".DS_Store", "Thumbs.db"];
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -27,6 +27,7 @@ pub struct FsEntry {
     /// Relative to `root`, always `/`-separated.
     pub path: String,
     pub dir: bool,
+    pub ignored: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -258,12 +259,14 @@ pub fn list_dir(root: &str, dir: &str) -> Result<Vec<FsEntry>, FsError> {
         }
         let is_dir = std::fs::metadata(entry.path()).map(|m| m.is_dir()).unwrap_or(false);
         let path = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
-        entries.push(FsEntry { name, path, dir: is_dir });
+        entries.push(FsEntry { name, path, dir: is_dir, ignored: false });
     }
 
     let ignored = git_ignored(&canon_root, &entries);
     if !ignored.is_empty() {
-        entries.retain(|e| !ignored.contains(&e.path));
+        for entry in &mut entries {
+            entry.ignored = ignored.contains(&entry.path);
+        }
     }
 
     entries.sort_by(|a, b| {
@@ -755,49 +758,76 @@ mod tests {
     }
 
     #[test]
-    fn lists_sorted_and_hides_ignored_and_builtin_dirs() {
-        // Non-git folder: hides .git, node_modules, target, .baton; keeps dotfiles.
+    fn lists_sorted_marks_ignored_and_hides_builtin_entries() {
+        // Non-git folder: hides .git, .baton, .DS_Store, Thumbs.db; lists node_modules, target, and dotfiles.
         let plain = temp_workspace("list-plain");
-        for d in [".git", "node_modules", "target", ".baton", "Beta", "alpha"] {
+        for d in [".git", ".baton", "node_modules", "target", "Beta", "alpha"] {
             std::fs::create_dir_all(plain.join(d)).unwrap();
         }
+        std::fs::write(plain.join(".DS_Store"), "").unwrap();
+        std::fs::write(plain.join("Thumbs.db"), "").unwrap();
         std::fs::write(plain.join("b.txt"), "b").unwrap();
         std::fs::write(plain.join("A.txt"), "a").unwrap();
         std::fs::write(plain.join(".env"), "KEY=1").unwrap();
 
         let entries = list_dir(plain.to_str().unwrap(), "").unwrap();
-        let names: Vec<(&str, bool)> = entries.iter().map(|e| (e.name.as_str(), e.dir)).collect();
+        let summary: Vec<(&str, bool, bool)> =
+            entries.iter().map(|e| (e.name.as_str(), e.dir, e.ignored)).collect();
         assert_eq!(
-            names,
+            summary,
             vec![
-                ("alpha", true),
-                ("Beta", true),
-                (".env", false),
-                ("A.txt", false),
-                ("b.txt", false),
+                ("alpha", true, false),
+                ("Beta", true, false),
+                ("node_modules", true, false),
+                ("target", true, false),
+                (".env", false, false),
+                ("A.txt", false, false),
+                ("b.txt", false, false),
             ]
         );
         let _ = std::fs::remove_dir_all(&plain);
 
-        // Git repo: also respects .gitignore.
+        // Git repo: marks .gitignore matches as ignored instead of hiding them.
         let repo = temp_workspace("list-git");
         git(&repo, &["init", "-q"]);
         std::fs::write(repo.join(".gitignore"), "*.log\ndist/\n.secret\n").unwrap();
         std::fs::create_dir_all(repo.join("dist")).unwrap();
         std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("dist/bundle.js"), "js").unwrap();
         std::fs::write(repo.join("debug.log"), "x").unwrap();
+        std::fs::write(repo.join("tracked.log"), "kept").unwrap();
         std::fs::write(repo.join(".secret"), "x").unwrap();
         std::fs::write(repo.join(".env"), "ok").unwrap();
         std::fs::write(repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+        git(&repo, &["add", "-f", "tracked.log"]);
 
         let root_entries = list_dir(repo.to_str().unwrap(), "").unwrap();
-        let root_names: Vec<&str> = root_entries.iter().map(|e| e.name.as_str()).collect();
-        assert_eq!(root_names, vec!["src", ".env", ".gitignore"]);
+        let root_summary: Vec<(&str, bool, bool)> =
+            root_entries.iter().map(|e| (e.name.as_str(), e.dir, e.ignored)).collect();
+        assert_eq!(
+            root_summary,
+            vec![
+                ("dist", true, true),
+                ("src", true, false),
+                (".env", false, false),
+                (".gitignore", false, false),
+                (".secret", false, true),
+                ("debug.log", false, true),
+                ("tracked.log", false, false),
+            ]
+        );
 
         let sub_entries = list_dir(repo.to_str().unwrap(), "src").unwrap();
         assert_eq!(sub_entries.len(), 1);
         assert_eq!(sub_entries[0].path, "src/main.rs");
         assert!(!sub_entries[0].dir);
+        assert!(!sub_entries[0].ignored);
+
+        let dist_entries = list_dir(repo.to_str().unwrap(), "dist").unwrap();
+        assert_eq!(dist_entries.len(), 1);
+        assert_eq!(dist_entries[0].path, "dist/bundle.js");
+        assert!(!dist_entries[0].dir);
+        assert!(dist_entries[0].ignored);
 
         let _ = std::fs::remove_dir_all(&repo);
     }

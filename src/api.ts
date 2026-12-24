@@ -58,6 +58,7 @@ export interface FsEntry {
   name: string;
   path: string;
   dir: boolean;
+  ignored?: boolean;
 }
 
 export interface FileContent {

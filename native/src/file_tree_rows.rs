@@ -151,7 +151,7 @@ pub fn file_icon_kind(path: &str) -> FileIconKind {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TreeRow {
-    Entry { path: String, name: String, dir: bool, depth: usize, expanded: bool },
+    Entry { path: String, name: String, dir: bool, depth: usize, expanded: bool, ignored: bool },
     Create { target_dir: String, kind: CreateKind, depth: usize },
     Loading { dir: String, depth: usize },
     EmptyDir { dir: String, depth: usize },
@@ -349,6 +349,7 @@ pub fn flatten_rows(data: &TreeData, creating: Option<(CreateKind, &str)>) -> Ve
                         dir: entry.dir,
                         depth,
                         expanded,
+                        ignored: entry.ignored,
                     });
                     if expanded {
                         walk(data, &entry.path, depth + 1, creating, out);
@@ -463,7 +464,7 @@ pub fn rewrite_after_move(data: &mut TreeData, from: &str, to: &str) {
                     if is_within(&entry.path, from) {
                         let path = rewrite_prefix(&entry.path, from, to);
                         let name = base_name(&path).to_owned();
-                        FsEntry { name, path, dir: entry.dir }
+                        FsEntry { name, path, dir: entry.dir, ignored: entry.ignored }
                     } else {
                         entry
                     }
@@ -497,7 +498,7 @@ mod tests {
     use super::*;
 
     fn entry(path: &str, dir: bool) -> FsEntry {
-        FsEntry { name: base_name(path).to_owned(), path: path.to_owned(), dir }
+        FsEntry { name: base_name(path).to_owned(), path: path.to_owned(), dir, ignored: false }
     }
 
     fn status_file(path: &str, index: &str, worktree: &str, untracked: bool, conflicted: bool) -> StatusFile {
@@ -683,5 +684,29 @@ mod tests {
         assert!(!data.expanded.contains("core") && !data.children.contains_key("core"));
         assert_eq!(data.selected, None);
         assert!(data.find_entry("core").is_none());
+    }
+
+    #[test]
+    fn ignored_flag_survives_flattening_and_rename() {
+        let ignored_entry = |path: &str, dir: bool| FsEntry { ignored: true, ..entry(path, dir) };
+        let mut data = TreeData::default();
+        data.children.insert("".into(), vec![ignored_entry("dist", true), entry("src", true)]);
+        data.children.insert("dist".into(), vec![ignored_entry("dist/app.js", false)]);
+        data.expanded.insert("dist".into());
+
+        let rows = flatten_rows(&data, None);
+        let flags: Vec<_> = rows
+            .iter()
+            .filter_map(|row| match row {
+                TreeRow::Entry { path, ignored, .. } => Some((path.as_str(), *ignored)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flags, [("dist", true), ("dist/app.js", true), ("src", false)]);
+
+        rewrite_after_move(&mut data, "dist", "out");
+        assert_eq!(data.find_entry("out").map(|e| e.ignored), Some(true));
+        assert_eq!(data.find_entry("out/app.js").map(|e| e.ignored), Some(true));
+        assert_eq!(data.find_entry("src").map(|e| e.ignored), Some(false));
     }
 }

@@ -1009,7 +1009,9 @@ function FileTree({ root, onOpen }: FileTreeProps) {
             ) : (
               <button
                 type="button"
-                className={`code-tree-row${isSelected ? " selected" : ""}${isCut ? " cut" : ""}`}
+                className={`code-tree-row${isSelected ? " selected" : ""}${isCut ? " cut" : ""}${
+                  entry.ignored ? " ignored" : ""
+                }`}
                 style={{ paddingLeft }}
                 data-path={entry.path}
                 title={entry.path}
@@ -1061,7 +1063,7 @@ function FileTree({ root, onOpen }: FileTreeProps) {
           type="button"
           className={`code-tree-row${isSelected ? " selected" : ""}${isActive ? " active" : ""}${
             isCut ? " cut" : ""
-          }`}
+          }${entry.ignored ? " ignored" : ""}`}
           style={{ paddingLeft: paddingLeft + 14 }}
           data-path={entry.path}
           title={entry.path}

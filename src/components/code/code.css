@@ -179,6 +179,18 @@
   opacity: 0.55;
 }
 
+.code-tree-row.ignored .code-tree-name {
+  color: var(--muted);
+}
+
+.code-tree-row.active.ignored .code-tree-name {
+  color: var(--accent);
+}
+
+.code-tree-row.ignored .code-tree-icon {
+  opacity: 0.6;
+}
+
 .code-tree-create-row {
   display: flex;
   align-items: center;
