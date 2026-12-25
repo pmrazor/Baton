@@ -19,6 +19,7 @@ use crate::{
     shell_tabs::parent_key,
     store_api::Reply,
     theme::{text, tokens},
+    toast,
 };
 
 const FIRST_CHECK: Duration = Duration::from_secs(5);
@@ -293,8 +294,8 @@ pub fn restart(frame: &Entity<Frame>, window: &mut Window, cx: &mut App) {
 /// Follows [`Updates`] for the window.
 pub fn on_event(frame: &Entity<Frame>, event: &UpdateEvent, window: &mut Window, cx: &mut App) {
     match event {
-        UpdateEvent::Latest => window.push_notification(Notification::success("최신 버전이에요"), cx),
-        UpdateEvent::CheckFailed(error) => window.push_notification(Notification::error(error.clone()), cx),
+        UpdateEvent::Latest => toast::push(window, Notification::success("최신 버전이에요"), cx),
+        UpdateEvent::CheckFailed(error) => toast::push(window, Notification::error(error.clone()), cx),
         UpdateEvent::Downloaded => restart(frame, window, cx),
     }
 }

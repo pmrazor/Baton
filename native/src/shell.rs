@@ -35,12 +35,13 @@ use crate::{
     shell_rail::{self, Rail},
     shell_saved::{self, Writer},
     shell_strip::{self, StripKind, TabStrip},
-    shell_title::{TRAFFIC_LIGHTS, Title},
+    shell_title::{self, TRAFFIC_LIGHTS, Title},
     store::Store,
     terminal_panel::{CONTENT_MIN, DEFAULT_HEIGHT, GAP, MIN_HEIGHT, TABS_HEIGHT, TerminalPanel, clamp_height},
     terminals::TerminalsEvent,
     theme::{self, text, tokens},
     themes,
+    toast,
     update,
 };
 
@@ -175,12 +176,12 @@ impl Shell {
                     this.frame.update(cx, |frame, cx| frame.finish_login(tab, cx));
                 } else {
                     let text = "로그인이 끝나지 않았어요. 터미널에서 Enter를 누르면 다시 시도해요.";
-                    window.push_notification(Notification::warning(text), cx);
+                    toast::push(window, Notification::warning(text), cx);
                 }
             }),
             cx.observe_in(&frame, window, |this, _, window, cx| this.refresh(window, cx)),
             cx.subscribe_in(&frame, window, |_, _, Problem(message), window, cx| {
-                window.push_notification(Notification::error(message.clone()), cx);
+                toast::push(window, Notification::error(message.clone()), cx);
             }),
             cx.observe(&updates, |_, _, cx| cx.notify()),
             cx.subscribe_in(&updates, window, |this, _, event, window, cx| update::on_event(&this.frame, event, window, cx)),
@@ -225,7 +226,7 @@ impl Shell {
 
     fn on_code(&mut self, code: &Entity<Code>, event: &CodeEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            CodeEvent::Problem(message) => window.push_notification(Notification::error(message.clone()), cx),
+            CodeEvent::Problem(message) => toast::push(window, Notification::error(message.clone()), cx),
             CodeEvent::RevealInTree { .. } => self.frame.update(cx, |frame, cx| frame.reveal_side(SideView::Files, cx)),
             CodeEvent::Moved { .. } => {
                 // The same document under its new path: the focus stays where it is.
@@ -817,7 +818,7 @@ impl AuthActions {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let blocked = matches!(self.content, Content::Starting | Content::NoAgent | Content::NoFolder { .. });
         let part = |width: Length, height: Length| {
@@ -837,7 +838,7 @@ impl Render for Shell {
             .bg(t.bg)
             .text_color(t.text)
             .text_size(text(14.))
-            .child(self.title.clone().cached(part(full, px(38.).into())))
+            .child(shell_title::title_bar(&self.title, window, cx))
             .child(
                 div()
                     .flex()

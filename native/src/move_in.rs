@@ -26,6 +26,7 @@ use crate::{
     shell_frame::Frame,
     store::Store,
     theme::{text, tokens},
+    toast,
 };
 
 const TITLE: &str = "기존 Baton에서 옮기고 있어요";
@@ -254,7 +255,7 @@ fn tell(result: &Result<Imported, String>, window: &mut Window, cx: &mut App) {
         }
         Err(error) => Notification::error(format!("{error} {HINT}")).title("기존 Baton에서 옮기지 못했어요.").autohide(false),
     };
-    window.push_notification(note, cx);
+    toast::push(window, note, cx);
 }
 
 #[cfg(test)]

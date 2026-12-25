@@ -18,6 +18,7 @@ use crate::{
     shell_menu::tip,
     shell_tabs::base_name,
     theme::{Tokens, text, tokens},
+    toast,
 };
 
 actions!(baton_import, [OpenImport]);
@@ -206,7 +207,7 @@ impl ImportDialog {
                 Ok(Ok(paths)) => paths.and_then(|paths| paths.into_iter().next()),
                 Ok(Err(error)) => {
                     let message = format!("폴더 선택 창을 열 수 없어요: {error}");
-                    let _ = cx.update(|window, cx| window.push_notification(Notification::error(message), cx));
+                    let _ = cx.update(|window, cx| toast::push(window, Notification::error(message), cx));
                     return;
                 }
                 Err(_) => return,
@@ -296,7 +297,8 @@ impl ImportDialog {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.dialog.is_none() {
-                    window.push_notification(
+                    toast::push(
+                        window,
                         match &result {
                             Ok(done) if done.failed.is_empty() => Notification::success(outcome(done).0),
                             Ok(done) => {

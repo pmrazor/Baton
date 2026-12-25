@@ -19,6 +19,7 @@ use crate::{
     shell_menu::tip,
     store_api::Reply,
     theme::{Tokens, text, tokens},
+    toast,
 };
 
 /// What the panel needs from the backend; faked in its tests.
@@ -192,7 +193,7 @@ impl MovePanel {
                 Ok(Ok(paths)) => paths.and_then(|paths| paths.into_iter().next()),
                 Ok(Err(error)) => {
                     let message = format!("폴더 선택 창을 열 수 없어요: {error}");
-                    let _ = cx.update(|window, cx| window.push_notification(Notification::error(message), cx));
+                    let _ = cx.update(|window, cx| toast::push(window, Notification::error(message), cx));
                     None
                 }
                 Err(_) => None,

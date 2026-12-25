@@ -149,7 +149,7 @@ pub fn default_agents() -> Vec<AgentDef> {
             name: "Claude Code".into(),
             description: "Anthropic Claude Code via the official ACP adapter".into(),
             command: "npx".into(),
-            args: vec!["-y".into(), "@agentclientprotocol/claude-agent-acp@0.115.1".into()],
+            args: vec!["-y".into(), "@agentclientprotocol/claude-agent-acp@0.117.1".into()],
             env: HashMap::new(),
             login_hint: "상단 배너의 로그인 버튼으로 Claude 계정에 로그인하세요.".into(),
             default_config: HashMap::new(),
@@ -158,7 +158,7 @@ pub fn default_agents() -> Vec<AgentDef> {
             profile_env: Some("CLAUDE_CONFIG_DIR".into()),
             login_args: vec![
                 "-y".into(),
-                "@agentclientprotocol/claude-agent-acp@0.115.1".into(),
+                "@agentclientprotocol/claude-agent-acp@0.117.1".into(),
                 "--cli".into(),
                 "auth".into(),
                 "login".into(),
@@ -266,7 +266,7 @@ pub fn default_agents() -> Vec<AgentDef> {
             name: "Codex".into(),
             description: "OpenAI Codex via the official ACP adapter".into(),
             command: "npx".into(),
-            args: vec!["-y".into(), "@agentclientprotocol/codex-acp@2.13.0".into()],
+            args: vec!["-y".into(), "@agentclientprotocol/codex-acp@2.14.0".into()],
             env: HashMap::new(),
             login_hint: "로그인 버튼을 누르면 터미널에서 ChatGPT 계정 로그인이 열려요.".into(),
             default_config: HashMap::new(),
@@ -275,13 +275,13 @@ pub fn default_agents() -> Vec<AgentDef> {
             // Codex keeps config and auth.json in CODEX_HOME (default ~/.codex).
             profile_env: Some("CODEX_HOME".into()),
             // The adapter has no login of its own; the Codex CLI's login writes
-            // the auth.json it reads. 0.166 is the version this adapter bundles.
-            login_args: vec!["-y".into(), "@openai/codex@0.166.0".into(), "login".into()],
+            // the auth.json it reads. 0.176 is the version this adapter bundles.
+            login_args: vec!["-y".into(), "@openai/codex@0.176.1".into(), "login".into()],
             login_note: "브라우저에서 ChatGPT 계정으로 로그인하면 끝나요.".into(),
             lead_config: HashMap::new(),
             usage_args: Vec::new(),
             // The adapter keeps Codex's limits to itself; ask the same Codex version directly.
-            usage_app_server: vec!["-y".into(), "@openai/codex@0.166.0".into(), "app-server".into()],
+            usage_app_server: vec!["-y".into(), "@openai/codex@0.176.1".into(), "app-server".into()],
             use_system_cli: true,
             install: via_npx("Node.js만 있으면 돼요. Codex 어댑터는 처음 실행할 때 자동으로 받아요."),
         },
@@ -602,13 +602,13 @@ mod tests {
 
     #[test]
     fn pins_upgrade_only_when_older() {
-        let b = pins(&["-y", "@agentclientprotocol/claude-agent-acp@0.115.1"]);
+        let b = pins(&["-y", "@agentclientprotocol/claude-agent-acp@0.117.1"]);
         assert_eq!(
             upgrade_pin("@agentclientprotocol/claude-agent-acp@0.102.0", &b).as_deref(),
-            Some("@agentclientprotocol/claude-agent-acp@0.115.1")
+            Some("@agentclientprotocol/claude-agent-acp@0.117.1")
         );
-        assert_eq!(upgrade_pin("@agentclientprotocol/claude-agent-acp@0.9.0", &b).as_deref(), Some("@agentclientprotocol/claude-agent-acp@0.115.1"));
-        assert_eq!(upgrade_pin("@agentclientprotocol/claude-agent-acp@0.115.1", &b), None);
+        assert_eq!(upgrade_pin("@agentclientprotocol/claude-agent-acp@0.9.0", &b).as_deref(), Some("@agentclientprotocol/claude-agent-acp@0.117.1"));
+        assert_eq!(upgrade_pin("@agentclientprotocol/claude-agent-acp@0.117.1", &b), None);
         assert_eq!(upgrade_pin("@agentclientprotocol/claude-agent-acp@0.200.0", &b), None);
         assert_eq!(upgrade_pin("@openai/codex@0.1.0", &b), None);
         assert_eq!(upgrade_pin("-y", &b), None);
@@ -624,8 +624,8 @@ mod tests {
         claude.login_args[1] = "@agentclientprotocol/claude-agent-acp@0.102.0".into();
         let mut agents = vec![claude];
         assert!(upgrade_builtins(&mut agents));
-        assert!(agents[0].args[1].ends_with("@0.115.1"));
-        assert!(agents[0].login_args[1].ends_with("@0.115.1"));
+        assert!(agents[0].args[1].ends_with("@0.117.1"));
+        assert!(agents[0].login_args[1].ends_with("@0.117.1"));
     }
 
     #[cfg(unix)]

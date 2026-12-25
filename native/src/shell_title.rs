@@ -38,6 +38,35 @@ enum Part {
     Chat,
 }
 
+/// Whether the bar ends with the window buttons gpui-component draws.
+fn has_window_buttons(window: &Window) -> bool {
+    // On Linux the desktop may draw them itself, in a bar of its own.
+    cfg!(target_os = "windows") || matches!(window.window_decorations(), Decorations::Client { .. })
+}
+
+/// The bar around [`Title`], for the shell to draw on every frame. It is not part of the cached view:
+/// a reused view loses its `window_control_area`s, and on Windows with them dragging and the window
+/// buttons.
+pub fn title_bar(title: &Entity<Title>, window: &Window, cx: &App) -> TitleBar {
+    let has_menu = title.read(cx).menu_bar.is_some();
+    let mac = cfg!(target_os = "macos");
+    let buttons = has_window_buttons(window);
+    TitleBar::new()
+        .h(HEIGHT)
+        .border_b_0()
+        .bg(tokens(cx).bg)
+        .pr(px(0.))
+        // The same space on both sides keeps the middle in the middle.
+        .map(|bar| match (has_menu, mac) {
+            (true, true) => bar.pt(px(2.)).pl(px(80.)).pr(px(12.)),
+            (true, false) => bar.pl(px(8.)).pr(if buttons { px(0.) } else { px(8.) }),
+            (false, true) => bar.pt(px(2.)).px(px(12.)),
+            (false, false) if buttons => bar.pl(WINDOW_BUTTONS),
+            (false, false) => bar.px(px(8.)),
+        })
+        .child(title.clone().cached(StyleRefinement::default().size_full().min_w_0()))
+}
+
 pub struct Title {
     frame: Entity<Frame>,
     menu_bar: Option<Entity<MenuBar>>,
@@ -133,8 +162,7 @@ impl Render for Title {
         }
         let t = tokens(cx);
         let mac = cfg!(target_os = "macos");
-        // On Linux the desktop may draw them itself, in a bar of its own.
-        let buttons = cfg!(target_os = "windows") || matches!(window.window_decorations(), Decorations::Client { .. });
+        let buttons = has_window_buttons(window);
         let mut search = Trigger::new("search")
             .w_full()
             .h(px(26.))
@@ -180,56 +208,41 @@ impl Render for Title {
         } else {
             div().flex().flex_1().min_w(px(84.)).items_center().justify_end().gap(px(2.))
         };
-        TitleBar::new()
-            .h(HEIGHT)
-            .border_b_0()
-            .bg(t.bg)
-            .pr(px(0.))
-            // The same space on both sides keeps the middle in the middle.
-            .map(|bar| match (has_menu, mac) {
-                (true, true) => bar.pt(px(2.)).pl(px(80.)).pr(px(12.)),
-                (true, false) => bar.pl(px(8.)).pr(if buttons { px(0.) } else { px(8.) }),
-                (false, true) => bar.pt(px(2.)).px(px(12.)),
-                (false, false) if buttons => bar.pl(WINDOW_BUTTONS),
-                (false, false) => bar.px(px(8.)),
-            })
+        div()
+            .flex()
+            .w_full()
+            .h_full()
+            .items_center()
+            .gap(px(6.))
+            .child(left)
             .child(
                 div()
+                    .debug_selector(|| "title-center".into())
                     .flex()
-                    .w_full()
-                    .h_full()
+                    .flex_basis(px(540.))
+                    .flex_grow_0()
+                    .flex_shrink_1()
+                    .min_w_0()
                     .items_center()
+                    .justify_center()
                     .gap(px(6.))
-                    .child(left)
                     .child(
+                        // Occluding keeps a press on a button from dragging the window.
                         div()
-                            .debug_selector(|| "title-center".into())
+                            .occlude()
                             .flex()
-                            .flex_basis(px(540.))
-                            .flex_grow_0()
-                            .flex_shrink_1()
-                            .min_w_0()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(6.))
-                            .child(
-                                // Occluding keeps a press on a button from dragging the window.
-                                div()
-                                    .occlude()
-                                    .flex()
-                                    .flex_none()
-                                    .gap(px(2.))
-                                    .child(self.step_button(true, cx))
-                                    .child(self.step_button(false, cx)),
-                            )
-                            .child(div().occlude().flex_1().min_w_0().child(search)),
+                            .flex_none()
+                            .gap(px(2.))
+                            .child(self.step_button(true, cx))
+                            .child(self.step_button(false, cx)),
                     )
-                    .child(
-                        right
-                            .children(self.shown.panel.map(|_| self.toggle_button(Part::Side, self.shown.side, cx)))
-                            .children(self.shown.panel.map(|open| self.toggle_button(Part::Panel, open, cx)))
-                            .children(self.shown.panel.map(|_| self.toggle_button(Part::Chat, self.shown.chat, cx))),
-                    ),
+                    .child(div().occlude().flex_1().min_w_0().child(search)),
+            )
+            .child(
+                right
+                    .children(self.shown.panel.map(|_| self.toggle_button(Part::Side, self.shown.side, cx)))
+                    .children(self.shown.panel.map(|open| self.toggle_button(Part::Panel, open, cx)))
+                    .children(self.shown.panel.map(|_| self.toggle_button(Part::Chat, self.shown.chat, cx))),
             )
     }
 }

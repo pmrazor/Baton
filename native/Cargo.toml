@@ -1,6 +1,6 @@
 [package]
 name = "baton-native"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 publish = false
 description = "One workspace for all your coding agents"

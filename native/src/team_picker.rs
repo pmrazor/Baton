@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use baton_model::{AgentInfo, Changes, Team};
 use gpui::{prelude::*, *};
-use gpui_component::{WindowExt as _, notification::Notification};
+use gpui_component::notification::Notification;
 use gpui_kit_assets::IconName;
 
 use crate::{
@@ -12,6 +12,7 @@ use crate::{
     shell_menu::tip,
     store::{Store, StoreEvent},
     theme::{text, tokens},
+    toast,
 };
 
 /// Teams worth offering: the user's own first, then built-in ones with an installed member.
@@ -109,7 +110,7 @@ impl TeamPicker {
                 Ok(Err(error)) => {
                     let message = format!("파일 선택 창을 열 수 없어요: {error}");
                     let _ = cx.update(|window, cx| {
-                        window.push_notification(Notification::error(message), cx);
+                        toast::push(window, Notification::error(message), cx);
                     });
                     return;
                 }
@@ -124,11 +125,11 @@ impl TeamPicker {
             let result = task.await;
             let _ = cx.update(|window, cx| match result {
                 Ok(msg) if !msg.is_empty() => {
-                    window.push_notification(Notification::success(msg), cx);
+                    toast::push(window, Notification::success(msg), cx);
                 }
                 Ok(_) => {}
                 Err(err) => {
-                    window.push_notification(Notification::error(err), cx);
+                    toast::push(window, Notification::error(err), cx);
                 }
             });
         })

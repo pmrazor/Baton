@@ -78,6 +78,7 @@ mod terminal_view;
 mod terminals;
 mod theme;
 mod themes;
+mod toast;
 mod update;
 mod usage_ring;
 mod viewer;
