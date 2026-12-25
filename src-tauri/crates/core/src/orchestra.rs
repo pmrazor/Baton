@@ -106,7 +106,7 @@ Review with the changed_files line counts first; read only the files that matter
 When a task adds, removes or moves files or changes commands or conventions, tell that member to update AGENTS.md (if the repo has one) in the same task.
 ";
 
-const USER_MESSAGES_NOTE: &str = "The user sent these messages while you were working. Read them now and adjust your plan; they will not be sent again.";
+const USER_MESSAGES_NOTE: &str = "The user sent these messages while you were working. Read them now and adjust your plan; they will not be sent again. Running tasks keep going; call wait again if you still need them.";
 
 /// Heads the list of a lead message's attachments. The UI strips it from
 /// replayed messages, so keep the two in sync (`cleanReplay` in store.ts).
@@ -297,6 +297,14 @@ impl Inbox {
             .unwrap()
             .remove(&(agent_id.to_string(), session_id.to_string()))
             .unwrap_or_default()
+    }
+
+    fn has(&self, agent_id: &str, session_id: &str) -> bool {
+        self.items
+            .lock()
+            .unwrap()
+            .get(&(agent_id.to_string(), session_id.to_string()))
+            .is_some_and(|list| !list.is_empty())
     }
 }
 
@@ -1119,7 +1127,7 @@ impl Orchestra {
         task_report(task, now_ms())
     }
 
-    async fn wait(&self, lead: &Lead, args: &Value) -> Value {
+    async fn wait(&self, token: &str, lead: &Lead, args: &Value) -> Value {
         let ids: Vec<String> = args
             .get("task_ids")
             .and_then(Value::as_array)
@@ -1134,6 +1142,7 @@ impl Orchestra {
             .min(max);
         let any = args.get("return_when").and_then(Value::as_str) == Some("any");
         let deadline = Instant::now() + timeout;
+        let mut session_id = lead.session_id.clone();
         loop {
             let (pending, done_ids) = {
                 let tasks = self.tasks.lock().unwrap();
@@ -1141,8 +1150,11 @@ impl Orchestra {
                 let done: Vec<String> = ids.iter().filter(|id| !live(id)).cloned().collect();
                 (ids.iter().any(live), done)
             };
-            let finished = if any { !done_ids.is_empty() } else { !pending };
-            if finished || Instant::now() >= deadline {
+            if session_id.is_none() {
+                session_id = self.lead(token).and_then(|l| l.session_id);
+            }
+            let has_message = session_id.as_deref().is_some_and(|sid| self.inbox.has(&lead.agent_id, sid));
+            if wait_is_over(any, pending, !done_ids.is_empty(), has_message, Instant::now() >= deadline) {
                 let reports: Vec<Value> = ids
                     .iter()
                     .map(|id| {
@@ -1255,7 +1267,7 @@ impl Orchestra {
                 }
                 self.delegate(token, lead, args)
             }
-            "wait" => Ok(self.wait(lead, args).await),
+            "wait" => Ok(self.wait(token, lead, args).await),
             "get_result" => {
                 let id = args.get("task_id").and_then(Value::as_str).ok_or("task_id is required")?;
                 Ok(self.report(id))
@@ -1428,6 +1440,12 @@ fn max_wait_for(agent_id: &str) -> Duration {
         "codex" => Duration::from_secs(50),
         _ => Duration::from_secs(40),
     }
+}
+
+/// Whether a `wait` poll should return now.
+fn wait_is_over(any: bool, pending: bool, done: bool, has_message: bool, timed_out: bool) -> bool {
+    let finished = if any { done } else { !pending };
+    finished || has_message || timed_out
 }
 
 /// Trim a not-yet-finished task's report to what a poll needs.
@@ -2439,7 +2457,7 @@ fn tool_list() -> Value {
         },
         {
             "name": "wait",
-            "description": "Review with the changed_files line counts first; read only the files that matter instead of whole diffs. Wait for the given tasks to finish (up to the maximum for this lead, or timeout_seconds), then return their status and results. return_when \"any\" returns as soon as one finishes. Each call costs you a step, so prefer a single long wait over many short ones. If all_done is false, call wait again (done_ids lists the finished tasks).",
+            "description": "Review with the changed_files line counts first; read only the files that matter instead of whole diffs. Wait for the given tasks to finish (up to the maximum for this lead, or timeout_seconds), then return their status and results. return_when \"any\" returns as soon as one finishes. It also returns early when the user sends a message (see user_messages). Each call costs you a step, so prefer a single long wait over many short ones. If all_done is false, call wait again (done_ids lists the finished tasks).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3472,6 +3490,31 @@ mod tests {
     }
 
     #[test]
+    fn inbox_has_checks_without_draining() {
+        let inbox = Inbox::default();
+        let item = |id: &str, text: &str| InboxItem { id: id.into(), text: text.into(), attachments: vec![] };
+
+        assert!(!inbox.has("claude", "s1"));
+
+        inbox.push("claude", "s1", item("1", "first"));
+        assert!(inbox.has("claude", "s1"));
+        assert!(inbox.has("claude", "s1"), "has must not drain");
+        assert!(!inbox.has("claude", "s2"));
+        assert!(!inbox.has("codex", "s1"));
+
+        inbox.push("claude", "s1", item("2", "second"));
+        assert!(inbox.remove("claude", "s1", "1"));
+        assert!(inbox.has("claude", "s1"));
+        assert!(inbox.remove("claude", "s1", "2"));
+        assert!(!inbox.has("claude", "s1"));
+
+        inbox.push("claude", "s1", item("3", "third"));
+        assert!(inbox.has("claude", "s1"));
+        assert_eq!(inbox.take("claude", "s1"), vec![item("3", "third")]);
+        assert!(!inbox.has("claude", "s1"));
+    }
+
+    #[test]
     fn inject_user_messages_attaches_fields_or_wraps_non_objects() {
         let items = vec![
             InboxItem { id: "1".into(), text: "change plan".into(), attachments: vec!["/spec.md".into()] },
@@ -3531,6 +3574,117 @@ mod tests {
         assert_eq!(max_wait_for("dsh"), Duration::from_secs(40));
         assert_eq!(max_wait_for("antigravity"), Duration::from_secs(40));
         assert_eq!(max_wait_for("other"), Duration::from_secs(40));
+    }
+
+    #[test]
+    fn wait_is_over_checks_each_reason() {
+        // None of the reasons holds: keep waiting.
+        assert!(!wait_is_over(false, true, false, false, false));
+        assert!(!wait_is_over(false, true, true, false, false));
+        assert!(!wait_is_over(true, true, false, false, false));
+        assert!(!wait_is_over(true, false, false, false, false));
+
+        // Tasks finished alone.
+        assert!(wait_is_over(false, false, true, false, false));
+        assert!(wait_is_over(false, false, false, false, false));
+        assert!(wait_is_over(true, true, true, false, false));
+
+        // User message alone.
+        assert!(wait_is_over(false, true, false, true, false));
+        assert!(wait_is_over(true, true, false, true, false));
+
+        // Timeout alone.
+        assert!(wait_is_over(false, true, false, false, true));
+        assert!(wait_is_over(true, true, false, false, true));
+    }
+
+    #[tokio::test]
+    async fn wait_returns_early_on_inbox_message() {
+        use crate::context::{tests::Recorder, Dirs, Options};
+        use std::path::PathBuf;
+
+        let sink = Arc::new(Recorder::default());
+        let core = Core::new(
+            Dirs { config: PathBuf::new(), data: PathBuf::new() },
+            "0.0.0",
+            sink.clone(),
+            tokio::runtime::Handle::current(),
+            Options::default(),
+        );
+        let orch = Arc::new(Orchestra {
+            app: core,
+            port: 0,
+            leads: Default::default(),
+            tasks: Default::default(),
+            by_session: Default::default(),
+            inbox: Default::default(),
+            write_locks: Default::default(),
+            limits: Default::default(),
+            next_task: AtomicU64::new(1),
+            run_id: "test".into(),
+            worktrees_dir: PathBuf::new(),
+            _run_lock: None,
+        });
+
+        let t1 = test_task("t1", "claude", "lead-1");
+        let mut t2 = test_task("t2", "claude", "lead-1");
+        t2.info.status = "done".into();
+        t2.result = "finished ok".into();
+        {
+            let mut tasks = orch.tasks.lock().unwrap();
+            tasks.insert("t1".into(), t1);
+            tasks.insert("t2".into(), t2);
+        }
+
+        let lead = Lead {
+            agent_id: "claude".into(),
+            session_id: None,
+            cwd: "/work".into(),
+            team_id: "auto".into(),
+            slots: Arc::new(Semaphore::new(1)),
+            guide_checked: false,
+        };
+        orch.leads.lock().unwrap().insert("tok".into(), lead.clone());
+
+        let pusher = orch.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            pusher.bind_lead("tok", "lead-1");
+            pusher.inbox_push(
+                "claude",
+                "lead-1",
+                InboxItem { id: "m1".into(), text: "stop and pivot".into(), attachments: vec![] },
+            );
+        });
+
+        let started = Instant::now();
+        let res = orch
+            .wait("tok", &lead, &json!({ "task_ids": ["t1", "t2"], "timeout_seconds": 60 }))
+            .await;
+        assert!(started.elapsed() < Duration::from_secs(5), "wait took {:?}", started.elapsed());
+        assert_eq!(res["all_done"], json!(false));
+        assert_eq!(res["done_ids"], json!(["t2"]));
+        assert_eq!(res["tasks"][0]["task_id"], json!("t1"));
+        assert_eq!(res["tasks"][0]["status"], json!("running"));
+        assert!(res["tasks"][0].get("result").is_none());
+        assert_eq!(res["tasks"][1]["task_id"], json!("t2"));
+        assert_eq!(res["tasks"][1]["status"], json!("done"));
+        assert_eq!(res["tasks"][1]["result"], json!("finished ok"));
+        assert_eq!(orch.tasks.lock().unwrap()["t1"].info.status, "running");
+        assert!(orch.inbox.has("claude", "lead-1"), "wait must not drain the inbox");
+
+        let delivered = orch
+            .call_tool("tok", &lead, "wait", &json!({ "task_ids": ["t1", "t2"], "timeout_seconds": 60 }))
+            .await
+            .unwrap();
+        assert_eq!(delivered["user_messages"], json!([{ "text": "stop and pivot", "attachments": [] }]));
+        assert_eq!(delivered["user_messages_note"], json!(USER_MESSAGES_NOTE));
+        assert!(!orch.inbox.has("claude", "lead-1"), "call_tool drains the inbox");
+        let events = sink.0.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "inbox-delivered");
+        assert_eq!(events[0].1["agentId"], json!("claude"));
+        assert_eq!(events[0].1["sessionId"], json!("lead-1"));
     }
 
     #[test]
