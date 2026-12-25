@@ -7,8 +7,8 @@ use std::{
 };
 
 use baton_model::{
-    Attachment, Changes, ChatItem, ItemChange, NoticeTone, PlanEntry, Session, TaskInfo, Turn, group_turns,
-    regroup_from, session_key,
+    Attachment, Changes, ChatItem, DELIVERED_TAG, ItemChange, NoticeTone, PlanEntry, Session, TaskInfo, Turn,
+    group_turns, regroup_from, session_key,
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -326,9 +326,18 @@ impl ChatPane {
         let Some(session) = store.read(cx).state.session(&self.key) else { return };
         let running = session.busy;
         let count = session.items.len();
+        let delivered_tool_update = match change {
+            ItemChange::One(ix) if matches!(session.items.get(ix), Some(ChatItem::Tool { .. })) => {
+                let turn = self.turns.partition_point(|turn| turn.end <= ix);
+                self.turns.get(turn).is_some_and(|turn| {
+                    matches!(turn.user_item(&session.items), Some(ChatItem::User { tag: Some(tag), .. }) if tag == DELIVERED_TAG)
+                })
+            }
+            _ => false,
+        };
         let from = match change {
             // The common case while streaming: one item grew, the rows stay as they are.
-            ItemChange::One(ix) if count == self.items && running == self.running => {
+            ItemChange::One(ix) if count == self.items && running == self.running && !delivered_tool_update => {
                 self.details.remove(&ix);
                 if let Some(row) = self.rows.iter().rposition(|&row| self.row_item(row) == Some(ix)) {
                     self.heights.changed(row);
@@ -352,13 +361,23 @@ impl ChatPane {
         for ix in self.texts.keys().copied().filter(|&ix| ix >= from).collect::<Vec<_>>() {
             self.sync_text(ix, cx);
         }
-        for ix in self.turns[first_turn..].iter().filter_map(|turn| turn.answer).collect::<Vec<_>>() {
+        for ix in self.turns[first_turn..]
+            .iter()
+            .flat_map(|turn| turn.replies.iter().copied().chain(turn.answer))
+            .collect::<Vec<_>>()
+        {
             self.text(ix, cx);
         }
         self.running = running;
         self.sync_running_head(cx);
         let regrouped = self.group_tasks(cx).unwrap_or(first_turn);
         self.sync_rows(first_turn.min(regrouped), cx);
+        if delivered_tool_update
+            && let ItemChange::One(ix) = change
+            && let Some(row) = self.rows.iter().rposition(|&row| self.row_item(row) == Some(ix))
+        {
+            self.heights.changed(row);
+        }
     }
 
     // ---- task cards ----
@@ -513,7 +532,7 @@ impl ChatPane {
         match row {
             Row::User(turn) => self.turns[turn].user,
             Row::Answer(turn) => self.turns[turn].answer,
-            Row::Step(_, item) => Some(item),
+            Row::Reply(_, item) | Row::Step(_, item) => Some(item),
             _ => None,
         }
     }
@@ -632,6 +651,7 @@ impl ChatPane {
             // Markdown is made before the session is borrowed for the rest of the row.
             let text = match row {
                 Row::Answer(t) => self.turns[t].answer.and_then(|ix| self.text(ix, cx)),
+                Row::Reply(_, ix) => self.text(ix, cx),
                 Row::Step(_, ix) if self.is_note(ix, cx) => self.text(ix, cx),
                 Row::User(t) if self.is_brief(self.turns[t].start, cx) => self.text(self.turns[t].start, cx),
                 Row::Marker(_, ix) if self.open_items.get(&ix) == Some(&true) => self.text(ix, cx),
@@ -673,7 +693,11 @@ impl ChatPane {
                         .into_any_element()
                 }),
                 Row::Tasks(t) => self.cards.get(&self.turns[t].key).map(|(card, _)| card.clone().into_any_element()),
-                Row::Answer(t) => text.map(|text| self.render_answer(t, &text, cx)),
+                Row::Reply(_, ix) => text.map(|text| self.render_answer(ix, &text, false, cx)),
+                Row::Answer(t) => self.turns[t]
+                    .answer
+                    .zip(text)
+                    .map(|(ix, text)| self.render_answer(ix, &text, t + 1 == self.turns.len() && !self.running, cx)),
                 Row::Notice(_, ix) => session.items.get(ix).map(|item| self.render_notice(ix, item, cx)),
                 Row::Typing(_) => Some(div().text_size(crate::theme::text(13.)).text_color(t_tok.muted).child("응답 중…").into_any_element()),
                 Row::Pending => Some(self.pending.clone().into_any_element()),
@@ -1003,10 +1027,8 @@ impl ChatPane {
         }
     }
 
-    fn render_answer(&self, t_ix: usize, text: &Entity<TextViewState>, cx: &App) -> AnyElement {
+    fn render_answer(&self, ix: usize, text: &Entity<TextViewState>, keep_footer: bool, cx: &App) -> AnyElement {
         let t = tokens(cx);
-        let ix = self.turns[t_ix].answer.unwrap_or_default();
-        let is_last_done = t_ix + 1 == self.turns.len() && !self.running;
         let (store, key) = (self.store.clone(), self.key.clone());
         let source = move |_: &mut Window, cx: &mut App| {
             let session = store.read(cx).state.session(&key);
@@ -1020,7 +1042,7 @@ impl ChatPane {
             .items_center()
             .gap(px(4.))
             .text_color(t.muted)
-            .when(!is_last_done, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
+            .when(!keep_footer, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
             .child(
                 div()
                     .id(("copy-wrap", ix))

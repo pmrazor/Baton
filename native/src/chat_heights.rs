@@ -487,7 +487,7 @@ pub fn row_shape(row: Row, item: Option<&ChatItem>, at: RowContext, look: &Look)
             shape.fixed += if attachments.is_empty() { 0. } else { look.text(12.5) + 16. };
             shape.markdown(text, 14.5, 30., look);
         }
-        (Row::Answer(_), Some(item)) => {
+        (Row::Answer(_) | Row::Reply(..), Some(item)) => {
             shape.fixed += 34.; // the copy button
             shape.markdown(item.text().unwrap_or_default(), 15., 0., look);
         }
@@ -538,7 +538,7 @@ fn step(shape: &mut Shape, item: &ChatItem, open: bool, look: &Look) {
 /// A first idea of a row's height, from no more than the length of its text.
 fn guess(row: Row, item: Option<&ChatItem>, width: f32) -> f32 {
     let text = match (row, item) {
-        (Row::User(_) | Row::Answer(_), Some(item)) => item.text(),
+        (Row::User(_) | Row::Answer(_) | Row::Reply(..), Some(item)) => item.text(),
         (Row::Step(..), Some(ChatItem::Assistant { text, .. })) => Some(text.as_str()),
         _ => None,
     };
@@ -945,6 +945,8 @@ mod tests {
         assert_eq!(height(Row::User(1), &user, false), 14. + 20. + 2. * 24. + 4. + 26.);
         let answer = item(json!({ "kind": "assistant", "id": "a", "text": "답" }));
         assert_eq!(height(Row::Answer(1), &answer, false), 14. + 26. + 34.);
+        assert_eq!(height(Row::Reply(1, 2), &answer, false), height(Row::Answer(1), &answer, false));
+        assert_eq!(guess(Row::Reply(1, 2), Some(&answer), 700.), guess(Row::Answer(1), Some(&answer), 700.));
         let thought = item(json!({ "kind": "thought", "id": "t", "text": "생각\n둘" }));
         assert_eq!(height(Row::Step(1, 1), &thought, false), 8. + 22. + 4.);
         assert_eq!(height(Row::Step(1, 1), &thought, true), 8. + 26. + 10. + 2. * 22.);

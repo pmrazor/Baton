@@ -12,6 +12,7 @@ use baton_model::{ChatItem, TaskInfo, Turn};
 pub enum Row {
     User(usize),
     Marker(usize, usize),
+    Reply(usize, usize),
     ProcessHead(usize),
     Step(usize, usize),
     /// The card of the tasks a lead handed out in this turn.
@@ -28,7 +29,7 @@ impl Row {
     pub fn turn(self) -> usize {
         match self {
             Self::User(t) | Self::ProcessHead(t) | Self::Tasks(t) | Self::Answer(t) => t,
-            Self::Marker(t, _) | Self::Step(t, _) | Self::Notice(t, _) => t,
+            Self::Marker(t, _) | Self::Reply(t, _) | Self::Step(t, _) | Self::Notice(t, _) => t,
             Self::Typing(t) => t,
             // After every turn.
             Self::Pending => usize::MAX,
@@ -56,6 +57,7 @@ pub fn turn_rows(ix: usize, turn: &Turn, running: bool, open: bool, tasks: bool,
     let mut rows = Vec::new();
     rows.extend(turn.user.map(|_| Row::User(ix)));
     rows.extend(turn.markers.iter().map(|&item| Row::Marker(ix, item)));
+    rows.extend(turn.replies.iter().map(|&item| Row::Reply(ix, item)));
     if !turn.process.is_empty() {
         rows.push(Row::ProcessHead(ix));
         if open {
@@ -165,5 +167,32 @@ mod tests {
         assert_eq!(difference(&new, &old), Some((3..4, 3..3)));
         assert_eq!(difference(&old, &old), None);
         assert_eq!(difference(&[], &old), Some((0..0, 0..4)));
+    }
+
+    #[test]
+    fn reply_rows_sit_before_the_process_folded_and_open() {
+        let turn = Turn {
+            user: Some(0),
+            markers: vec![1],
+            replies: vec![2],
+            process: vec![3],
+            answer: Some(4),
+            ..Turn::default()
+        };
+        assert_eq!(
+            turn_rows(0, &turn, false, false, false, false),
+            [Row::User(0), Row::Marker(0, 1), Row::Reply(0, 2), Row::ProcessHead(0), Row::Answer(0)]
+        );
+        assert_eq!(
+            turn_rows(0, &turn, false, true, false, false),
+            [Row::User(0), Row::Marker(0, 1), Row::Reply(0, 2), Row::ProcessHead(0), Row::Step(0, 3), Row::Answer(0)]
+        );
+        assert_eq!(Row::Reply(2, 5).turn(), 2);
+
+        let running_only_reply = Turn { user: Some(0), replies: vec![1], ..Turn::default() };
+        assert_eq!(
+            turn_rows(0, &running_only_reply, true, true, false, false),
+            [Row::User(0), Row::Reply(0, 1), Row::Typing(0)]
+        );
     }
 }

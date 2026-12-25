@@ -415,6 +415,61 @@ fn a_revealed_step_opens_its_process_and_is_highlighted_for_a_moment(cx: &mut Te
     assert_eq!(flash(cx), Some(3), "a message that is gone changes nothing");
 }
 
+#[gpui::test]
+fn delivered_reply_stays_visible_when_the_process_folds(cx: &mut TestAppContext) {
+    let (Chat { api, store, key, pane }, cx) = chat(cx);
+    send(&store, &key, "원래 요청", cx);
+    store.update(cx, |store, cx| {
+        store.apply(
+            Action::InboxDelivered {
+                key: key.clone(),
+                items: vec![baton_model::InboxItem {
+                    id: "in1".into(),
+                    text: "중간 질문".into(),
+                    attachments: Vec::new(),
+                }],
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    say(&store, &key, "확인했어요", cx);
+    cx.run_until_parked();
+    assert_eq!(rows(&pane, cx), [Row::User(0), Row::User(1), Row::Answer(1)]);
+    let reply_state = pane.read_with(cx, |pane, _| pane.texts[&2].state.clone());
+
+    stream(
+        &store,
+        &key,
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "w1",
+            "title": "mcp__baton__wait",
+            "status": "completed",
+            "content": [],
+        }),
+        cx,
+    );
+    cx.run_until_parked();
+    assert_eq!(
+        rows(&pane, cx),
+        [Row::User(0), Row::User(1), Row::Reply(1, 2), Row::ProcessHead(1), Row::Step(1, 3)]
+    );
+    assert_eq!(pane.read_with(cx, |pane, _| pane.texts[&2].state.entity_id()), reply_state.entity_id());
+    assert_eq!(reply_state.read_with(cx, |state, _| state.rendered_text().source().to_string()), "확인했어요");
+
+    say(&store, &key, "최종 답변", cx);
+    finish(&api, end_turn(), cx);
+    cx.run_until_parked();
+    let folded = [Row::User(0), Row::User(1), Row::Reply(1, 2), Row::ProcessHead(1), Row::Answer(1)];
+    assert_eq!(rows(&pane, cx), folded);
+
+    let reply_id = store.read_with(cx, |s, _| s.state.session(&key).unwrap().items[2].id().unwrap().to_owned());
+    pane.update(cx, |pane, cx| pane.reveal(&reply_id, cx));
+    assert_eq!(rows(&pane, cx), folded);
+    assert_eq!(pane.read_with(cx, |pane, _| pane.flash.as_ref().map(|(item, _)| *item)), Some(2));
+}
+
 // ---- the scrollbar ----
 
 /// A long and varied conversation, always the same one.

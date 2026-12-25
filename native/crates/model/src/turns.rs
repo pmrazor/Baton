@@ -3,7 +3,7 @@
 //! Turns store indices rather than cloned items so streaming updates can regroup only the affected
 //! trailing turn cheaply.
 
-use crate::types::ChatItem;
+use crate::types::{ChatItem, DELIVERED_TAG};
 
 /// One grouped turn referencing indices into the session's `items` slice.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -17,6 +17,8 @@ pub struct Turn {
     pub user: Option<usize>,
     /// Indices of `Compaction` items shown right under the message that triggered them.
     pub markers: Vec<usize>,
+    /// Indices of early `Assistant` replies in a delivered-message turn, shown right under the message.
+    pub replies: Vec<usize>,
     /// Indices of interim thoughts, tool calls, plans, and non-trailing assistant text.
     pub process: Vec<usize>,
     /// Index of the trailing `Assistant` item in this turn, if any.
@@ -39,6 +41,11 @@ impl Turn {
     /// Borrow the trailing assistant answer text.
     pub fn answer_text<'a>(&self, items: &'a [ChatItem]) -> Option<&'a str> {
         self.answer_item(items).and_then(ChatItem::text)
+    }
+
+    /// Borrow the early reply items for this turn.
+    pub fn reply_items<'a>(&self, items: &'a [ChatItem]) -> Vec<&'a ChatItem> {
+        self.replies.iter().filter_map(|&i| items.get(i)).collect()
     }
 
     /// Borrow the process items for this turn.
@@ -153,6 +160,59 @@ pub fn regroup_from(items: &[ChatItem], turns: &mut Vec<Turn>, changed_from: usi
     turns.extend(group_turns_from(items, rescan_start));
 }
 
+/// Whether `title` names Baton's `wait` MCP tool across agent title formats:
+/// `mcp__baton__wait` (Claude), `mcp_baton_wait` / `Run mcp_baton_wait` (Antigravity),
+/// `baton.wait`, `baton/wait`, `Baton: wait`, `baton::wait`, `baton wait`,
+/// and parenthesised server forms such as `wait (baton MCP Server)` or `wait (baton)`.
+fn is_baton_wait(title: &str) -> bool {
+    const SERVER: &str = "baton";
+    const TOOL: &str = "wait";
+    let lower = title.to_ascii_lowercase();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let prefixed = lower.match_indices(SERVER).any(|(i, _)| {
+        if lower[..i].chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric()) {
+            return false;
+        }
+        let after = &lower[i + SERVER.len()..];
+        let mut sep_chars = 0usize;
+        let mut sep_bytes = 0usize;
+        for ch in after.chars() {
+            if ch.is_ascii_alphanumeric() {
+                break;
+            }
+            sep_chars += 1;
+            sep_bytes += ch.len_utf8();
+            if sep_chars > 3 {
+                return false;
+            }
+        }
+        if sep_chars == 0 {
+            return false;
+        }
+        let rest = &after[sep_bytes..];
+        rest.starts_with(TOOL) && !rest[TOOL.len()..].starts_with(word)
+    });
+    if prefixed {
+        return true;
+    }
+    lower.match_indices(TOOL).any(|(i, _)| {
+        if lower[..i].chars().next_back().is_some_and(word) {
+            return false;
+        }
+        let after = &lower[i + TOOL.len()..];
+        if after.starts_with(word) {
+            return false;
+        }
+        let Some(inside) = after.trim_start().strip_prefix('(') else {
+            return false;
+        };
+        let Some(rest) = inside.trim_start().strip_prefix(SERVER) else {
+            return false;
+        };
+        rest.chars().next().is_some_and(|c| c == ')' || c.is_whitespace()) && rest.contains(')')
+    })
+}
+
 fn finish_turn(turns: &mut Vec<Turn>, mut turn: Turn, items: &[ChatItem], first_rest_id: Option<&str>) {
     let has_content = turn.user.is_some()
         || !turn.markers.is_empty()
@@ -169,6 +229,30 @@ fn finish_turn(turns: &mut Vec<Turn>, mut turn: Turn, items: &[ChatItem], first_
     {
         turn.process.pop();
         turn.answer = Some(last_idx);
+    }
+    if let Some(ChatItem::User { tag: Some(tag), .. }) = turn.user_item(items)
+        && tag == DELIVERED_TAG
+        && !turn.process.is_empty()
+    {
+        let is_reply = |&idx: &usize| {
+            matches!(items.get(idx), Some(ChatItem::Assistant { text, .. }) if !text.trim().is_empty())
+        };
+        let wait_pos = turn.process.iter().position(|&idx| {
+            matches!(items.get(idx), Some(ChatItem::Tool { title, .. }) if is_baton_wait(title))
+        });
+        match wait_pos {
+            Some(w) => {
+                turn.replies = turn.process[..w].iter().copied().filter(is_reply).collect();
+            }
+            None => {
+                if let Some(&idx) = turn.process.iter().find(|idx| is_reply(idx)) {
+                    turn.replies.push(idx);
+                }
+            }
+        }
+        if !turn.replies.is_empty() {
+            turn.process.retain(|idx| !turn.replies.contains(idx));
+        }
     }
     turns.push(turn);
 }
@@ -398,5 +482,184 @@ mod tests {
         assert_eq!(turns, group_turns(&items));
         assert_eq!(turns.len(), 3);
         assert_eq!(turns[2].key, "u3");
+    }
+
+    fn delivered(id: &str, text: &str) -> ChatItem {
+        ChatItem::User {
+            id: id.to_owned(),
+            text: text.to_owned(),
+            started_at: None,
+            duration_ms: None,
+            attachments: Vec::new(),
+            tag: Some(DELIVERED_TAG.to_owned()),
+            extra: Map::new(),
+        }
+    }
+
+    #[test]
+    fn recognises_baton_wait_titles() {
+        for yes in [
+            "mcp__baton__wait",
+            "Run mcp_baton_wait",
+            "baton.wait",
+            "baton/wait",
+            "Baton: wait",
+            "baton::wait",
+            "baton wait",
+            "baton — wait",
+            "wait (baton MCP Server)",
+            "wait (baton)",
+        ] {
+            assert!(is_baton_wait(yes), "{yes}");
+        }
+        for no in [
+            "mcp__baton__delegate",
+            "mcp_other_wait",
+            "rm -rf baton_wait_x",
+            "mybaton_wait",
+            "baton_waits",
+            "baton",
+            "wait",
+            "wait (other MCP Server)",
+            "await (baton)",
+            "wait (baton-other)",
+            "wait (baton MCP Server",
+        ] {
+            assert!(!is_baton_wait(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn delivered_turn_promotes_replies_before_wait() {
+        let items = vec![
+            delivered("u1", "q"),
+            assistant("a1", "확인했어요"),
+            tool("t1", "mcp__baton__wait"),
+            assistant("a2", "최종 답"),
+        ];
+        let turns = group_turns(&items);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].replies, vec![1]);
+        assert_eq!(turns[0].process, vec![2]);
+        assert_eq!(turns[0].answer, Some(3));
+        assert_eq!(turns[0].reply_items(&items).len(), 1);
+
+        // Two texts before wait are both replies; intervening non-wait tool stays in process.
+        let items = vec![
+            delivered("u1", "q"),
+            assistant("a1", "첫 답"),
+            tool("r1", "Read a.rs"),
+            assistant("a2", "둘째 답"),
+            tool("w1", "wait (baton MCP Server)"),
+            assistant("a3", "중간 보고"),
+            assistant("a4", "최종 답"),
+        ];
+        let turns = group_turns(&items);
+        assert_eq!(turns[0].replies, vec![1, 3]);
+        assert_eq!(turns[0].process, vec![2, 4, 5]);
+        assert_eq!(turns[0].answer, Some(6));
+    }
+
+    #[test]
+    fn delivered_turn_without_wait_promotes_only_first_reply() {
+        let items = vec![
+            delivered("u1", "q"),
+            assistant("a1", "첫 답"),
+            tool("t1", "Read a.rs"),
+            assistant("a2", "둘째"),
+            assistant("a3", "최종"),
+        ];
+        let turns = group_turns(&items);
+        assert_eq!(turns[0].replies, vec![1]);
+        assert_eq!(turns[0].process, vec![2, 3]);
+        assert_eq!(turns[0].answer, Some(4));
+
+        // Only a trailing text stays as answer with no replies.
+        let items = vec![delivered("u1", "q"), assistant("a1", "답")];
+        let turns = group_turns(&items);
+        assert!(turns[0].replies.is_empty());
+        assert!(turns[0].process.is_empty());
+        assert_eq!(turns[0].answer, Some(1));
+    }
+
+    #[test]
+    fn normal_turns_and_blank_replies_stay_unchanged() {
+        let items = vec![
+            user("u1", "q"),
+            assistant("a1", "먼저 볼게요"),
+            tool("w1", "mcp__baton__wait"),
+            assistant("a2", "답"),
+        ];
+        let turns = group_turns(&items);
+        assert!(turns[0].replies.is_empty());
+        assert_eq!(turns[0].process, vec![1, 2]);
+        assert_eq!(turns[0].answer, Some(3));
+
+        // Blank assistant items before wait are left in process.
+        let items = vec![
+            delivered("u1", "q"),
+            assistant("a1", "   \n"),
+            assistant("a2", "진짜 답"),
+            tool("w1", "baton.wait"),
+            assistant("a3", "끝"),
+        ];
+        let turns = group_turns(&items);
+        assert_eq!(turns[0].replies, vec![2]);
+        assert_eq!(turns[0].process, vec![1, 3]);
+        assert_eq!(turns[0].answer, Some(4));
+
+        // Blank assistant without wait is skipped in favour of the first non-blank one.
+        let items = vec![
+            delivered("u1", "q"),
+            assistant("a1", ""),
+            assistant("a2", "진짜 답"),
+            assistant("a3", "나중"),
+            assistant("a4", "끝"),
+        ];
+        let turns = group_turns(&items);
+        assert_eq!(turns[0].replies, vec![2]);
+        assert_eq!(turns[0].process, vec![1, 3]);
+        assert_eq!(turns[0].answer, Some(4));
+    }
+
+    #[test]
+    fn regroup_from_matches_full_group_turns_for_delivered_turn() {
+        let sequence = vec![
+            user("u0", "start"),
+            assistant("a0", "working"),
+            delivered("u1", "ping"),
+            assistant("a1", "   "),
+            assistant("a2", "ack"),
+            tool("r1", "Read a.rs"),
+            assistant("a3", "note"),
+            tool("w1", "도구 실행"),
+            assistant("a4", "after wait"),
+            assistant("a5", "final"),
+        ];
+        let mut items = Vec::new();
+        let mut turns = Vec::new();
+        for item in sequence {
+            let at = items.len();
+            items.push(item);
+            regroup_from(&items, &mut turns, at);
+            assert_eq!(turns, group_turns(&items), "after appending index {at}");
+        }
+
+        // Updating the tool title in place to wait promotes a3 into replies.
+        if let ChatItem::Tool { title, .. } = &mut items[7] {
+            *title = "mcp__baton__wait".to_owned();
+        }
+        regroup_from(&items, &mut turns, 7);
+        assert_eq!(turns, group_turns(&items));
+        assert_eq!(turns[1].replies, vec![4, 6]);
+        assert_eq!(turns[1].process, vec![3, 5, 7, 8]);
+
+        // Filling blank assistant text in place promotes it too.
+        if let ChatItem::Assistant { text, .. } = &mut items[3] {
+            text.push_str("filled");
+        }
+        regroup_from(&items, &mut turns, 3);
+        assert_eq!(turns, group_turns(&items));
+        assert_eq!(turns[1].replies, vec![3, 4, 6]);
     }
 }
