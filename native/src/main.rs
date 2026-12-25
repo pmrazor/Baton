@@ -6,6 +6,7 @@
 mod about;
 mod bench;
 mod chat_banners;
+mod chat_heights;
 mod chat_pane;
 mod chat_rows;
 mod chat_search;
@@ -28,6 +29,7 @@ mod git_graph;
 mod git_model;
 mod git_panel;
 mod import_dialog;
+mod korean;
 mod mcp_edit;
 mod notify;
 mod panel_views;

@@ -700,6 +700,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "libc",
+ "rust-i18n",
  "serde",
  "serde_json",
  "similar",

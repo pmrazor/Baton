@@ -850,6 +850,7 @@ pub fn run() {
     };
     gpui_platform::application().with_assets(ShellAssets).run(move |cx: &mut App| {
         gpui_component::init(cx);
+        crate::korean::install();
         theme::register_fonts(cx);
         cx.set_app_identity(baton_bridge::NATIVE_IDENTIFIER, "Baton Preview");
         let terminals = backend.as_ref().map(|(backend, _)| backend.terminals());

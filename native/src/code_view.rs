@@ -18,14 +18,14 @@ use gpui_component::{
     Icon, Selectable as _, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     diff::{Diff, DiffFile, DiffMode, DiffState},
-    input::{Editor, EditorState, InputEvent, LineDecoration, LineDecorationProvider, Rope},
+    input::{Editor, EditorState, InputEvent, LineDecoration, LineDecorationProvider, Rope, RopeExt as _},
 };
 use gpui_kit_assets::IconName;
 
 use crate::{
     code::{Code, CodeEvent, Doc, DocKind, Place, is_within},
     code_diff,
-    code_text::{self, Mark, MarkKind, blame_line, from_disk, language, marks_in, offset_of, place_of, to_disk},
+    code_text::{self, Mark, MarkKind, blame_line, from_disk, language, marks_in, offset_of, to_disk},
     shell_menu::{Trigger, icon_button},
     theme::{Tokens, tokens},
 };
@@ -33,6 +33,8 @@ use crate::{
 const KEY_CONTEXT: &str = "CodeView";
 const COMPARE_DELAY: Duration = Duration::from_millis(150);
 const MARKS_DELAY: Duration = Duration::from_millis(300);
+/// How long a reload may look for where the cursor's text went.
+const FOLLOW_TIME: Duration = Duration::from_millis(100);
 
 actions!(baton_code_view, [Save]);
 
@@ -61,6 +63,11 @@ struct Buffer {
     /// The text as last read or written, with `\n` line ends if `crlf`.
     saved: String,
     crlf: bool,
+    /// The file had `\r\n` line ends until a change on disk mixed them. Text that is free of `\r`
+    /// again, as after undoing that change, is saved with them.
+    was_crlf: bool,
+    /// Where a reload scrolled to, until the editor is drawn and has really gone there.
+    scroll: Option<Point<Pixels>>,
     mtime: u64,
     dirty: bool,
     /// Grows with every edit.
@@ -104,6 +111,8 @@ impl Buffer {
             error: None,
             saved: String::new(),
             crlf: false,
+            was_crlf: false,
+            scroll: None,
             mtime: 0,
             dirty: false,
             edits: 0,
@@ -140,6 +149,54 @@ impl Buffer {
     fn differs(&self, cx: &App) -> bool {
         self.editor.as_ref().is_some_and(|editor| !same(editor.read(cx).text(), &self.saved))
     }
+}
+
+/// Gives the editor the text read from disk as one step of its undo history, replacing only the
+/// lines that differ. The cursor, the selection and the first visible line stay on their text.
+/// `scrolled` is where an earlier reload scrolled, if the editor wasn't drawn since. Returns where
+/// this one scrolls.
+fn reload(
+    editor: &mut EditorState,
+    text: &str,
+    scrolled: Option<Point<Pixels>>,
+    window: &mut Window,
+    cx: &mut Context<EditorState>,
+) -> Point<Pixels> {
+    // It would otherwise take the place of the composed text.
+    if editor.is_composing() {
+        editor.unmark_text(window, cx);
+    }
+    let mut scroll = scrolled.unwrap_or_else(|| editor.scroll_offset());
+    let old = editor.text().to_string();
+    let Some(change) = code_text::changed_lines(&old, text) else { return scroll };
+    let selected = editor.selected_range();
+    let reversed = !selected.is_empty() && editor.cursor() == selected.start;
+    // Unknown until the editor was drawn once, and then it hasn't scrolled.
+    let line_height = editor.cursor_layout().map(|(_, height)| height);
+    let top = line_height.map_or(0, |height| (-scroll.y / height).max(0.) as usize);
+    let top = top.min(editor.text().lines_len() - 1);
+    let offsets = [selected.start, selected.end, editor.text().line_start_offset(top)];
+    let deadline = Instant::now() + FOLLOW_TIME;
+    let [start, end, top_after] = code_text::follow(&old, text, &change, offsets, deadline);
+
+    let (before, after) = change;
+    if before == (0..old.len()) {
+        editor.replace_all(text.to_owned(), window, cx);
+    } else {
+        // Not `replace`, which works on the selection: undo would then select the replaced lines
+        // instead of putting the cursor back.
+        let rope = editor.text();
+        let range = rope.offset_to_offset_utf16(before.start)..rope.offset_to_offset_utf16(before.end);
+        editor.replace_text_in_range(Some(range), &text[after], window, cx);
+    }
+
+    editor.set_selected_range_with_direction(start..end, reversed, cx);
+    if let Some(height) = line_height {
+        let row = editor.text().offset_to_point(top_after).row;
+        scroll.y -= height * (row as f32 - top as f32);
+    }
+    editor.set_scroll_offset(scroll, cx);
+    scroll
 }
 
 /// Compares without copying the text.
@@ -381,7 +438,9 @@ impl CodeView {
         cx: &mut Context<Self>,
     ) {
         let Some(buffer) = self.buffers.iter_mut().find(|buffer| buffer.id == id) else { return };
-        let unsaved = buffer.differs(cx);
+        // Text that an input method is still putting together counts, even if it looks saved.
+        let composing = buffer.editor.as_ref().is_some_and(|editor| editor.read(cx).is_composing());
+        let unsaved = composing || buffer.differs(cx);
         let retry = std::mem::take(&mut buffer.retry);
         let content = match result {
             Ok(content) => content,
@@ -403,13 +462,11 @@ impl CodeView {
                 return cx.notify();
             }
             if (!unsaved || replace) && !same(editor.read(cx).text(), &text) {
-                editor.update(cx, |editor, cx| {
-                    let place = place_of(editor.text(), editor.cursor());
-                    let scroll = editor.scroll_offset();
-                    editor.set_value(text.clone(), window, cx);
-                    let cursor = offset_of(editor.text(), place);
-                    editor.set_selected_range(cursor..cursor, cx);
-                    editor.set_scroll_offset(scroll, cx);
+                let scroll = buffer.scroll;
+                buffer.scroll = Some(editor.update(cx, |editor, cx| reload(editor, &text, scroll, window, cx)));
+                // The change event marks the buffer as edited. This runs right after it.
+                cx.defer_in(window, move |this, _, cx| {
+                    this.compare(id, cx);
                 });
             }
         } else {
@@ -439,6 +496,7 @@ impl CodeView {
             buffer.editor = Some(editor);
             buffer.error = None;
         }
+        buffer.was_crlf = !crlf && (buffer.crlf || buffer.was_crlf) && text.contains('\r');
         buffer.saved = text;
         buffer.crlf = crlf;
         buffer.mtime = content.mtime;
@@ -585,7 +643,8 @@ impl CodeView {
         let text = editor.read(cx).text().to_string();
         let expected = (!overwrite && buffer.bar != Some(Bar::Deleted)).then_some(buffer.mtime);
         let folder = buffer.folder.clone();
-        let writing = work.write_file(&folder, &buffer.path, &to_disk(&text, buffer.crlf), expected);
+        let crlf = buffer.crlf || (buffer.was_crlf && !text.contains('\r'));
+        let writing = work.write_file(&folder, &buffer.path, &to_disk(&text, crlf), expected);
         buffer.saving = true;
         // What is being read is older than what is written now.
         buffer.read_task = Task::ready(());
@@ -596,6 +655,8 @@ impl CodeView {
                     Ok(mtime) => {
                         if let Some(buffer) = this.buffer(id) {
                             buffer.saved = text;
+                            buffer.crlf = crlf;
+                            buffer.was_crlf &= !crlf;
                             buffer.mtime = mtime;
                             buffer.bar = None;
                             buffer.saving = false;
@@ -823,6 +884,9 @@ impl CodeView {
             }
             (Ok((patch, files)), _) => {
                 let state = cx.new(|cx| DiffState::new(files, cx).with_mode(mode).with_context_lines(Some(3)));
+                // It learns its width while it is drawn, too late for that drawing: without another one
+                // the lines would be coloured only as far as their text goes.
+                cx.observe(&state, |_, _, cx| cx.notify()).detach();
                 *body = DiffBody::Ready { patch, state };
             }
             (Err(message), _) => *body = DiffBody::Message(message),
@@ -976,6 +1040,10 @@ impl Render for CodeView {
         {
             self.renders += 1;
         }
+        // Drawing it takes the editor to where the last reload scrolled.
+        if let Some(at) = self.front_buffer(cx) {
+            self.buffers[at].scroll = None;
+        }
         let t = tokens(cx);
         let root = div()
             .flex()
@@ -1022,6 +1090,7 @@ impl Render for CodeView {
 mod tests {
     use super::*;
     use crate::code::tests::{TempFolder, code_on};
+    use crate::code_text::place_of;
     use gpui_component::Root;
     use std::prelude::v1::test;
 
@@ -1060,6 +1129,21 @@ mod tests {
         fn text(&mut self) -> String {
             let editor = self.editor();
             editor.read_with(self.cx, |editor, _| editor.text().to_string())
+        }
+
+        fn place(&mut self) -> Place {
+            let editor = self.editor();
+            editor.read_with(self.cx, |editor, _| place_of(editor.text(), editor.cursor()))
+        }
+
+        fn undo(&mut self) {
+            self.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" });
+            self.wait(COMPARE_DELAY * 2);
+        }
+
+        fn redo(&mut self) {
+            self.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-shift-z" } else { "ctrl-y" });
+            self.wait(COMPARE_DELAY * 2);
         }
 
         fn bar(&mut self) -> Option<Bar> {
@@ -1142,8 +1226,7 @@ mod tests {
         w.disk_changed(&folder);
         assert_eq!(w.text(), "one\ntwo\nthree\nfour\n");
         assert_eq!((w.bar(), w.dirty()), (None, false));
-        let editor = w.editor();
-        assert_eq!(editor.read_with(w.cx, |editor, _| place_of(editor.text(), editor.cursor())), Place { line: 2, column: 3 });
+        assert_eq!(w.place(), Place { line: 2, column: 3 });
 
         w.cx.simulate_input("X");
         folder.write("a.txt", "outside");
@@ -1159,6 +1242,161 @@ mod tests {
         w.view.update_in(w.cx, |view, window, cx| view.focus(window, cx));
         w.save();
         assert_eq!((folder.read("a.txt").as_str(), w.bar()), ("outside", None));
+    }
+
+    #[gpui::test]
+    fn an_outside_change_is_one_undo_step_of_its_own(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("reload-undo", &[("a.txt", "one\ntwo\n")]);
+        let mut w = mount(&folder, cx);
+        w.open(Doc::file("a.txt"), None);
+        // Loading it is not a step.
+        w.undo();
+        assert_eq!((w.text().as_str(), w.dirty()), ("one\ntwo\n", false));
+
+        w.cx.simulate_input("a");
+        w.save();
+        folder.write("a.txt", "aone\ntwo\nthree\n");
+        w.disk_changed(&folder);
+        assert_eq!((w.text().as_str(), w.bar(), w.dirty()), ("aone\ntwo\nthree\n", None, false));
+        assert_eq!(w.place(), Place { line: 1, column: 2 });
+        // Right where the cursor is, and still not part of the change or of what was typed before.
+        w.cx.simulate_input("b");
+        w.undo();
+        assert_eq!((w.text().as_str(), w.dirty()), ("aone\ntwo\nthree\n", false));
+
+        w.undo();
+        assert_eq!((w.text().as_str(), w.dirty()), ("aone\ntwo\n", true));
+        assert_eq!(w.place(), Place { line: 1, column: 2 });
+        w.undo();
+        assert_eq!(w.text(), "one\ntwo\n");
+        w.redo();
+        w.redo();
+        assert_eq!((w.text().as_str(), w.dirty()), ("aone\ntwo\nthree\n", false));
+
+        // What was undone is saved like any edit.
+        w.undo();
+        w.save();
+        assert_eq!((folder.read("a.txt").as_str(), w.bar(), w.dirty()), ("aone\ntwo\n", None, false));
+    }
+
+    #[gpui::test]
+    fn small_outside_changes_are_not_taken_for_typing(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("reload-small", &[("a.txt", ""), ("b.txt", "x\n")]);
+        let mut w = mount(&folder, cx);
+        for (path, typed, outside) in [("a.txt", "a", "ab"), ("b.txt", "a", "ax\nb")] {
+            w.open(Doc::file(path), None);
+            w.cx.simulate_input(typed);
+            w.save();
+            let saved = w.text();
+            folder.write(path, outside);
+            w.disk_changed(&folder);
+            assert_eq!(w.text(), outside);
+            w.undo();
+            assert_eq!(w.text(), saved, "{path}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_reload_keeps_the_selection_and_the_lines_on_screen(cx: &mut TestAppContext) {
+        let long: String = (1..=500).map(|n| format!("{n}\n")).collect();
+        let folder = TempFolder::new("reload-scroll", &[("a.txt", &long), ("b.txt", "")]);
+        let mut w = mount(&folder, cx);
+        w.open(Doc::file("a.txt"), Some(Place { line: 300, column: 1 }));
+        w.cx.simulate_keystrokes("shift-right shift-right");
+        let editor = w.editor();
+        let shown = |w: &mut Window| {
+            editor.read_with(w.cx, |editor, _| {
+                let first = editor.visible_row_range().unwrap().start;
+                let line = editor.text().slice_line(first).to_string();
+                (line, editor.selected_value().to_string(), editor.text().offset_to_point(editor.cursor()).row)
+            })
+        };
+        let (first, selected, row) = shown(&mut w);
+        assert_eq!((selected.as_str(), row), ("30", 299));
+
+        folder.write("a.txt", &format!("new\nnew\n{long}"));
+        w.disk_changed(&folder);
+        assert_eq!(shown(&mut w), (first.clone(), selected.clone(), 301));
+
+        // Twice while another file is in front.
+        w.open(Doc::file("b.txt"), None);
+        for added in [5, 9] {
+            folder.write("a.txt", &format!("{}{long}", "new\n".repeat(added)));
+            w.disk_changed(&folder);
+        }
+        w.open(Doc::file("a.txt"), None);
+        assert_eq!(shown(&mut w), (first, selected, 308));
+    }
+
+    #[gpui::test]
+    fn loading_the_disk_text_over_unsaved_text_can_be_undone(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("reload-button", &[("a.txt", "one\ntwo\n")]);
+        let mut w = mount(&folder, cx);
+        w.open(Doc::file("a.txt"), None);
+        w.cx.simulate_input("mine ");
+        folder.write("a.txt", "theirs\n");
+        w.disk_changed(&folder);
+        w.click("code-reload");
+        assert_eq!((w.text().as_str(), w.bar(), w.dirty()), ("theirs\n", None, false));
+        w.view.update_in(w.cx, |view, window, cx| view.focus(window, cx));
+        w.undo();
+        assert_eq!((w.text().as_str(), w.bar(), w.dirty()), ("mine one\ntwo\n", None, true));
+        w.save();
+        assert_eq!((folder.read("a.txt").as_str(), w.bar()), ("mine one\ntwo\n", None));
+    }
+
+    #[gpui::test]
+    fn a_reload_waits_for_text_that_is_being_composed(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("reload-compose", &[("a.txt", "하나\n")]);
+        let mut w = mount(&folder, cx);
+        w.open(Doc::file("a.txt"), None);
+        let editor = w.editor();
+        editor.update_in(w.cx, |editor, window, cx| {
+            editor.replace_and_mark_text_in_range(None, "ㅎ", None, window, cx);
+        });
+        folder.write("a.txt", "둘\n");
+        w.disk_changed(&folder);
+        assert_eq!((w.text().as_str(), w.bar()), ("ㅎ하나\n", Some(Bar::Conflict)));
+        assert!(editor.read_with(w.cx, |editor, _| editor.is_composing()));
+
+        w.click("code-reload");
+        assert_eq!((w.text().as_str(), w.bar(), w.dirty()), ("둘\n", None, false));
+        assert!(!editor.read_with(w.cx, |editor, _| editor.is_composing()));
+        w.view.update_in(w.cx, |view, window, cx| view.focus(window, cx));
+        w.undo();
+        assert_eq!(w.text(), "ㅎ하나\n");
+    }
+
+    #[gpui::test]
+    fn undoing_a_reload_keeps_the_line_ends_sane(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("reload-crlf", &[("a.txt", "하나\r\n둘\r\n")]);
+        let mut w = mount(&folder, cx);
+        w.open(Doc::file("a.txt"), None);
+        // The same line ends.
+        folder.write("a.txt", "하나\r\n셋\r\n둘\r\n");
+        w.disk_changed(&folder);
+        assert_eq!((w.text().as_str(), w.dirty()), ("하나\n셋\n둘\n", false));
+        w.undo();
+        w.save();
+        assert_eq!(folder.read("a.txt"), "하나\r\n둘\r\n");
+
+        // Mixed by a change that added a line with `\n` alone.
+        folder.write("a.txt", "하나\r\n둘\r\n셋\n");
+        w.disk_changed(&folder);
+        assert_eq!((w.text().as_str(), w.dirty()), ("하나\r\n둘\r\n셋\n", false));
+        w.undo();
+        assert!(w.dirty());
+        w.save();
+        assert_eq!((folder.read("a.txt").as_str(), w.dirty()), ("하나\r\n둘\r\n", false));
+        w.disk_changed(&folder);
+        assert_eq!(w.bar(), None);
+
+        // Turned into `\n` as a whole: that stays, only the text comes back.
+        folder.write("a.txt", "하나\n둘\n넷\n");
+        w.disk_changed(&folder);
+        w.undo();
+        w.save();
+        assert_eq!(folder.read("a.txt"), "하나\n둘\n");
     }
 
     #[gpui::test]

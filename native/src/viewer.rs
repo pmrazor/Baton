@@ -105,6 +105,7 @@ pub fn run() {
 
     gpui_platform::application().with_assets(crate::shell_menu::ShellAssets).run(move |cx: &mut App| {
         gpui_component::init(cx);
+        crate::korean::install();
         theme::register_fonts(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         let quit = if cfg!(target_os = "macos") { "cmd-q" } else { "ctrl-q" };

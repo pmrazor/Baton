@@ -1,4 +1,5 @@
-//! What the editor works out from texts alone: languages, line endings, places, Git marks and blame.
+//! What the editor works out from texts alone: languages, line endings, places, what a reload changes,
+//! Git marks and blame.
 
 use std::{ops::Range, time::Instant};
 
@@ -60,6 +61,7 @@ pub fn offset_of(text: &Rope, place: Place) -> usize {
 }
 
 /// The opposite of [`offset_of`].
+#[cfg(test)]
 pub fn place_of(text: &Rope, offset: usize) -> Place {
     let point = text.offset_to_point(offset);
     let line = text.slice_line(point.row);
@@ -70,6 +72,87 @@ pub fn place_of(text: &Rope, offset: usize) -> Place {
         before
     });
     Place { line: point.row + 1, column: ahead.count() + 1 }
+}
+
+/// The bytes of `old` and `new` that differ, `None` if the texts are the same. They are whole lines,
+/// so no character, grapheme or CRLF is cut.
+///
+/// The range in `old` is either all of it or has a line break or two characters on one side, which
+/// is what makes the editor record the replacement as an undo step of its own instead of as typing.
+pub fn changed_lines(old: &str, new: &str) -> Option<(Range<usize>, Range<usize>)> {
+    if old == new {
+        return None;
+    }
+    let line_start =
+        |text: &str, at: usize| text.as_bytes()[..at].iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let same = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+    let mut start = line_start(old, same);
+    let mut tail = old[start..].bytes().rev().zip(new[start..].bytes().rev()).take_while(|(a, b)| a == b).count();
+    let whole = |text: &str| {
+        let at = text.len() - tail;
+        at == start || text.as_bytes()[at - 1] == b'\n'
+    };
+    if !(whole(old) && whole(new)) {
+        let ahead = old.as_bytes()[old.len() - tail..].iter().position(|b| *b == b'\n');
+        tail = ahead.map_or(0, |i| tail - i - 1);
+    }
+    let (before, after) = (&old[start..old.len() - tail], &new[start..new.len() - tail]);
+    if start > 0 && !before.contains('\n') && !after.contains('\n') && before.chars().nth(1).is_none() {
+        start = line_start(old, start - 1);
+    }
+    Some((start..old.len() - tail, start..new.len() - tail))
+}
+
+/// Where byte offsets of `old` are in `new`, given [`changed_lines`]: on the same text if its line
+/// stayed, else in the line that took its place.
+pub fn follow<const N: usize>(
+    old: &str,
+    new: &str,
+    (before, after): &(Range<usize>, Range<usize>),
+    offsets: [usize; N],
+    deadline: Instant,
+) -> [usize; N] {
+    let [a, b] = [&old[before.clone()], &new[after.clone()]].map(|text| text.split_inclusive('\n').collect::<Vec<_>>());
+    let ops = capture_diff_slices_deadline(Algorithm::Myers, &a, &b, Some(deadline));
+    let start_of = |lines: &[&str], row: usize| lines[..row].iter().map(|line| line.len()).sum::<usize>();
+    offsets.map(|offset| {
+        // Also an insertion right at the offset pushes it along.
+        if offset >= before.end {
+            return offset - before.end + after.end;
+        }
+        if offset < before.start {
+            return offset;
+        }
+        let mut column = offset - before.start;
+        let mut row = 0;
+        while column >= a[row].len() {
+            column -= a[row].len();
+            row += 1;
+        }
+        let Some(op) = ops.iter().find(|op| op.old_range().contains(&row)) else { return after.start };
+        let (from, to) = (op.old_range(), op.new_range());
+        after.start
+            + match op.tag() {
+                DiffTag::Delete => start_of(&b, to.start),
+                _ => {
+                    let row_after = to.start + (row - from.start).min(to.len() - 1);
+                    start_of(&b, row_after) + column_in(a[row], b[row_after], column)
+                }
+            }
+    })
+}
+
+/// Where a column of `old` is in the line `new` that took its place.
+fn column_in(old: &str, new: &str, column: usize) -> usize {
+    let [old, new] = [old, new].map(|line| line.trim_end_matches(['\r', '\n']));
+    let ahead = old.bytes().zip(new.bytes()).take_while(|(a, b)| a == b).count();
+    let tail = old.bytes().rev().zip(new.bytes().rev()).take_while(|(a, b)| a == b).count();
+    let tail = tail.min(old.len() - ahead).min(new.len() - ahead);
+    let left = old.len().saturating_sub(column);
+    if left <= tail {
+        return new.len() - left;
+    }
+    (0..=column.min(new.len())).rev().find(|&at| new.is_char_boundary(at)).unwrap_or(0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,6 +280,55 @@ mod tests {
         assert_eq!(marks_in(&all, 5..9), &all[1..]);
         assert_eq!(marks_in(&all, 2..5), &[]);
         assert_eq!(marks_in(&all, 10..12), &all[2..]);
+    }
+
+    #[test]
+    fn a_reload_changes_whole_lines() {
+        let changed = |old: &'static str, new: &'static str| {
+            changed_lines(old, new).map(|(before, after)| (&old[before], &new[after]))
+        };
+        assert_eq!(changed("a\nb\n", "a\nb\n"), None);
+        for (old, new, expected) in [
+            ("a\nb\nc\n", "a\nB\nc\n", ("b\n", "B\n")),
+            ("a\nb\n", "x\na\nb\n", ("", "x\n")),
+            ("a\nb\n", "a\nx\nb\n", ("", "x\n")),
+            ("a\nb\nc\n", "a\nc\n", ("b\n", "")),
+            // Korean letters share leading bytes, and a CRLF stays whole.
+            ("가\n나다\n라\n", "가\n나닥\n라\n", ("나다\n", "나닥\n")),
+            ("a\r\nb\r\n", "a\nb\r\n", ("a\r\n", "a\n")),
+            // Too little to be an undo step of its own takes the line before along.
+            ("a\n", "a\nb", ("a\n", "a\nb")),
+            ("a\nb", "a\nc", ("a\nb", "a\nc")),
+            ("a\nbc", "a\nbd", ("bc", "bd")),
+            // All of it.
+            ("a", "b", ("a", "b")),
+            ("", "a", ("", "a")),
+        ] {
+            assert_eq!(changed(old, new), Some(expected), "{old:?} {new:?}");
+        }
+    }
+
+    #[test]
+    fn places_follow_their_text() {
+        let after = |old: &str, new: &str, offset: usize| {
+            let change = changed_lines(old, new).unwrap();
+            follow(old, new, &change, [offset], Instant::now() + Duration::from_secs(5))[0]
+        };
+        let old = "one\ntwo\nthree\n";
+        // Lines added above and at the very place.
+        for offset in [4, 6, 8, old.len()] {
+            assert_eq!(after(old, "new\none\nnew\ntwo\nthree\n", offset), offset + 8, "{offset}");
+        }
+        // Changes on both sides of a line that stayed.
+        assert_eq!(after(old, "1\ntwo\n3\n", 6), 4);
+        // Within a changed line: before the change, after it, and in it.
+        assert_eq!(after(old, "one\ntWo\nthree\n", 4), 4);
+        assert_eq!(after(old, "one\ntWo\nthree\n", 6), 6);
+        assert_eq!(after("let a = b;\n", "let apple = b;\n", 8), 12);
+        // Never inside a character.
+        assert_eq!(after("abcd\n", "가\n", 2), 0);
+        // A removed line leaves the place where it was.
+        assert_eq!(after(old, "one\nthree\n", 6), 4);
     }
 
     #[test]

@@ -413,3 +413,299 @@ fn a_revealed_step_opens_its_process_and_is_highlighted_for_a_moment(cx: &mut Te
     pane.update(cx, |pane, cx| pane.reveal("gone", cx));
     assert_eq!(flash(cx), Some(3), "a message that is gone changes nothing");
 }
+
+// ---- the scrollbar ----
+
+/// A long and varied conversation, always the same one.
+fn long_chat(turns: usize) -> Session {
+    let mut seed = 7u32;
+    let mut pick = move |below: usize| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) as usize % below
+    };
+    let words = [
+        "스크롤", "막대가", "대화를", "처음", "올릴", "때도", "거의", "움직이지", "않아야", "해요.", "먼저", "높이를",
+        "`chat_pane.rs`", "the", "scrollbar", "**estimates**", "every", "row", "before", "layout", "그리고", "a", "여기서는",
+    ];
+    let mut prose = {
+        let mut pick = pick;
+        move |count: usize| (0..count).map(|_| words[pick(words.len())]).collect::<Vec<_>>().join(" ")
+    };
+    let mut items = Vec::new();
+    for turn in 0..turns {
+        let question = match pick(4) {
+            0 => prose(3),
+            1 => format!("{}\n\n{}", prose(20), prose(60)),
+            _ => prose(12),
+        };
+        items.push(json!({ "kind": "user", "id": format!("u{turn}"), "text": question, "durationMs": 1200 }));
+        if pick(3) > 0 {
+            items.push(json!({ "kind": "thought", "id": format!("t{turn}"), "text": prose(30) }));
+            items.push(json!({ "kind": "tool", "id": format!("c{turn}"), "toolCallId": "c", "title": "Read a.rs",
+                "toolKind": "read", "status": "completed", "content": [], "locations": [], "rawInput": null }));
+        }
+        let mut answer = Vec::new();
+        for _ in 0..1 + pick(7) {
+            answer.push(match pick(8) {
+                0 => format!("## {}", prose(4)),
+                1 => (0..2 + pick(8)).map(|_| format!("- {}", { let n = 2 + pick(30); prose(n) })).collect::<Vec<_>>().join("\n"),
+                2 => (1..3 + pick(5)).map(|n| format!("{n}. {}\n   - {}", prose(6), prose(25))).collect::<Vec<_>>().join("\n"),
+                3 => format!("```rust\n{}```", "    let height = table.total() - viewport; // 높이\n".repeat(1 + pick(40))),
+                4 => format!("| 이름 | 설명 |\n| --- | --- |\n{}", format!("| 줄 | {} |\n", prose(20)).repeat(1 + pick(6))),
+                5 => format!("> {}", prose(25)),
+                _ => { let n = 5 + pick(90); prose(n) }
+            });
+        }
+        items.push(json!({ "kind": "assistant", "id": format!("a{turn}"), "text": answer.join("\n\n") }));
+        if pick(9) == 0 {
+            items.push(json!({ "kind": "notice", "id": format!("n{turn}"), "text": "연결이 끊겨서 다시 이었어요.", "tone": "info" }));
+        }
+    }
+    let saved = json!({ "key": "claude:long", "agentId": "claude", "sessionId": "long", "cwd": "/w", "title": "긴 대화",
+        "items": items, "updatedAt": 1 });
+    Session::from_saved_str(&saved.to_string()).unwrap()
+}
+
+fn show(session: Session, cx: &mut TestAppContext) -> (Entity<ChatPane>, &mut VisualTestContext) {
+    cx.update(gpui_component::init);
+    let key = session.key.clone();
+    let mut state = baton_model::AppState::new();
+    state.sessions.push(session);
+    let store = cx.new(|_| Store::offline(state));
+    let (pane, cx) = window(&store, &key, cx);
+    settle(cx);
+    (pane, cx)
+}
+
+/// Lets rounds of estimating go by, and draws.
+fn settle(cx: &mut VisualTestContext) {
+    for _ in 0..200 {
+        cx.executor().advance_clock(ESTIMATE_PAUSE);
+        cx.run_until_parked();
+    }
+}
+
+fn wheel(up: f32, cx: &mut VisualTestContext) {
+    cx.simulate_event(ScrollEvent {
+        position: point(px(200.), px(200.)),
+        delta: ScrollDelta::Pixels(point(px(0.), px(up))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+}
+
+/// What the scrollbar shows: how far it is scrolled, and how far it can be.
+fn thumb(pane: &Entity<ChatPane>, cx: &mut VisualTestContext) -> (f32, f32) {
+    use gpui_component::scroll::ScrollbarHandle as _;
+    pane.read_with(cx, |pane, _| {
+        let handle = &pane.heights;
+        let most = handle.content_size().height - handle.viewport_bounds().size.height;
+        (-handle.offset().y.as_f32(), most.as_f32())
+    })
+}
+
+/// How far off the scrollbar was while the chat was scrolled from its end to its start for the first time.
+#[derive(Debug, Default)]
+struct Drift {
+    /// Largest error of the furthest scroll position, relative to the true one.
+    most: f32,
+    /// Largest error of the thumb's place, as a share of the track.
+    place: f32,
+    /// The same for a scrollbar that knows drawn rows only, as before there were estimates.
+    drawn_most: f32,
+    drawn_place: f32,
+}
+
+fn scroll_through(pane: &Entity<ChatPane>, cx: &mut VisualTestContext) -> Drift {
+    // At every step: what the scrollbar shows, and the row at the top.
+    let mut seen = Vec::new();
+    for _ in 0..100_000 {
+        let top = pane.read_with(cx, |pane, cx| pane.scroller.read(cx).logical_scroll_top());
+        seen.push((thumb(pane, cx), top));
+        if top.item_ix == 0 && top.offset_in_item <= px(0.) {
+            break;
+        }
+        wheel(350., cx);
+    }
+    assert!(seen.len() < 100_000);
+    let (heights, view) = pane.read_with(cx, |pane, _| pane.heights.drawn_heights());
+    let above = |ix: usize| heights[..ix].iter().sum::<f32>();
+    let total = above(heights.len());
+    let mut drift = Drift::default();
+    for ((position, most), top) in seen {
+        let real = above(top.item_ix) + top.offset_in_item.as_f32();
+        let real_most = total - view;
+        drift.most = drift.most.max((most / real_most - 1.).abs());
+        drift.place = drift.place.max((position / most - real / real_most).abs());
+        // The list has laid out 400 px above the view.
+        let (drawn, drawn_most) = (real.min(400.), total - real + real.min(400.) - view);
+        drift.drawn_most = drift.drawn_most.max((drawn_most / real_most - 1.).abs());
+        drift.drawn_place = drift.drawn_place.max((drawn / drawn_most.max(1.) - real / real_most).abs());
+    }
+    drift
+}
+
+#[gpui::test]
+fn the_scrollbar_hardly_changes_while_scrolling_up_for_the_first_time(cx: &mut TestAppContext) {
+    let (pane, cx) = show(long_chat(60), cx);
+    let total = |heights: Vec<f32>| heights.iter().sum::<f32>();
+    let estimated = total(pane.read_with(cx, |pane, _| pane.heights.heights()));
+    let drift = scroll_through(&pane, cx);
+    let real = total(pane.read_with(cx, |pane, _| pane.heights.drawn_heights().0));
+    assert!((estimated / real - 1.).abs() < 0.05, "{estimated} for {real}");
+    assert!(drift.most < 0.05 && drift.place < 0.03, "{drift:?}");
+    // Without estimates it was this far off.
+    assert!(drift.drawn_most > 0.9, "{drift:?}");
+}
+
+#[gpui::test]
+fn scrolling_up_keeps_the_rows_in_view_where_they_are(cx: &mut TestAppContext) {
+    let (pane, cx) = show(long_chat(60), cx);
+    let place = |cx: &mut VisualTestContext, item: usize| {
+        pane.read_with(cx, |pane, cx| {
+            let top = pane.scroller.read(cx).logical_scroll_top();
+            pane.heights.top_of(item, top)
+        })
+    };
+    for _ in 0..80 {
+        // This row stays in view, and moves by as much as was scrolled.
+        let row = pane.read_with(cx, |pane, cx| pane.scroller.read(cx).logical_scroll_top().item_ix);
+        let before = place(cx, row);
+        wheel(120., cx);
+        let after = place(cx, row);
+        assert!((after - before - 120.).abs() < 1., "row {row}: {before} -> {after}");
+        // Reading the rest and drawing again moves nothing.
+        settle(cx);
+        assert_eq!(place(cx, row), after);
+    }
+}
+
+#[gpui::test]
+fn the_scrollbar_keeps_its_end_while_the_tail_is_followed(cx: &mut TestAppContext) {
+    let (Chat { api, store, key, pane }, cx) = chat(cx);
+    for i in 0..30 {
+        send(&store, &key, &format!("질문 {i}"), cx);
+        say(&store, &key, "답", cx);
+        finish(&api, end_turn(), cx);
+    }
+    send(&store, &key, "마지막", cx);
+    let mut last = 0.;
+    for _ in 0..60 {
+        say(&store, &key, "- 줄\n", cx);
+        settle(cx);
+        let (position, most) = thumb(&pane, cx);
+        assert!((position - most).abs() < 1., "{position} of {most}");
+        assert!(most >= last);
+        last = most;
+    }
+    // Away from the end, what is written below makes the thumb smaller but doesn't move the view.
+    wheel(1500., cx);
+    settle(cx);
+    let (position, most) = thumb(&pane, cx);
+    for _ in 0..60 {
+        say(&store, &key, "- 줄\n", cx);
+    }
+    settle(cx);
+    let after = thumb(&pane, cx);
+    assert!((after.0 - position).abs() < 1. && after.1 > most + 1000., "{position} of {most} -> {after:?}");
+}
+
+#[gpui::test]
+fn the_scrollbar_goes_where_it_is_dragged(cx: &mut TestAppContext) {
+    use gpui_component::scroll::ScrollbarHandle as _;
+    let (pane, cx) = show(long_chat(60), cx);
+    let drag = |to: f32, cx: &mut VisualTestContext| {
+        pane.update(cx, |pane, cx| {
+            pane.heights.set_offset(point(px(0.), px(-to)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    let heights = pane.read_with(cx, |pane, _| pane.heights.clone());
+    let (_, most) = thumb(&pane, cx);
+    heights.start_drag();
+    for step in (0..=20).rev() {
+        let to = most * step as f32 / 20.;
+        drag(to, cx);
+        // Neither the thumb's place nor its size change under the pointer.
+        assert_eq!(thumb(&pane, cx), (to, most));
+    }
+    let top = pane.read_with(cx, |pane, cx| pane.scroller.read(cx).logical_scroll_top());
+    assert_eq!((top.item_ix, top.offset_in_item), (0, px(0.)));
+    drag(most / 2., cx);
+    heights.end_drag();
+    drag(most / 2., cx);
+    let (position, now) = thumb(&pane, cx);
+    assert!((position / now - 0.5).abs() < 0.02, "{position} of {now}");
+    assert!(!pane.read_with(cx, |pane, cx| pane.scroller.read(cx).is_following_tail()));
+
+    drag(now, cx);
+    assert!(pane.read_with(cx, |pane, cx| pane.scroller.read(cx).is_following_tail()));
+}
+
+#[gpui::test]
+fn a_message_never_drawn_can_be_revealed(cx: &mut TestAppContext) {
+    let (pane, cx) = show(long_chat(60), cx);
+    // The last one is a step of a folded process.
+    let step = pane.read_with(cx, |pane, cx| {
+        let session = pane.session(cx).unwrap();
+        session.items.iter().filter_map(|item| item.id()).find(|id| id.starts_with('t')).unwrap().to_owned()
+    });
+    for id in ["u30", "a10", "u50", &step] {
+        pane.update(cx, |pane, cx| pane.reveal(id, cx));
+        settle(cx);
+        let (row, item) = pane.read_with(cx, |pane, cx| {
+            let row = pane.scroller.read(cx).logical_scroll_top().item_ix;
+            let item = pane.row_item(pane.rows[row]).unwrap();
+            (row, pane.session(cx).unwrap().items[item].id().unwrap().to_owned())
+        });
+        assert_eq!(item, id, "row {row}");
+    }
+}
+
+#[gpui::test]
+fn heights_follow_the_width_of_the_pane(cx: &mut TestAppContext) {
+    let (pane, cx) = show(long_chat(60), cx);
+    let (_, wide) = thumb(&pane, cx);
+    cx.simulate_resize(size(px(420.), px(700.)));
+    settle(cx);
+    let (_, narrow) = thumb(&pane, cx);
+    assert!(narrow > wide * 1.3, "{wide} -> {narrow}");
+    let drift = scroll_through(&pane, cx);
+    assert!(drift.most < 0.05 && drift.place < 0.03, "{drift:?}");
+}
+
+#[gpui::test]
+fn long_answers_are_not_skipped_while_scrolling_up(cx: &mut TestAppContext) {
+    // Long texts are parsed in the background, after the list has laid out rows without their text.
+    let text = "긴 답이에요. ".repeat(400) + &"\n\n문단".repeat(200);
+    let items: Vec<Value> = (0..20).map(|n| json!({ "kind": if n % 2 == 0 { "user" } else { "assistant" }, "id": format!("{n}"),
+        "text": if n % 2 == 0 { "질문" } else { &text } })).collect();
+    let saved = json!({ "key": "claude:long", "agentId": "claude", "sessionId": "long", "cwd": "/w", "title": "긴 답",
+        "items": items, "updatedAt": 1 });
+    let (pane, cx) = show(Session::from_saved_str(&saved.to_string()).unwrap(), cx);
+    let mut last = thumb(&pane, cx).0;
+    while last > 350. {
+        wheel(350., cx);
+        let position = thumb(&pane, cx).0;
+        let moved = last - position;
+        // The estimate of an answer of 8,300 px that comes into view is replaced by its real height.
+        assert!((moved - 350.).abs() < 100., "{moved} at {position}");
+        last = position;
+    }
+}
+
+/// `cargo test --release -- --ignored --nocapture measure_a_very_long_chat`
+#[gpui::test]
+#[ignore = "prints numbers"]
+fn measure_a_very_long_chat(cx: &mut TestAppContext) {
+    let session = long_chat(1500);
+    let bytes: usize = session.items.iter().filter_map(|item| item.text()).map(str::len).sum();
+    println!("{} messages, {:.1} MB", session.items.len(), bytes as f64 / 1e6);
+    let (pane, cx) = show(session, cx);
+    println!("{}", pane.read_with(cx, |pane, _| pane.heights.costs()));
+    println!("{:?}", scroll_through(&pane, cx));
+    let started = std::time::Instant::now();
+    pane.read_with(cx, |pane, _| pane.heights.set_width(500., (28., 20.)));
+    println!("another width: {:?}", started.elapsed());
+}

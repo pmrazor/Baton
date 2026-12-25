@@ -12,11 +12,12 @@ use baton_model::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme as _, Icon, Sizable as _,
+    ActiveTheme as _, ElementExt as _, Icon, Sizable as _,
     clipboard::Clipboard,
     h_flex,
     input::Escape,
     message_scroller::{MessageScroller, MessageScrollerState},
+    scroll::ScrollableElement as _,
     spinner::Spinner,
     text::{TextView, TextViewState, TextViewStyle},
     v_flex,
@@ -26,6 +27,7 @@ use gpui_kit_assets::IconName;
 use crate::{
     chat_banners::ChatBanners,
     folder_banners::FolderBanners,
+    chat_heights::{ChatHeights, Jump, RowContext},
     chat_rows::{Row, difference, tasks_by_turn, turn_rows},
     chat_tool::{Details, ToolHost, chevron, details, duration_label, first_line, has_details, tool_row},
     code::Doc,
@@ -49,6 +51,9 @@ struct Markdown {
 
 /// How long a message is highlighted after the search went to it.
 const FLASH: Duration = Duration::from_millis(1600);
+
+/// Between two rounds of reading a long conversation for its scrollbar.
+const ESTIMATE_PAUSE: Duration = Duration::from_millis(4);
 
 /// A file of a task or tool call was clicked.
 pub struct OpenDiff(pub Doc);
@@ -135,6 +140,12 @@ pub struct ChatPane {
     turn_tasks: Vec<Vec<String>>,
     cards: HashMap<String, (Entity<TaskCard>, Subscription)>,
     scroller: Entity<MessageScrollerState>,
+    /// What the scrollbar goes by, and the task that goes on estimating rows not drawn yet.
+    heights: ChatHeights,
+    estimating: Option<Task<()>>,
+    /// Items the list laid out before their text was parsed. It would go by that height once they are
+    /// out of view.
+    unparsed: HashMap<usize, Subscription>,
     composer: Entity<Composer>,
     /// Shown in the narrow card beside a document.
     docked: bool,
@@ -183,6 +194,9 @@ impl ChatPane {
             banners: cx.new(|cx| ChatBanners::new(store.clone(), key.clone(), window, cx)),
             folder_banners: cx.new(|cx| FolderBanners::new(store.clone(), key.clone(), cx)),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
+            heights: ChatHeights::new(),
+            estimating: None,
+            unparsed: HashMap::new(),
             store,
             key,
             turns: Vec::new(),
@@ -306,6 +320,9 @@ impl ChatPane {
             // The common case while streaming: one item grew, the rows stay as they are.
             ItemChange::One(ix) if count == self.items && running == self.running => {
                 self.details.remove(&ix);
+                if let Some(row) = self.rows.iter().rposition(|&row| self.row_item(row) == Some(ix)) {
+                    self.heights.changed(row);
+                }
                 return self.sync_text(ix, cx);
             }
             ItemChange::None if count == self.items && running == self.running => return,
@@ -427,6 +444,22 @@ impl ChatPane {
         self.texts.get(&ix).map(|parsed| parsed.state.clone())
     }
 
+    /// Whether the parsed markdown of an item covers its whole text. Long texts are parsed in the background.
+    fn is_parsed(&self, ix: usize, cx: &App) -> bool {
+        self.texts.get(&ix).is_none_or(|text| text.state.read(cx).rendered_text().source().len() >= text.len)
+    }
+
+    /// Has rows measured again that were laid out before their text was parsed.
+    fn remeasure_parsed(&mut self, cx: &mut Context<Self>) {
+        let parsed: Vec<usize> = self.unparsed.keys().copied().filter(|&ix| self.is_parsed(ix, cx)).collect();
+        for ix in parsed {
+            self.unparsed.remove(&ix);
+            if let Some(row) = self.rows.iter().rposition(|&row| self.shown_item(row) == Some(ix)) {
+                self.scroller.update(cx, |scroller, cx| scroller.remeasure_items(row..row + 1, cx));
+            }
+        }
+    }
+
     fn is_running(&self, turn: usize) -> bool {
         self.running && turn + 1 == self.turns.len()
     }
@@ -454,6 +487,7 @@ impl ChatPane {
         let Some((old, new_part)) = difference(&self.rows[start..], &new) else { return };
         let (old, count) = (start + old.start..start + old.end, new_part.len());
         self.rows.splice(old.clone(), new[new_part].iter().copied());
+        self.heights.splice(old.clone(), count);
         self.scroller.update(cx, |scroller, cx| scroller.splice(old, count, cx));
         cx.notify();
     }
@@ -501,6 +535,55 @@ impl ChatPane {
         cx.notify();
     }
 
+    // ---- the scrollbar ----
+
+    /// Like [`Self::row_item`], with the rows a search doesn't lead to.
+    fn shown_item(&self, row: Row) -> Option<usize> {
+        match row {
+            Row::Marker(_, item) | Row::Notice(_, item) => Some(item),
+            _ => self.row_item(row),
+        }
+    }
+
+    /// Reads some of the rows whose height isn't known yet. Returns whether that was all.
+    fn estimate(&self, cx: &App) -> bool {
+        let Some(session) = self.session(cx) else { return true };
+        self.heights.estimate(|ix| {
+            let &row = self.rows.get(ix)?;
+            let item = self.shown_item(row);
+            let at = RowContext {
+                first: ix == 0,
+                before_step: matches!(self.rows.get(ix + 1), Some(Row::Step(..))),
+                open: item.is_some_and(|item| self.open_items.get(&item) == Some(&true)),
+                tasks: self.turn_tasks.get(row.turn()).map_or(0, Vec::len),
+            };
+            Some((row, item.and_then(|item| session.items.get(item)), at))
+        })
+    }
+
+    /// Goes on with [`Self::estimate`] a bit at a time, so that a long conversation holds nothing up.
+    fn keep_estimating(&mut self, cx: &mut Context<Self>) {
+        if self.estimating.is_some() {
+            return;
+        }
+        self.estimating = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(ESTIMATE_PAUSE).await;
+                let done = this.update(cx, |this, cx| {
+                    let done = this.estimate(cx);
+                    if done {
+                        this.estimating = None;
+                        cx.notify();
+                    }
+                    done
+                });
+                if done.unwrap_or(true) {
+                    return;
+                }
+            }
+        }));
+    }
+
     // ---- composer ----
 
     /// Runs before the input, which commits marked text on Escape.
@@ -534,6 +617,7 @@ impl ChatPane {
     fn render_row(&mut self, row_ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(&row) = self.rows.get(row_ix) else { return Empty.into_any_element() };
         let store = self.store.clone();
+        let mut complete = true;
         let element = {
             // Markdown is made before the session is borrowed for the rest of the row.
             let text = match row {
@@ -543,6 +627,12 @@ impl ChatPane {
                 Row::Marker(_, ix) if self.open_items.get(&ix) == Some(&true) => self.text(ix, cx),
                 _ => None,
             };
+            if let (Some(state), Some(ix)) = (&text, self.shown_item(row))
+                && !self.is_parsed(ix, cx)
+            {
+                complete = false;
+                self.unparsed.entry(ix).or_insert_with(|| cx.observe(state, |_, _, cx| cx.notify()));
+            }
             let t_tok = tokens(cx);
             let Some(session) = store.read(cx).state.session(&self.key) else { return Empty.into_any_element() };
             match row {
@@ -598,7 +688,13 @@ impl ChatPane {
             .max_w(px(COLUMN))
             .when(row_ix > 0 && !is_step, |d| d.pt(px(14.)))
             .children(element);
-        h_flex().w_full().justify_center().child(column).into_any_element()
+        let heights = self.heights.clone();
+        h_flex()
+            .w_full()
+            .justify_center()
+            .child(column)
+            .on_prepaint(move |bounds, _, _| heights.measured(row_ix, bounds.size.height, complete))
+            .into_any_element()
     }
 
     /// An interim message of the agent among the steps.
@@ -988,12 +1084,14 @@ impl ToolHost for ChatPane {
             self.details.remove(&item);
             self.levels.remove(&item);
         }
+        self.heights.changed(row);
         self.remeasure(row, cx);
     }
 
     fn show_more(&mut self, row: usize, item: usize, cx: &mut Context<Self>) {
         *self.levels.entry(item).or_default() += 1;
         self.details.remove(&item);
+        self.heights.changed(row);
         self.remeasure(row, cx);
     }
 }
@@ -1024,11 +1122,37 @@ impl Render for ChatPane {
         } else {
             // `.pro-chat-panel .thread` when docked.
             let (top, side, bottom) = if self.docked { (16., 14., 12.) } else { (28., 28., 20.) };
-            MessageScroller::new("chat", self.scroller.clone(), move |ix, _, cx| {
+            self.remeasure_parsed(cx);
+            match self.heights.take_jump() {
+                Some(Jump::To(offset)) => _ = self.scroller.update(cx, |s, cx| s.scroll_to_offset(offset, cx)),
+                Some(Jump::End) => self.scroller.update(cx, |scroller, cx| scroller.scroll_to_end(cx)),
+                None => {}
+            }
+            self.heights.follow_fonts(window, &cx.theme().mono_font_family);
+            let (pane, laid_out, scroller) = (this.clone(), self.heights.clone(), self.scroller.clone());
+            // Around the list, so that the scrollbar shows what the list did in the same frame.
+            let before = canvas(
+                move |bounds, _, cx| {
+                    let width = (bounds.size.width.as_f32() - 2. * side).min(COLUMN);
+                    pane.update(cx, |pane, cx| {
+                        pane.heights.set_width(width, (top, bottom));
+                        if !pane.estimate(cx) {
+                            pane.keep_estimating(cx);
+                        }
+                    });
+                },
+                |_, _, _, _| {},
+            );
+            let after = canvas(
+                move |bounds, _, cx| laid_out.laid_out(bounds, scroller.read(cx).logical_scroll_top()),
+                |_, _, _, _| {},
+            );
+            let list = MessageScroller::new("chat", self.scroller.clone(), move |ix, _, cx| {
                 this.update(cx, |this, cx| this.render_row(ix, cx))
             })
             .with_list_style(StyleRefinement::default().pt(px(top)).pb(px(bottom)).px(px(side)))
             .with_row_style(StyleRefinement::default().pb(px(0.)))
+            .scrollbar(false)
             .with_jump_button_label("맨 아래로")
             .with_jump_button_style(
                 StyleRefinement::default()
@@ -1037,8 +1161,16 @@ impl Render for ChatPane {
                     .border_color(t.border)
                     .text_color(t.text_2)
                     .shadow_md(),
-            )
-            .into_any_element()
+            );
+            div()
+                .id("transcript")
+                .relative()
+                .size_full()
+                .child(before.absolute().size_full())
+                .child(list)
+                .child(after.absolute().size_full())
+                .vertical_scrollbar(&self.heights)
+                .into_any_element()
         };
         pane.child(self.banners.clone())
             .child(self.folder_banners.clone())

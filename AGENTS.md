@@ -106,7 +106,8 @@ no legacy migration; set `BATON_NATIVE_HOME=<temp dir>` for every test run. Comm
 - `src/store.rs` — `Store`: owns `AppState`, the only caller of the backend (`store_api.rs` = `Api` trait, faked in `store_tests.rs`; `store_saver.rs` = when chats
   are saved, copied in 1 ms steps; `store_ui.rs` = `ui.json`; `store_answer.rs` = texts of answered questions; `store_team.rs` = agent mode: teams, mode switch, merge, handoff;
   `store_import.rs` = importing the shipping app's chats, accounts and teams: saves first, then holds saving and reconnecting of chats not in use until the files are read again). Views read it and redraw on `StoreEvent::Changed`.
-- `src/chat_pane.rs` — one conversation (`chat_rows.rs` turns → rows, `chat_tool.rs` tool details and the row of a tool call,
+- `src/chat_pane.rs` — one conversation (`chat_rows.rs` turns → rows, `chat_heights.rs` estimated and real row heights and the
+  transcript's own scrollbar that goes by them — keep it in step with the sizes in `render_row` and `markdown` —, `chat_tool.rs` tool details and the row of a tool call,
   `task_card.rs` = the tasks a lead handed out in a turn), `pending.rs` (permission/question cards, `question_form.rs` =
   port of `questionForm.ts`), `composer.rs` (message box below the transcript: mode switch, queue, attachments, `/` menu; `composer_tests.rs`),
   `composer_menu.rs` (shared chip/popover/item helpers), `pickers.rs` (control row below the box: agent, team, launch/mode/model/effort options),
@@ -114,8 +115,9 @@ no legacy migration; set `BATON_NATIVE_HOME=<temp dir>` for every test run. Comm
   `chat_banners.rs` (banners above the conversation and `OtherWork` warning above the composer).
 - `src/folder_banners.rs` — banners about the chat's folder, below `ChatBanners`: chats left at its old place (`MigrateBanner.tsx`) and the project guide offer (`GuideBanner.tsx`); lookups are kept per folder for the run, shared by all panes (tests: `folder_banners_tests.rs`).
 - `src/dialog_keys.rs` — Enter in any dialog presses the focused control (gpui-base binds it to the dialog's OK, even with the focus on "취소"); text inputs and an unfocused dialog still confirm. Turned on by `shell_menu::install`; tests that press Enter on a focused button use its `press_enter` (a button clicks on key up).
+- `src/korean.rs` — Korean translations for `gpui-component` (`rust_i18n::Backend` registered once via `_rust_i18n_extend` + `set_locale("ko")` in `shell::run` and `viewer::run`).
 - `src/code.rs` — `Code`: open files/diffs per folder, which one is in front of the chat, and the events (`CodeEvent`) between the side views, the editor and the window.
-  `code_view.rs` (the one editor/diff view; `code_text.rs` line ends/places/languages, `code_diff.rs` patches and gutter marks), `file_tree.rs` (+`file_tree_rows.rs`, pure rows/icons),
+  `code_view.rs` (the one editor/diff view; `code_text.rs` line ends/places/languages/what a reload changes, `code_diff.rs` patches and gutter marks), `file_tree.rs` (+`file_tree_rows.rs`, pure rows/icons),
   `git_panel.rs` (+`git_model.rs` pure groups/labels, `git_graph.rs` commit lanes), `search_panel.rs`; their file, search and Git commands are in `crates/bridge/src/work.rs` (`Work`).
 - `src/quick_open.rs` (`CommandCenter.tsx`; drawn by `quick_open_rows.rs`, +`fuzzy.rs`) — the box of `QuickOpen`/`OpenCommands`/`SearchChats`: files and conversations by name, `:` line, `>` commands, `#` past messages.
   `commands.rs` — the palette's commands (add new ones to `all`; recently used ids in `Prefs` key `recentCommands`). `chat_search.rs` — port of `conversationSearch.ts` (pure): conversations are copied
