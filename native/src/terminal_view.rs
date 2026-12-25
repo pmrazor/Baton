@@ -35,6 +35,8 @@ pub fn bind_keys(cx: &mut App) {
     let context = Some("Terminal");
     // Otherwise they move the focus.
     cx.bind_keys(["tab", "shift-tab"].map(|key| KeyBinding::new(key, NoAction, context)));
+    // gpui-base copies with it in the whole window (not on macOS); here it interrupts, see `key_action`.
+    cx.bind_keys([KeyBinding::new("ctrl-c", NoAction, context)]);
     if MAC {
         cx.bind_keys([
             KeyBinding::new("cmd-c", input::Copy, context),
@@ -1001,6 +1003,8 @@ mod tests {
             gpui_component::init(cx);
             // As the app does, which `bind_keys` must win over.
             cx.bind_keys([KeyBinding::new(if MAC { "cmd-a" } else { "ctrl-w" }, crate::shell_menu::CloseTab, None)]);
+            // What gpui-base does on Windows and Linux.
+            cx.bind_keys([KeyBinding::new("ctrl-c", input::Copy, Some("Root"))]);
             bind_keys(cx);
         });
         let terminals = cx.new(|_| Terminals::default());

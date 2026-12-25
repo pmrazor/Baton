@@ -21,8 +21,8 @@ use crate::{
 
 const MAC: bool = cfg!(target_os = "macos");
 /// The key in [`Prefs`] of the ids run last, the latest first.
-const RECENT: &str = "recentCommands";
-const MAX_RECENT: usize = 50;
+pub const RECENT: &str = "recentCommands";
+pub const MAX_RECENT: usize = 50;
 const LIMIT: usize = 50;
 
 type Run = Rc<dyn Fn(&Entity<Frame>, &mut Window, &mut App)>;

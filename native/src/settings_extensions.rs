@@ -23,9 +23,9 @@ use crate::{
     themes::{self, Themes},
 };
 
-const DEFAULT_REGISTRY: &str = "https://raw.githubusercontent.com/pmrazor/Baton/main/extensions/index.json";
+pub const DEFAULT_REGISTRY: &str = "https://raw.githubusercontent.com/pmrazor/Baton/main/extensions/index.json";
 /// The setting with another address, if one was entered.
-const REGISTRY: &str = "extensionRegistry";
+pub const REGISTRY: &str = "extensionRegistry";
 const THEMES: &str = "themes";
 
 /// What the panel needs from the backend; faked in its tests.

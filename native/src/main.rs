@@ -21,6 +21,7 @@ mod composer_menu;
 #[cfg(feature = "snapshot")]
 mod dev_script;
 mod dialog_keys;
+mod edition;
 mod file_tree;
 mod file_tree_rows;
 mod folder_banners;
@@ -31,6 +32,8 @@ mod git_panel;
 mod import_dialog;
 mod korean;
 mod mcp_edit;
+mod move_in;
+mod move_in_ui;
 mod notify;
 mod panel_views;
 mod pending;

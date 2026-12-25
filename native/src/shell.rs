@@ -24,6 +24,7 @@ use crate::{
     file_tree::FileTree,
     git_panel::GitPanel,
     import_dialog,
+    move_in,
     notify,
     prefs::Prefs,
     panel_views::{HEAD_HEIGHT, PanelHead, PanelPage},
@@ -921,6 +922,7 @@ pub fn run() {
         let dirs = Backend::default_dirs().unwrap_or_else(|error| fail(error));
         let writer = Writer::new(dirs.config.join("shell.json"));
         let prefs = dirs.config.join("prefs.json");
+        move_in::before_backend(baton_bridge::desktop_source(), &dirs);
         let started = Backend::start(dirs, env!("CARGO_PKG_VERSION")).unwrap_or_else(|error| fail(error));
         (Some(started), Some(writer), Some(prefs))
     };
@@ -967,6 +969,7 @@ pub fn run() {
             crate::dev_script::run(scripted, window, cx);
             theme::apply(window, cx);
             window.observe_window_appearance(theme::apply).detach();
+            move_in::with_window(&frame, window, cx);
             let shell = cx.new(|cx| Shell::new(frame, window, cx));
             cx.new(|cx| Root::new(shell, window, cx))
         })

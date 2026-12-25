@@ -68,6 +68,7 @@ import { loadInstalledExtensions } from "./extensions/registry";
 import { onOpenRequest, requestProAction } from "./codeNav";
 import { registerCommand, runCommand } from "./commands/registry";
 import { detectPlatform } from "./platform";
+import { startUiSettingsExport } from "./uiSettingsExport";
 import type { Update } from "@tauri-apps/plugin-updater";
 import { quotasFromUsageReport } from "./usage";
 import FileTree from "./components/code/FileTree";
@@ -275,6 +276,7 @@ export default function App() {
   const cancelledByUser = useRef(new Set<string>());
 
   useEffect(() => trackFocus(), []);
+  useEffect(() => startUiSettingsExport(), []);
 
   // Run commands triggered from the native macOS menu bar.
   useEffect(() => {

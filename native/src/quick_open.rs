@@ -23,7 +23,8 @@ use crate::{
 
 const LIMIT: usize = 50;
 /// Main-thread time one step of reading the conversations may take, and the pause after it.
-const READ_BUDGET: Duration = Duration::from_millis(1);
+/// All at once in tests, where the pause between two steps only ends when the clock is moved.
+const READ_BUDGET: Duration = if cfg!(test) { Duration::MAX } else { Duration::from_millis(1) };
 const READ_PAUSE: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Debug, PartialEq)]

@@ -16,6 +16,8 @@ exclude = ["vendor"]
 gpui-pre-macos = { path = "vendor/gpui-pre-macos" }
 
 [features]
+# The app that replaces the Tauri app, not Baton Preview: its first start moves that app's data in (src/edition.rs).
+shipping = []
 # Development only: `BATON_NATIVE_SCRIPT` drives the window and saves pictures of it (src/dev_script.rs).
 snapshot = ["gpui/test-support", "gpui_platform/test-support"]
 

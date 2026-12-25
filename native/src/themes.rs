@@ -17,7 +17,7 @@ use crate::{
     theme::{self, Look, Tokens},
 };
 
-const CHOICE: &str = "theme";
+pub const CHOICE: &str = "theme";
 const CACHE: &str = "themeCache";
 
 const COLOUR_KEYS: [&str; 22] = [

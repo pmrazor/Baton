@@ -53,6 +53,9 @@ Core modules:
   app data, `state.json`.
 - `migrate.rs` — "대화 이전하기": rewrites an old project path to the new one in `.baton/sessions`, Claude `projects/*` (+`.claude.json`) and Codex sessions (only `cwd` keys), backups first to `<app data>/migrate-backups/<ms>/`; verifies Claude's folder-name encoding at runtime; commands `migrate_scan/migrate_orphans/migrate_apply`.
 - `import.rs` — read-only import from another Baton app (e.g. `app.baton.desktop` into `app.baton.native`): previews/copies chats with `importedAt` tracking, adopts accounts by referencing existing homes, and merges missing user teams (`import_preview`/`import_apply`).
+- `ui_settings.rs` — `ui-settings.json` in the config dir: the React app's localStorage choices as raw strings (`{version, savedAt, values}`, `baton.` keys, ≤ 1 MB, written only on change), for the native app to read.
+- `move_in.rs` — first start of the app that replaces another Baton app: `copy_config` (agents, options, MCP, extensions; only what the target lacks; before `start`),
+  `ui_settings` (reads the source's `ui-settings.json`, raw localStorage strings by key) and `Marker` (`move-in.json` in the config dir: which of the two steps are done, and what was open).
 - `atomic.rs` — `write_atomic_bytes`: power-loss-safe replace (unique tmp, fsync, rename, fsync parent dir); use it for every config/state write instead of `fs::write`.
 - `files.rs` — sandboxed workspace fs (list/read/atomic write/stat/rename/trash); defines `FsError`; rejects `..`/escaping symlinks.
 - `git.rs` — Source-control commands (status, stage, commit, branches, push/pull, log); `gitdiff.rs` — original/modified
@@ -73,6 +76,7 @@ Frontend `src/`:
 - `mcp/` — shared MCP servers UI: `api.ts` (invoke wrappers), `helpers.ts` (validation, JSON/TOML import, checks).
 - `commands/` — command center helpers: `registry.ts` (command registry + recent ordering), `fuzzy.ts` (fuzzy scoring/ranking), `conversationSearch.ts` (past conversation content search).
 - `openExternal.ts` — `openExternal(url)`: http/https check + system browser, logs failures.
+- `uiSettingsExport.ts` — exports the listed `baton.*` localStorage keys and every `baton.launch.<agent>` to `ui-settings.json` (after start, every 30 s, on hide; only changes); add a key to its list when the native app needs another choice.
 - Small modules: `recentFolders.ts` ("최근 폴더 열기": list, labels, `baton.recentFolders`), `composerBus.ts` (attach/insert into composer), `notify.ts` (desktop notifications, coalescing queue),
   `concurrency.ts` (other conversations working in the same folder), `handoff.ts` (lead handoff memo), `usage.ts` (quota extraction per agent
   family), `codeNav.ts`, `chatNav.ts`, `platform.ts`, `update.ts` (updater; `updateMode`: package installs only notify and link the release); `styles.css` (tokens) and `scrollbars.css`.
@@ -138,6 +142,9 @@ no legacy migration; set `BATON_NATIVE_HOME=<temp dir>` for every test run. Comm
 - `src/settings_mcp.rs` — settings tab MCP: list, checks and saving (`McpApi` trait, faked in `settings_mcp_tests.rs`); `settings_mcp_form.rs` — the form and the JSON/TOML import that replace the list; `mcp_edit.rs` — port of `mcp/helpers.ts` (pure); backend in `crates/bridge/src/admin/mcp.rs`.
 - `src/import_dialog.rs` — "기존 Baton에서 가져오기" dialog (`OpenImport`: gear menu, macOS app menu, and the empty window when `Store::can_import`): search, folder list, result.
   The copying is `baton_core::import`. An imported chat has `importedAt` in `Session::extra`; deleting it keeps the agent's record, which the other app shares.
+- `src/edition.rs` — `SHIPPING`, the cargo feature `shipping` (off: Baton Preview): the build that replaces the Tauri app. Only gate what runs with it; compile and test the logic in both.
+- `src/move_in.rs` (tests: `move_in_tests.rs`) — first start of the shipping build, once: `before_backend` copies settings (`baton_core::move_in`; `move_in_ui.rs` = pure mapping of
+  the Tauri app's localStorage to `ui.json`/`prefs.json`), `with_window` imports all chats, accounts and teams behind a dialog that can't be closed, then opens the chat that was open there.
 - `src/notify.rs` — desktop notifications via GPUI `SystemNotification` (pure text/settings helpers ported from `src/notify.ts`, `Notifier` listening to `StoreNotice`, 1.5 s coalescing, click-to-open); settings tab in `src/settings_notify.rs` (`Prefs` key `notifications`).
 - `src/settings_{accounts,agents,move}.rs` — settings tabs for 계정, 에이전트 and 대화 이전 (`store_settings.rs` reloads accounts, agents and the chats of a moved folder; commands in `crates/bridge/src/admin/{accounts,agents}.rs`).
 - `src/terminal_view.rs` — one terminal: keys, IME, mouse, focus, blinking; `terminal_paint.rs` — its drawing (cells shaped one by one, box/block characters drawn by us).

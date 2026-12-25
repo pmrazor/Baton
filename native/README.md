@@ -119,6 +119,15 @@ cargo test --locked --workspace && cargo clippy --locked --workspace --all-targe
   - 가져온 대화를 이어 붙이지 못해 새 세션으로 이어 가면 원본과 연결이 끊겨요. 앱을 다시 연 뒤 가져오면 원본이 따로 한 번 더 들어와요.
 - 시험할 때는 `BATON_NATIVE_HOME` 아래 `desktop/{config,data,home}`을 기존 앱의 폴더로 봐요.
 
+### 첫 실행에 자동으로 옮기기 (`--features shipping`)
+
+Tauri 앱을 대신할 정식 빌드에만 있어요. Baton Preview에서는 실행되지 않아요(`src/edition.rs`). 첫 실행에 두 단계로 한 번만 옮기고, 원본은 읽기만 해요.
+
+1. 백엔드를 켜기 전: 에이전트·MCP 설정과 확장을 복사하고, 기존 앱의 마지막 버전이 남긴 `ui-settings.json`에서 폴더·테마·알림 등을 가져와요. 이미 있는 값은 바꾸지 않아요.
+2. 창이 뜬 뒤: 찾은 폴더의 대화와 계정·팀을 위의 가져오기로 모두 옮기고, 기존 앱에서 마지막으로 보던 대화를 열어요.
+
+끝난 단계는 설정 폴더의 `move-in.json`에 적어요. 중간에 꺼지거나 실패하면 다음 실행에 그 단계를 다시 해요. 다시 시험하려면 새 `BATON_NATIVE_HOME`을 써요.
+
 ## 배포
 
 네이티브 앱은 **Baton Preview**라는 별도 앱으로 내보내요(식별자 `app.baton.native`). Tauri 앱 "Baton"과 이름·식별자·설치 위치·패키지 이름이 달라서 나란히 설치돼요. 설정은 `native/Cargo.toml`의 `[package.metadata.packager]`에 있고, 도구는 `cargo-packager 0.11.8`이에요(rpm은 만들지 못해요).

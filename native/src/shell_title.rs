@@ -126,13 +126,15 @@ impl Title {
 }
 
 impl Render for Title {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         {
             self.renders += 1;
         }
         let t = tokens(cx);
         let mac = cfg!(target_os = "macos");
+        // On Linux the desktop may draw them itself, in a bar of its own.
+        let buttons = cfg!(target_os = "windows") || matches!(window.window_decorations(), Decorations::Client { .. });
         let mut search = Trigger::new("search")
             .w_full()
             .h(px(26.))
@@ -166,7 +168,7 @@ impl Render for Title {
                 .flex()
                 .flex_grow_1()
                 .flex_shrink_1()
-                .flex_basis(WINDOW_BUTTONS - px(8.))
+                .flex_basis(if buttons { WINDOW_BUTTONS - px(8.) } else { px(0.) })
                 .items_center()
                 .child(menu_bar),
             Some(menu_bar) => div().flex().flex_1().items_center().child(menu_bar),
@@ -186,9 +188,10 @@ impl Render for Title {
             // The same space on both sides keeps the middle in the middle.
             .map(|bar| match (has_menu, mac) {
                 (true, true) => bar.pt(px(2.)).pl(px(80.)).pr(px(12.)),
-                (true, false) => bar.pl(px(8.)).pr(px(0.)),
+                (true, false) => bar.pl(px(8.)).pr(if buttons { px(0.) } else { px(8.) }),
                 (false, true) => bar.pt(px(2.)).px(px(12.)),
-                (false, false) => bar.pl(WINDOW_BUTTONS),
+                (false, false) if buttons => bar.pl(WINDOW_BUTTONS),
+                (false, false) => bar.px(px(8.)),
             })
             .child(
                 div()

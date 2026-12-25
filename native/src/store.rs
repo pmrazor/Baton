@@ -5,7 +5,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -396,6 +396,22 @@ impl Store {
     /// False in the viewer, where nothing can be sent.
     pub fn is_online(&self) -> bool {
         self.api.is_some()
+    }
+
+    /// Whether the saved folders and conversations were read.
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    /// Where the backend keeps its settings; `None` without one.
+    pub fn config_dir(&self) -> Option<PathBuf> {
+        self.api.as_ref().map(|api| api.config_dir())
+    }
+
+    /// Whether the user has a new chat open, or is waiting for one.
+    pub fn is_composing(&self) -> bool {
+        let active = self.state.active_key.as_ref().and_then(|key| self.state.session(key));
+        self.connecting.is_some() || active.is_some_and(|session| session.draft)
     }
 
     /// The key a conversation has now: it changes when resuming fails and a new session takes over.

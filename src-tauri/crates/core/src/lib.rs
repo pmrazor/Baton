@@ -21,6 +21,7 @@ pub mod legacy;
 pub mod login;
 pub mod mcp;
 pub mod migrate;
+pub mod move_in;
 pub mod ops;
 pub mod orchestra;
 pub mod profiles;
@@ -28,6 +29,7 @@ pub mod search;
 pub mod shell_env;
 pub mod teams;
 pub mod terminal;
+pub mod ui_settings;
 pub mod usage;
 pub mod worktree;
 

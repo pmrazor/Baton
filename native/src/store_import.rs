@@ -20,6 +20,8 @@ const SETTLE_STEPS: usize = 500;
 pub(super) struct Importing {
     /// Deleted by the user since it started, as `(folder, key)`: the import may write the file again.
     pub deleted: Vec<(String, String)>,
+    /// Becomes the active conversation once it is there.
+    pub activate: Option<String>,
 }
 
 impl Store {
@@ -90,6 +92,13 @@ impl Store {
         })
     }
 
+    /// Goes to this conversation when the import that is under way has brought it.
+    pub fn activate_after_import(&mut self, key: Option<String>) {
+        if let Some(importing) = &mut self.importing {
+            importing.activate = key;
+        }
+    }
+
     /// `read` is what the folders hold now, and which folders are gone. `changed` are the keys whose
     /// files were written.
     fn finish_import(
@@ -99,7 +108,7 @@ impl Store {
         changed: HashSet<String>,
         cx: &mut Context<Self>,
     ) {
-        let deleted = self.importing.take().unwrap_or_default().deleted;
+        let Importing { deleted, activate } = self.importing.take().unwrap_or_default();
         for file in deleted.iter().filter(|(_, key)| changed.contains(key)) {
             self.delete_file(file.clone(), cx);
         }
@@ -129,6 +138,9 @@ impl Store {
         changes.merge(self.state.apply(Action::Imported { sessions: written }));
         if let Some(paths) = missing {
             changes.merge(self.state.apply(Action::Missing { paths }));
+        }
+        if let Some(key) = activate.filter(|key| self.state.session(key).is_some() && !self.is_composing()) {
+            changes.merge(self.state.apply(Action::Activate { key: Some(key) }));
         }
         self.saver.release();
         self.schedule_save(cx);

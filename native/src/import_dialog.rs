@@ -116,7 +116,7 @@ fn extras(accounts: usize, teams: usize) -> Option<String> {
 }
 
 /// What was imported, and what else there is to say about it.
-fn outcome(done: &Imported) -> (String, Vec<String>) {
+pub fn outcome(done: &Imported) -> (String, Vec<String>) {
     let chats: usize = done.folders.iter().map(|f| f.new + f.updated).sum();
     let left_out: usize = done.folders.iter().map(|f| f.diverged).sum();
     let extras = extras(done.accounts, done.teams);
