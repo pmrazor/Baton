@@ -179,6 +179,7 @@ pub struct Tokens {
     pub agent_claude: Rgba,
     pub agent_dsh: Rgba,
     /// Lines of the commit graph after the first, which has the accent (`--git-lane-1` to `-7`).
+    /// Material Design colours: orange, green, purple, red, cyan, lime, pink; 600-800 in light, 300 in dark.
     pub git_lanes: [Rgba; 7],
 }
 
@@ -270,7 +271,7 @@ fn light() -> Tokens {
         on_accent: rgb(0xffffff),
         brand: rgb(0x5a48d0),
         selection: rgba(0x2f6fed33),
-        search_match: rgba(0xeab30852),
+        search_match: rgba(0xfbc02d52),
         danger: rgb(0xd93f3a),
         danger_soft: rgba(0xd93f3a1a),
         ok: rgb(0x2e9b5a),
@@ -281,7 +282,7 @@ fn light() -> Tokens {
         brand_soft: rgba(0x5a48d01c),
         agent_claude: rgb(0xc4693f),
         agent_dsh: rgb(0x4d6bfe),
-        git_lanes: [0xd97706, 0x16a34a, 0x9333ea, 0xe11d48, 0x0891b2, 0xca8a04, 0xdb2777].map(rgb),
+        git_lanes: [0xef6c00, 0x388e3c, 0x8e24aa, 0xe53935, 0x0097a7, 0x9e9d24, 0xd81b60].map(rgb),
     }
 }
 
@@ -303,7 +304,7 @@ fn dark() -> Tokens {
         on_accent: rgb(0xffffff),
         brand: rgb(0x8f80f5),
         selection: rgba(0x4f8cff44),
-        search_match: rgba(0xeab30852),
+        search_match: rgba(0xfbc02d52),
         danger: rgb(0xf0625d),
         danger_soft: rgba(0xf0625d24),
         ok: rgb(0x4cc27f),
@@ -314,7 +315,7 @@ fn dark() -> Tokens {
         brand_soft: rgba(0x8f80f526),
         agent_claude: rgb(0xc4693f),
         agent_dsh: rgb(0x4d6bfe),
-        git_lanes: [0xf59e0b, 0x4ade80, 0xc084fc, 0xfb7185, 0x22d3ee, 0xfacc15, 0xf472b6].map(rgb),
+        git_lanes: [0xffb74d, 0x81c784, 0xba68c8, 0xe57373, 0x4dd0e1, 0xdce775, 0xf06292].map(rgb),
     }
 }
 
