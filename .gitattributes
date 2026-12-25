@@ -1,2 +1,3 @@
-# Bash scripts run on the Windows runners too.
-*.sh text eol=lf
+# The same bytes everywhere: Windows runners would check files out with CRLF, which breaks the sizes and
+# sha256 in extensions/index.json and the bash scripts.
+* text=auto eol=lf

@@ -2332,6 +2332,8 @@ mod tests {
         folder.git(&["config", "user.name", "Test"]);
         folder.git(&["config", "user.email", "test@example.com"]);
         folder.git(&["config", "commit.gpgsign", "false"]);
+        // Git for Windows would write files back with CRLF.
+        folder.git(&["config", "core.autocrlf", "false"]);
     }
 
     fn mount(code: Entity<Code>, cx: &mut TestAppContext) -> (Entity<GitPanel>, &mut VisualTestContext) {
@@ -2468,7 +2470,8 @@ mod tests {
         init_repo(&folder);
         folder.git(&["add", "."]);
         folder.git(&["commit", "-q", "-m", "initial"]);
-        folder.git(&["remote", "add", "origin", remote.path()]);
+        // To git, `\\?\C:\…` is the address of another computer.
+        folder.git(&["remote", "add", "origin", remote.path().trim_start_matches(r"\\?\")]);
         folder.write("a.txt", "v2\n");
 
         let code = code_on(&folder, cx);

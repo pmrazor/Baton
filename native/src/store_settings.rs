@@ -108,7 +108,7 @@ mod tests {
         assert_eq!(cwd("claude:a", cx).as_deref(), Some("/old/proj"));
 
         // The move rewrote the open chat's file and brought another one.
-        let folder = std::env::temp_dir().to_string_lossy().trim_end_matches('/').to_owned();
+        let folder = std::env::temp_dir().to_string_lossy().trim_end_matches(['/', '\\']).to_owned();
         api.files.borrow_mut().get_mut("claude:a").unwrap()["cwd"] = json!(folder);
         put(&api, "b", json!({ "cwd": folder }));
         store.update(cx, |store, cx| store.reload_moved(&format!("{folder}/"), cx));

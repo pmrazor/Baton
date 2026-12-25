@@ -288,7 +288,7 @@ fn without_the_other_app_there_is_nothing_to_do(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_folder_opens_when_its_chat_is_gone_unless_the_user_went_on(cx: &mut TestAppContext) {
     for goes_on in [false, true] {
-        let other = std::env::temp_dir().to_string_lossy().trim_end_matches('/').to_owned();
+        let other = std::env::temp_dir().to_string_lossy().trim_end_matches(['/', '\\']).to_owned();
         let api = api_with(Opened { folder: Some(other.clone()), active: Some("claude:gone".into()) });
         put(&api, "1", json!({}));
         let store = open_store(&api, None, cx);

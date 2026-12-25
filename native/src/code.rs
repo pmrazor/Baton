@@ -290,7 +290,7 @@ impl Code {
 pub mod tests {
     use super::*;
     use gpui::{AppContext as _, Entity, TestAppContext};
-    use std::{path::PathBuf, prelude::v1::test};
+    use std::{path::PathBuf, prelude::v1::test, time::Duration};
 
     pub struct TempFolder(pub PathBuf);
 
@@ -312,7 +312,14 @@ pub mod tests {
         pub fn write(&self, path: &str, text: &str) {
             let path = self.0.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, text).unwrap();
+            let modified = |path: &PathBuf| std::fs::metadata(path).and_then(|meta| meta.modified()).ok();
+            let before = modified(&path);
+            std::fs::write(&path, text).unwrap();
+            // The clock of Windows' files moves in steps of up to 16 ms; the app goes by the time.
+            if let Some(before) = before.filter(|before| modified(&path).is_some_and(|now| now < *before + Duration::from_millis(20))) {
+                let file = std::fs::File::options().write(true).open(&path).unwrap();
+                file.set_modified(before + Duration::from_secs(1)).unwrap();
+            }
         }
 
         pub fn read(&self, path: &str) -> String {
