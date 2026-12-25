@@ -66,6 +66,10 @@ pub enum CodeEvent {
     DiskChanged { folder: String },
     /// Files moved from one path to another, or a folder with everything below it.
     Moved { folder: String, from: String, to: String },
+    /// Save the file in front.
+    Save,
+    /// Show or hide who wrote the cursor's line.
+    ToggleBlame,
     /// Something went wrong that the user should read; the window shows it.
     Problem(String),
 }
@@ -75,6 +79,8 @@ struct Folder {
     open: Vec<OpenDoc>,
     /// Shown instead of the conversation.
     front: Option<Doc>,
+    /// What was, before the conversation was shown again.
+    behind: Option<Doc>,
 }
 
 /// Observers are notified when the selected folder, the tabs, or the shown document change.
@@ -143,8 +149,19 @@ impl Code {
     /// Shows the conversation again; the tabs stay.
     pub fn show_chat(&mut self, cx: &mut Context<Self>) {
         if let Some(folder) = self.folder.as_ref().and_then(|path| self.folders.get_mut(path))
-            && folder.front.take().is_some()
+            && let Some(front) = folder.front.take()
         {
+            folder.behind = Some(front);
+            cx.notify();
+        }
+    }
+
+    /// Shows the document that was in front last, or else the last tab.
+    pub fn show_doc(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = self.folder.as_ref().and_then(|path| self.folders.get_mut(path)) else { return };
+        if folder.front.is_none() {
+            let behind = folder.behind.take().filter(|doc| folder.open.iter().any(|open| open.doc == *doc));
+            folder.front = behind.or_else(|| Some(folder.open.last()?.doc.clone()));
             cx.notify();
         }
     }

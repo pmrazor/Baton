@@ -18,9 +18,6 @@ use crate::{
     theme::tokens,
 };
 
-/// In a narrower window the conversation is only shown in its tab.
-const NARROW_WINDOW: Pixels = px(1100.);
-
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Dock {
     Chat(String),
@@ -37,8 +34,7 @@ impl Shell {
     /// What belongs beside this content.
     pub(super) fn wanted_dock(&self, content: &Content, window: &Window, cx: &App) -> Option<Dock> {
         let frame = self.frame.read(cx);
-        let wide = window.viewport_size().width >= NARROW_WINDOW;
-        if !(frame.chat_beside && wide && matches!(content, Content::Doc(_))) {
+        if !(frame.is_chat_beside(window) && matches!(content, Content::Doc(_))) {
             return None;
         }
         let store = frame.store.read(cx);
@@ -172,7 +168,7 @@ mod tests {
         shell_saved::Saved,
         store::tests as backend,
     };
-    use baton_model::Action;
+    use baton_model::{Action, ChatItem};
     use std::prelude::v1::test;
 
     const CHAT: &str = "codex:2";
@@ -480,5 +476,55 @@ mod tests {
         let items = app.store.read_with(cx, |store, _| store.state.session(CHAT).unwrap().items.len());
         assert_eq!(items, 1, "the text did arrive");
         assert!(app.dock(cx).is_some());
+    }
+
+    /// Searches past messages and chooses the first one.
+    fn search(query: &str, cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes(&command("shift-h"));
+        cx.run_until_parked();
+        cx.simulate_input(query);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn a_found_message_is_scrolled_to_in_the_tab_and_in_the_dock(cx: &mut TestAppContext) {
+        let folder = two_files("dock-reveal");
+        let mut state = sample_in(&folder);
+        let item = |i: usize| ChatItem::User {
+            id: format!("m{i}"),
+            text: format!("message-{i}-end"),
+            started_at: None,
+            duration_ms: None,
+            attachments: vec![],
+            tag: None,
+            extra: Default::default(),
+        };
+        for key in [CHAT, "claude:4"] {
+            state.sessions.iter_mut().find(|s| s.key == key).unwrap().items = (0..100).map(item).collect();
+        }
+        // Only one of them has the word.
+        state.sessions.iter_mut().find(|s| s.key == "claude:4").unwrap().items.truncate(50);
+        let (app, cx) = open(state, cx);
+        resize(1400., cx);
+        let top = |key: &str, cx: &mut VisualTestContext| app.pane(key, cx).read_with(cx, |pane, cx| pane.top_row(cx));
+        assert!(top(CHAT, cx) > 60, "it starts at the end");
+        search("message-60-end", cx);
+        assert_eq!((app.content(cx), top(CHAT, cx)), (Content::Chat(CHAT.into()), 60));
+
+        // The document stays in front while the conversation is shown beside it.
+        app.toggle(cx);
+        app.open_file("a.rs", cx);
+        search("message-70-end", cx);
+        assert_eq!((app.content(cx), top(CHAT, cx)), (Content::Doc(Doc::file("a.rs")), 70));
+        // A conversation that wasn't shown yet.
+        app.frame.update(cx, |frame, cx| frame.open_at("claude:4", Some("m20".into()), true, cx));
+        cx.run_until_parked();
+        assert_eq!((app.content(cx), top("claude:4", cx)), (Content::Doc(Doc::file("a.rs")), 20));
+
+        resize(1000., cx);
+        search("message-80-end", cx);
+        assert_eq!((app.content(cx), top(CHAT, cx)), (Content::Chat(CHAT.into()), 80));
     }
 }

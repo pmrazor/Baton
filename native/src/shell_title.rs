@@ -7,7 +7,8 @@ use gpui_kit_assets::IconName;
 use crate::{
     quick_open,
     shell_frame::Frame,
-    shell_menu::{Trigger, back_label, forward_label, icon_button, panel_label, side_toggle_label, quick_open_label},
+    shell_menu::{Trigger, back_label, forward_label, icon_button, panel_label, quick_open_label, side_toggle_label},
+    shell_menus::MenuBar,
     shell_tabs::base_name,
     theme::tokens,
 };
@@ -39,24 +40,35 @@ enum Part {
 
 pub struct Title {
     frame: Entity<Frame>,
+    menu_bar: Option<Entity<MenuBar>>,
     shown: Shown,
     #[cfg(test)]
     pub renders: usize,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl Title {
-    pub fn new(frame: Entity<Frame>, cx: &mut Context<Self>) -> Self {
-        let subscription = cx.observe(&frame, |this, _, cx| this.refresh(cx));
+    pub fn new_with(frame: Entity<Frame>, show_menu_bar: bool, cx: &mut Context<Self>) -> Self {
+        let menu_bar = show_menu_bar.then(|| cx.new(MenuBar::new));
+        let mut subscriptions = vec![cx.observe(&frame, |this, _, cx| this.refresh(cx))];
+        if let Some(bar) = &menu_bar {
+            subscriptions.push(cx.observe(bar, |_, _, cx| cx.notify()));
+        }
         let mut this = Self {
             frame,
+            menu_bar,
             shown: Shown::default(),
             #[cfg(test)]
             renders: 0,
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         };
         this.refresh(cx);
         this
+    }
+
+    #[cfg(test)]
+    pub fn menu_bar(&self) -> Option<Entity<MenuBar>> {
+        self.menu_bar.clone()
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -122,8 +134,7 @@ impl Render for Title {
         let t = tokens(cx);
         let mac = cfg!(target_os = "macos");
         let mut search = Trigger::new("search")
-            .w(px(480.))
-            .max_w_full()
+            .w_full()
             .h(px(26.))
             .px(px(10.))
             .gap(px(7.))
@@ -148,15 +159,37 @@ impl Render for Title {
             let frame = frame.clone();
             window.defer(cx, move |window, cx| quick_open::toggle(&frame, window, cx));
         });
-        // Room for the three buttons; in the smallest window on Windows and Linux the search gives way.
-        let side = || div().flex_1().min_w(px(84.));
+        let has_menu = self.menu_bar.is_some();
+        let left = match self.menu_bar.clone() {
+            // No `min_w_0`, so the menu bar keeps its width and the search box gives way first.
+            Some(menu_bar) if !mac => div()
+                .flex()
+                .flex_grow_1()
+                .flex_shrink_1()
+                .flex_basis(WINDOW_BUTTONS - px(8.))
+                .items_center()
+                .child(menu_bar),
+            Some(menu_bar) => div().flex().flex_1().items_center().child(menu_bar),
+            None => div().flex_1().min_w(px(84.)),
+        };
+        // Balance the macOS traffic-light padding (80 px left vs 12 px right) when the menu bar is forced on macOS.
+        let right = if has_menu && mac {
+            div().flex().flex_grow_1().flex_shrink_1().flex_basis(px(68.)).min_w(px(84.)).items_center().justify_end().gap(px(2.))
+        } else {
+            div().flex().flex_1().min_w(px(84.)).items_center().justify_end().gap(px(2.))
+        };
         TitleBar::new()
             .h(HEIGHT)
             .border_b_0()
             .bg(t.bg)
             .pr(px(0.))
             // The same space on both sides keeps the middle in the middle.
-            .map(|bar| if mac { bar.pt(px(2.)).px(px(12.)) } else { bar.pl(WINDOW_BUTTONS) })
+            .map(|bar| match (has_menu, mac) {
+                (true, true) => bar.pt(px(2.)).pl(px(80.)).pr(px(12.)),
+                (true, false) => bar.pl(px(8.)).pr(px(0.)),
+                (false, true) => bar.pt(px(2.)).px(px(12.)),
+                (false, false) => bar.pl(WINDOW_BUTTONS),
+            })
             .child(
                 div()
                     .flex()
@@ -164,11 +197,14 @@ impl Render for Title {
                     .h_full()
                     .items_center()
                     .gap(px(6.))
-                    .child(side())
+                    .child(left)
                     .child(
                         div()
+                            .debug_selector(|| "title-center".into())
                             .flex()
-                            .w(px(540.))
+                            .flex_basis(px(540.))
+                            .flex_grow_0()
+                            .flex_shrink_1()
                             .min_w_0()
                             .items_center()
                             .justify_center()
@@ -183,13 +219,10 @@ impl Render for Title {
                                     .child(self.step_button(true, cx))
                                     .child(self.step_button(false, cx)),
                             )
-                            .child(div().occlude().min_w_0().child(search)),
+                            .child(div().occlude().flex_1().min_w_0().child(search)),
                     )
                     .child(
-                        side()
-                            .flex()
-                            .justify_end()
-                            .gap(px(2.))
+                        right
                             .children(self.shown.panel.map(|_| self.toggle_button(Part::Side, self.shown.side, cx)))
                             .children(self.shown.panel.map(|open| self.toggle_button(Part::Panel, open, cx)))
                             .children(self.shown.panel.map(|_| self.toggle_button(Part::Chat, self.shown.chat, cx))),

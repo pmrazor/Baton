@@ -1,0 +1,253 @@
+//! The commands of the palette (`>` in the quick-open box), like those `App.tsx` registers.
+
+use std::rc::Rc;
+
+use baton_model::Session;
+use gpui::{App, Context, Entity, Window};
+use serde_json::Value;
+
+use crate::{
+    about::REPO_URL,
+    code::CodeEvent,
+    fuzzy,
+    import_dialog,
+    prefs::Prefs,
+    quick_open,
+    settings::{self, SettingsTab},
+    shell_frame::{Frame, PanelTab, SideView},
+    shell_menu::Quit,
+    shell_tabs::base_name,
+};
+
+const MAC: bool = cfg!(target_os = "macos");
+/// The key in [`Prefs`] of the ids run last, the latest first.
+const RECENT: &str = "recentCommands";
+const MAX_RECENT: usize = 50;
+const LIMIT: usize = 50;
+
+type Run = Rc<dyn Fn(&Entity<Frame>, &mut Window, &mut App)>;
+
+#[derive(Clone)]
+pub struct Command {
+    pub id: String,
+    pub category: &'static str,
+    pub title: String,
+    /// Further words that find it.
+    keywords: String,
+    /// The label of its shortcut, or nothing.
+    pub shortcut: &'static str,
+    enabled: fn(&Frame, &App) -> bool,
+    run: Run,
+}
+
+impl Command {
+    fn new(
+        id: impl Into<String>,
+        category: &'static str,
+        title: impl Into<String>,
+        run: impl Fn(&Entity<Frame>, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        let (id, title) = (id.into(), title.into());
+        Self { id, category, title, keywords: String::new(), shortcut: "", enabled: |_, _| true, run: Rc::new(run) }
+    }
+
+    fn words(self, keywords: impl Into<String>) -> Self {
+        Self { keywords: keywords.into(), ..self }
+    }
+
+    fn keys(self, mac: &'static str, other: &'static str) -> Self {
+        Self { shortcut: if MAC { mac } else { other }, ..self }
+    }
+
+    fn when(self, enabled: fn(&Frame, &App) -> bool) -> Self {
+        Self { enabled, ..self }
+    }
+
+    /// Runs it, unless that became impossible since it was listed, and remembers it.
+    pub fn execute(&self, frame: &Entity<Frame>, window: &mut Window, cx: &mut App) {
+        if !(self.enabled)(frame.read(cx), cx) {
+            return;
+        }
+        let mut ids = recent(cx);
+        ids.retain(|id| *id != self.id);
+        ids.insert(0, self.id.clone());
+        ids.truncate(MAX_RECENT);
+        Prefs::set(RECENT, ids.into(), cx);
+        (self.run)(frame, window, cx);
+    }
+}
+
+fn recent(cx: &App) -> Vec<String> {
+    let ids = Prefs::get(RECENT, cx);
+    ids.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect()
+}
+
+fn active<'a>(frame: &Frame, cx: &'a App) -> Option<&'a Session> {
+    let state = &frame.store.read(cx).state;
+    state.session(state.active_key.as_ref()?)
+}
+
+fn has_folder(frame: &Frame, cx: &App) -> bool {
+    frame.store.read(cx).state.workspace.is_some()
+}
+
+/// A conversation is open that something was said in.
+fn has_chat(frame: &Frame, cx: &App) -> bool {
+    has_folder(frame, cx) && active(frame, cx).is_some_and(|session| !session.draft)
+}
+
+fn has_file(frame: &Frame, cx: &App) -> bool {
+    frame.code.read(cx).front().is_some_and(|doc| doc.is_file())
+}
+
+/// Every command, in the order of the React app; those it has only for its menu bar come last.
+fn all(frame: &Frame, cx: &App) -> Vec<Command> {
+    /// A command that is one of the window's actions.
+    fn on_frame(
+        id: &'static str,
+        category: &'static str,
+        title: &'static str,
+        run: fn(&mut Frame, &mut Context<Frame>),
+    ) -> Command {
+        Command::new(id, category, title, move |frame, _, cx| frame.update(cx, run))
+    }
+    let in_editor = |id: &'static str, title: &'static str, event: CodeEvent| {
+        let run = move |frame: &Entity<Frame>, _: &mut Window, cx: &mut App| {
+            let code = frame.read(cx).code.clone();
+            code.update(cx, |_, cx| cx.emit(event.clone()));
+        };
+        Command::new(id, "편집기", title, run).when(has_file)
+    };
+    let setting = |id: &'static str, title: &'static str, tab: SettingsTab| {
+        Command::new(id, "설정", title, move |frame, window, cx| settings::open(frame, tab, window, cx))
+    };
+    let box_with = |id: &'static str, category: &'static str, title: &'static str, start: &'static str| {
+        Command::new(id, category, title, move |frame, window, cx| quick_open::open(frame, start, window, cx))
+    };
+
+    let mut commands = vec![
+        on_frame("chat.new", "대화", "새 대화", |frame, cx| frame.new_chat(None, cx))
+            .words("new chat conversation")
+            .keys("⌘N", "Ctrl+N"),
+        box_with("chat.search", "대화", "지난 대화 검색", "#")
+            .words("search history conversation chat find #")
+            .keys("⌘⇧H", "Ctrl+Shift+H"),
+        on_frame("mode.agent", "모드", "에이전트 모드로 전환", |frame, cx| switch_mode(frame, true, cx))
+            .words("agent lead orchestra")
+            .when(|frame, cx| frame.store.read(cx).other_mode() == Some(true)),
+        on_frame("mode.chat", "모드", "채팅 모드로 전환", |frame, cx| switch_mode(frame, false, cx))
+            .words("chat normal")
+            .when(|frame, cx| frame.store.read(cx).other_mode() == Some(false)),
+        setting("settings.open", "설정 열기", SettingsTab::Accounts).words("settings preferences").keys("⌘,", "Ctrl+,"),
+        setting("settings.accounts", "계정 설정", SettingsTab::Accounts).words("accounts login profile"),
+        setting("settings.teams", "팀 설정", SettingsTab::Teams).words("teams roster"),
+        setting("settings.agents", "에이전트 설정", SettingsTab::Agents).words("agents install cli"),
+        setting("settings.notifications", "알림 설정", SettingsTab::Notify).words("notifications alert"),
+        setting("settings.extensions", "확장 설정", SettingsTab::Extensions).words("extensions plugins languages"),
+        setting("settings.appearance", "테마 고르기…", SettingsTab::Look).words("theme appearance color 테마 화면"),
+        setting("settings.mcp", "MCP 설정", SettingsTab::Mcp).words("mcp servers tools"),
+        setting("settings.migrate", "대화 이전하기", SettingsTab::Move).words("migrate move path restore 대화 이전 경로 복원"),
+        setting("settings.about", "정보", SettingsTab::About).words("about version licenses"),
+        Command::new("import.open", "설정", "기존 Baton에서 가져오기…", import_dialog::open)
+            .words("import chats accounts teams 대화 계정 팀"),
+        on_frame("tab.chat", "탭", "대화 탭으로 이동", Frame::show_chat).words("chat tab").when(has_folder),
+        on_frame("tab.code", "탭", "코드 탭으로 이동", |frame, cx| frame.code.update(cx, |code, cx| code.show_doc(cx)))
+            .words("code editor tab")
+            .when(|frame, cx| !frame.code.read(cx).docs().is_empty()),
+        on_frame("tab.terminal", "탭", "터미널 탭으로 이동", |frame, cx| frame.open_panel(PanelTab::Terminal, cx))
+            .words("terminal shell tab")
+            .when(has_folder),
+        on_frame("tab.activity", "탭", "활동 탭으로 이동", |frame, cx| frame.open_panel(PanelTab::Activity, cx))
+            .words("activity tools tab")
+            .when(has_chat),
+        on_frame("tab.logs", "탭", "로그 탭으로 이동", |frame, cx| frame.open_panel(PanelTab::Logs, cx))
+            .words("logs output tab")
+            .when(has_chat),
+        on_frame("view.files", "보기", "익스플로러 보기", |frame, cx| frame.go_to_side(SideView::Files, cx))
+            .words("files explorer tree sidebar")
+            .keys("⌘⇧E", "Ctrl+Shift+E")
+            .when(has_folder),
+        on_frame("view.search", "보기", "찾기 보기", |frame, cx| frame.go_to_side(SideView::Search, cx))
+            .words("search find grep")
+            .keys("⌘⇧F", "Ctrl+Shift+F")
+            .when(has_folder),
+        on_frame("view.git", "보기", "깃 보기", |frame, cx| frame.go_to_side(SideView::Git, cx))
+            .words("git source control scm diff")
+            .keys("⌘⇧G", "Ctrl+Shift+G")
+            .when(has_folder),
+        on_frame("view.toggleSidebar", "보기", "사이드바 토글", Frame::toggle_side)
+            .words("sidebar toggle 사이드바")
+            .keys("⌘B", "Ctrl+B")
+            .when(has_folder),
+        on_frame("view.togglePanel", "보기", "하단 패널 토글", Frame::toggle_panel)
+            .words("panel bottom terminal 패널")
+            .keys("⌘J", "Ctrl+J")
+            .when(has_folder),
+        on_frame("nav.back", "이동", "뒤로 이동", |frame, cx| frame.step(true, cx))
+            .words("back history 뒤로")
+            .keys("⌃-", "Alt+←")
+            .when(|frame, cx| frame.tabs.can_step(true, &frame.store.read(cx).state)),
+        on_frame("nav.forward", "이동", "앞으로 이동", |frame, cx| frame.step(false, cx))
+            .words("forward history 앞으로")
+            .keys("⌃⇧-", "Alt+→")
+            .when(|frame, cx| frame.tabs.can_step(false, &frame.store.read(cx).state)),
+        box_with("center.files", "이동", "파일로 이동…", "").words("file quick open").keys("⌘P", "Ctrl+P").when(has_folder),
+        box_with("center.line", "이동", "줄로 이동…", ":").words("line goto").when(has_file),
+        on_frame("workspace.add", "워크스페이스", "폴더 열기…", Frame::pick_folder)
+            .words("folder workspace open")
+            .keys("⌘O", "Ctrl+O"),
+    ];
+    let state = &frame.store.read(cx).state;
+    let folders = state.workspaces.iter().filter(|path| state.workspace.as_ref() != Some(path));
+    commands.extend(folders.map(|path| {
+        let title = format!("폴더 전환: {}", base_name(path));
+        let folder = path.clone();
+        Command::new(format!("workspace.open:{path}"), "워크스페이스", title, move |frame, _, cx| {
+            frame.update(cx, |frame, cx| frame.select_folder(folder.clone(), cx));
+        })
+        .words(format!("folder workspace switch open {path}"))
+    }));
+    commands.extend([
+        on_frame("session.cancel", "대화", "현재 응답 중단", |frame, cx| {
+            if let Some(key) = active(frame, cx).map(|session| session.key.clone()) {
+                frame.store.update(cx, |store, cx| store.cancel(&key, cx));
+            }
+        })
+        .words("stop cancel abort")
+        .when(|frame, cx| active(frame, cx).is_some_and(|session| session.busy)),
+        in_editor("editor.toggleBlame", "Blame 보기 토글", CodeEvent::ToggleBlame).words("git blame blame gutter"),
+        in_editor("editor.save", "저장", CodeEvent::Save).words("save file").keys("⌘S", "Ctrl+S"),
+        Command::new("window.close", "화면", "창 닫기", |_, _, cx| cx.dispatch_action(&Quit))
+            .words("close window quit")
+            .keys("", "Alt+F4")
+            // Like the React app, which has it for the menu bar in the window.
+            .when(|_, _| !MAC),
+        on_frame("help.checkUpdate", "도움말", "업데이트 확인", |frame, cx| {
+            frame.updates.update(cx, |updates, cx| updates.check(true, cx));
+        })
+        .words("update version"),
+        Command::new("help.github", "도움말", "GitHub 페이지", |_, _, cx| cx.open_url(REPO_URL)).words("github repository help"),
+    ]);
+    commands
+}
+
+fn switch_mode(frame: &mut Frame, lead: bool, cx: &mut Context<Frame>) {
+    frame.store.update(cx, |store, cx| {
+        let key = store.state.active_key.clone();
+        store.change_mode(key.as_deref(), Some(lead), None, cx);
+    });
+}
+
+/// The commands that can run now and match the query, with the matched characters of their titles.
+/// Of equally good ones, those used last come first.
+pub fn find(frame: &Entity<Frame>, query: &str, cx: &App) -> Vec<(Command, Vec<usize>)> {
+    let frame = frame.read(cx);
+    let mut commands = all(frame, cx);
+    commands.retain(|command| (command.enabled)(frame, cx));
+    let recent = recent(cx);
+    commands.sort_by_key(|command| recent.iter().position(|id| *id == command.id).unwrap_or(usize::MAX));
+    let more: Vec<_> = commands.iter().map(|c| format!("{} {} {}", c.category, c.title, c.keywords)).collect();
+    let texts = commands.iter().zip(&more).map(|(command, more)| (command.title.as_str(), more.as_str()));
+    let ranked = fuzzy::rank_with(query, texts, LIMIT);
+    ranked.into_iter().map(|ranked| (commands[ranked.index].clone(), ranked.indices)).collect()
+}

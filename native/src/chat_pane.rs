@@ -47,6 +47,9 @@ struct Markdown {
     len: usize,
 }
 
+/// How long a message is highlighted after the search went to it.
+const FLASH: Duration = Duration::from_millis(1600);
+
 /// A file of a task or tool call was clicked.
 pub struct OpenDiff(pub Doc);
 
@@ -144,6 +147,8 @@ pub struct ChatPane {
     folder_banners: Entity<FolderBanners>,
     /// Present only while the agent works; owns the icon animation and elapsed-time timer.
     running_head: Option<Entity<RunningHead>>,
+    /// The item the search went to, while it is highlighted.
+    flash: Option<(usize, Task<()>)>,
     _subscriptions: [Subscription; 2],
 }
 
@@ -195,6 +200,7 @@ impl ChatPane {
             docked: false,
             escape_composing: false,
             running_head: None,
+            flash: None,
             _subscriptions: [sent, changed],
         };
         this.update_items(ItemChange::None, cx);
@@ -458,6 +464,38 @@ impl ChatPane {
         self.sync_rows(turn, cx);
     }
 
+    /// The transcript item a row shows, if it is one the search finds.
+    fn row_item(&self, row: Row) -> Option<usize> {
+        match row {
+            Row::User(turn) => self.turns[turn].user,
+            Row::Answer(turn) => self.turns[turn].answer,
+            Row::Step(_, item) => Some(item),
+            _ => None,
+        }
+    }
+
+    /// Scrolls to a message and highlights it for a moment. Opens the process it is a step of.
+    pub fn reveal(&mut self, id: &str, cx: &mut Context<Self>) {
+        let item = self.session(cx).and_then(|s| s.items.iter().position(|item| item.id() == Some(id)));
+        let Some(item) = item else { return };
+        if let Some(turn) = self.turns.iter().position(|turn| turn.process.contains(&item))
+            && !self.is_open(turn)
+        {
+            self.toggle_process(turn, cx);
+        }
+        let Some(row) = self.rows.iter().position(|&row| self.row_item(row) == Some(item)) else { return };
+        self.scroller.update(cx, |scroller, cx| scroller.scroll_to_item(row, cx));
+        let ended = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(FLASH).await;
+            let _ = this.update(cx, |this, cx| {
+                this.flash = None;
+                cx.notify();
+            });
+        });
+        self.flash = Some((item, ended));
+        cx.notify();
+    }
+
     fn remeasure(&mut self, row: usize, cx: &mut Context<Self>) {
         self.scroller.update(cx, |scroller, cx| scroller.remeasure_items(row..row + 1, cx));
         cx.notify();
@@ -542,6 +580,19 @@ impl ChatPane {
             }
         };
         let is_step = matches!(row, Row::Step(..));
+        let flash = self.flash.as_ref().is_some_and(|(item, _)| self.row_item(row) == Some(*item));
+        let soft = tokens(cx).accent_soft;
+        let element = element.map(|element| {
+            if !flash {
+                return element;
+            }
+            let light = div().absolute().inset(px(-6.)).rounded(px(12.));
+            let light = light.with_animation("message-flash", Animation::new(FLASH).with_max_fps(30.), move |light, delta| {
+                // Stays for a while, then fades.
+                light.bg(Hsla::from(soft).opacity(((1. - delta) / 0.3).min(1.)))
+            });
+            div().relative().w_full().child(light).child(element).into_any_element()
+        });
         let column = div()
             .w_full()
             .max_w(px(COLUMN))

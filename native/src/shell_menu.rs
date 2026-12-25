@@ -7,7 +7,6 @@ use gpui::{prelude::*, *};
 use gpui_component::{
     Icon, Selectable, WindowExt as _,
     button::ButtonVariant,
-    input,
     menu::{DropdownMenu, PopupMenu, PopupMenuItem},
     tooltip::Tooltip,
 };
@@ -15,17 +14,27 @@ use gpui_kit_assets::{Assets, IconName, icon_assets};
 
 use crate::{
     about::OpenAbout,
+    dialog_keys,
     import_dialog::{self, OpenImport},
-    settings::{self, OpenSettings, SettingsTab},
     quick_open,
-    shell_frame::{Frame, SideView},
+    recent_folders::{self, RecentFolder},
+    settings::{self, OpenSettings, SettingsTab},
+    shell_frame::{Frame, PanelTab, SideView},
     shell_tabs::{base_name, home, parent_key, waiting_keys},
     theme::tokens,
 };
 
 actions!(baton_shell, [
-    NewChat, OpenFolder, CloseTab, GoBack, GoForward, TogglePanel, ToggleSide, ShowFiles, ShowSearch, ShowGit, QuickOpen, CheckUpdate, Quit
+    NewChat, OpenFolder, ClearRecentFolders, CloseTab, GoBack, GoForward, TogglePanel, ToggleSide,
+    ShowFiles, ShowSearch, ShowGit, QuickOpen, OpenCommands, SearchChats, OpenAppearance, OpenTerminal,
+    OpenGitHub, CheckUpdate, Quit
 ]);
+
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = baton_shell, no_json)]
+pub struct OpenRecentFolder {
+    pub path: String,
+}
 
 icon_assets!(
     ExtraIcons,
@@ -140,8 +149,13 @@ fn in_window(cx: &mut App, run: impl FnOnce(&mut Window, &mut App) + 'static) {
     });
 }
 
-/// Registers the shortcuts, what they do, and the macOS menu bar.
+/// Registers the shortcuts, what they do, and the application menus.
 pub fn install(frame: &Entity<Frame>, cx: &mut App) {
+    install_with(frame, crate::shell_menus::has_menu_bar(), cx);
+}
+
+pub fn install_with(frame: &Entity<Frame>, in_window_menu_bar: bool, cx: &mut App) {
+    dialog_keys::install(cx);
     fn on<A: Action>(frame: &Entity<Frame>, cx: &mut App, run: fn(&mut Frame, &mut Context<Frame>)) {
         let frame = frame.downgrade();
         cx.on_action(move |_: &A, cx| {
@@ -150,6 +164,7 @@ pub fn install(frame: &Entity<Frame>, cx: &mut App) {
     }
     on::<NewChat>(frame, cx, |frame, cx| frame.new_chat(None, cx));
     on::<OpenFolder>(frame, cx, Frame::pick_folder);
+    on::<ClearRecentFolders>(frame, cx, Frame::clear_recent_folders);
     on::<CloseTab>(frame, cx, Frame::close_shown);
     on::<GoBack>(frame, cx, |frame, cx| frame.step(true, cx));
     on::<TogglePanel>(frame, cx, Frame::toggle_panel);
@@ -158,7 +173,13 @@ pub fn install(frame: &Entity<Frame>, cx: &mut App) {
     on::<ShowFiles>(frame, cx, |frame, cx| frame.go_to_side(SideView::Files, cx));
     on::<ShowSearch>(frame, cx, |frame, cx| frame.go_to_side(SideView::Search, cx));
     on::<ShowGit>(frame, cx, |frame, cx| frame.go_to_side(SideView::Git, cx));
+    on::<OpenTerminal>(frame, cx, |frame, cx| frame.open_panel(PanelTab::Terminal, cx));
     on::<CheckUpdate>(frame, cx, |frame, cx| frame.updates.update(cx, |updates, cx| updates.check(true, cx)));
+    let recent_frame = frame.downgrade();
+    cx.on_action(move |action: &OpenRecentFolder, cx| {
+        let _ = recent_frame.update(cx, |frame, cx| frame.open_recent_folder(action.path.clone(), cx));
+    });
+    cx.on_action(|_: &OpenGitHub, cx| cx.open_url(crate::about::REPO_URL));
     fn on_settings<A: Action>(frame: &Entity<Frame>, tab: SettingsTab, cx: &mut App) {
         let frame = frame.downgrade();
         cx.on_action(move |_: &A, cx| {
@@ -167,17 +188,24 @@ pub fn install(frame: &Entity<Frame>, cx: &mut App) {
         });
     }
     on_settings::<OpenSettings>(frame, SettingsTab::default(), cx);
+    on_settings::<OpenAppearance>(frame, SettingsTab::Look, cx);
     on_settings::<OpenAbout>(frame, SettingsTab::About, cx);
     let importing = frame.downgrade();
     cx.on_action(move |_: &OpenImport, cx| {
         let Some(frame) = importing.upgrade() else { return };
         in_window(cx, move |window, cx| import_dialog::open(&frame, window, cx));
     });
-    let opening = frame.downgrade();
-    cx.on_action(move |_: &QuickOpen, cx| {
-        let Some(frame) = opening.upgrade() else { return };
-        in_window(cx, move |window, cx| quick_open::toggle(&frame, window, cx));
-    });
+    /// Opens the quick-open box with this typed.
+    fn on_box<A: Action>(frame: &Entity<Frame>, start: &'static str, cx: &mut App) {
+        let frame = frame.downgrade();
+        cx.on_action(move |_: &A, cx| {
+            let Some(frame) = frame.upgrade() else { return };
+            in_window(cx, move |window, cx| quick_open::open(&frame, start, window, cx));
+        });
+    }
+    on_box::<QuickOpen>(frame, "", cx);
+    on_box::<OpenCommands>(frame, ">", cx);
+    on_box::<SearchChats>(frame, "#", cx);
     let quitting = frame.downgrade();
     cx.on_action(move |_: &Quit, cx| match quitting.upgrade() {
         Some(frame) if !unsaved(&frame, None, cx).is_empty() => in_window(cx, move |window, cx| {
@@ -209,6 +237,8 @@ pub fn install(frame: &Entity<Frame>, cx: &mut App) {
         KeyBinding::new(search, ShowSearch, None),
         KeyBinding::new(git, ShowGit, None),
         KeyBinding::new(find, QuickOpen, None),
+        KeyBinding::new(if MAC { "cmd-shift-p" } else { "ctrl-shift-p" }, OpenCommands, None),
+        KeyBinding::new(if MAC { "cmd-shift-h" } else { "ctrl-shift-h" }, SearchChats, None),
     ]);
     if MAC {
         // With shift, some keyboards report `_` instead of `-`.
@@ -223,42 +253,8 @@ pub fn install(frame: &Entity<Frame>, cx: &mut App) {
     crate::terminal_view::bind_keys(cx);
     crate::file_tree::bind_keys(cx);
     crate::code_view::bind_keys(cx);
-    cx.set_menus([
-        Menu::new("Baton Preview").items([
-            MenuItem::action("Baton Preview 정보", OpenAbout),
-            MenuItem::action("업데이트 확인…", CheckUpdate),
-            MenuItem::separator(),
-            MenuItem::action("설정…", OpenSettings),
-            MenuItem::action("기존 Baton에서 가져오기…", OpenImport),
-            MenuItem::separator(),
-            MenuItem::action("종료", Quit),
-        ]),
-        Menu::new("파일").items([
-            MenuItem::action("새 대화", NewChat),
-            MenuItem::action("폴더 열기…", OpenFolder),
-            MenuItem::separator(),
-            MenuItem::action("탭 닫기", CloseTab),
-        ]),
-        Menu::new("편집").items([
-            MenuItem::os_action("실행 취소", input::Undo, OsAction::Undo),
-            MenuItem::os_action("다시 실행", input::Redo, OsAction::Redo),
-            MenuItem::separator(),
-            MenuItem::os_action("잘라내기", input::Cut, OsAction::Cut),
-            MenuItem::os_action("복사하기", input::Copy, OsAction::Copy),
-            MenuItem::os_action("붙여넣기", input::Paste, OsAction::Paste),
-            MenuItem::os_action("모두 선택", input::SelectAll, OsAction::SelectAll),
-        ]),
-        Menu::new("보기").items([
-            MenuItem::action("파일과 대화 찾기…", QuickOpen),
-            MenuItem::separator(),
-            MenuItem::action("익스플로러", ShowFiles),
-            MenuItem::action("찾기", ShowSearch),
-            MenuItem::action("깃", ShowGit),
-            MenuItem::separator(),
-            MenuItem::action("사이드바 보기/숨기기", ToggleSide),
-            MenuItem::action("터미널 보기/숨기기", TogglePanel),
-        ]),
-    ]);
+    crate::shell_menus::bind_keys(cx);
+    crate::shell_menus::install(frame, in_window_menu_bar, cx);
 }
 
 /// A folder's name, with its parent if another folder has the same name.
@@ -280,11 +276,38 @@ pub fn folder_waits(path: &str, state: &AppState) -> bool {
     waiting_keys(state).iter().filter_map(|key| state.session(key)).any(|session| home(session, state) == path)
 }
 
+fn recent_submenu(
+    frame: &Entity<Frame>,
+    recent: Vec<RecentFolder>,
+    menu: PopupMenu,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    if recent.is_empty() {
+        // Plain disabled item: gpui-component 0.13.0 opens disabled submenus on hover.
+        return menu.item(PopupMenuItem::new("최근 폴더 열기").disabled(true));
+    }
+    let frame = frame.clone();
+    menu.submenu("최근 폴더 열기", window, cx, move |menu, _, _| {
+        let menu = recent.iter().fold(menu.max_w(px(480.)), |menu, entry| {
+            let (frame, path) = (frame.clone(), entry.path.clone());
+            menu.item(PopupMenuItem::new(entry.label.clone()).on_click(move |_, _, cx| {
+                frame.update(cx, |frame, cx| frame.open_recent_folder(path.clone(), cx));
+            }))
+        });
+        let clearing = frame.clone();
+        menu.separator().item(PopupMenuItem::new("최근 기록 지우기").on_click(move |_, _, cx| {
+            clearing.update(cx, Frame::clear_recent_folders);
+        }))
+    })
+}
+
 /// Switch, open or remove folders.
 pub fn folder_menu(frame: &Entity<Frame>, menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
     let state = &frame.read(cx).store.read(cx).state;
     let current = state.workspace.clone();
     let folders: Vec<_> = state.workspaces.iter().map(|path| (path.clone(), folder_label(path, state))).collect();
+    let recent = recent_folders::items(current.as_deref(), cx);
     let menu = folders.iter().fold(menu.max_w(px(480.)).scrollable(folders.len() > 12), |menu, (path, label)| {
         let (frame, path) = (frame.clone(), path.clone());
         let checked = current.as_ref() == Some(&path);
@@ -297,10 +320,11 @@ pub fn folder_menu(frame: &Entity<Frame>, menu: PopupMenu, window: &mut Window, 
         .icon(IconName::FolderPlus)
         .on_click(move |_, _, cx| opening.update(cx, Frame::pick_folder));
     if folders.is_empty() {
-        return menu.item(open);
+        return recent_submenu(frame, recent, menu.item(open), window, cx);
     }
+    let menu = recent_submenu(frame, recent, menu.separator().item(open), window, cx);
     let frame = frame.clone();
-    menu.separator().item(open).submenu("목록에서 빼기", window, cx, move |menu, _, _| {
+    menu.submenu("목록에서 빼기", window, cx, move |menu, _, _| {
         let note = "대화 기록은 폴더의 .baton에 남아요";
         folders.iter().fold(menu.label(note), |menu, (path, label)| {
             let (frame, path) = (frame.clone(), path.clone());

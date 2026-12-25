@@ -14,7 +14,7 @@ use crate::{shell_menu::CheckUpdate, theme::tokens};
 
 actions!(baton_about, [OpenAbout]);
 
-const REPO_URL: &str = "https://github.com/pmrazor/Baton";
+pub const REPO_URL: &str = "https://github.com/pmrazor/Baton";
 const LICENSES: &str = include_str!("../assets/licenses.json");
 const ROW_HEIGHT: Pixels = px(28.);
 

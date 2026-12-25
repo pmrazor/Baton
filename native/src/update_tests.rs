@@ -11,6 +11,7 @@ use gpui_component::Root;
 use super::*;
 use crate::{
     code::{Doc, tests::TempFolder},
+    dialog_keys::press_enter,
     shell,
     shell_demo::sample,
     shell_menu,
@@ -297,8 +298,13 @@ fn working_agents_are_asked_about_before_installing(cx: &mut TestAppContext) {
 
     app.click("update-go", cx);
     assert!(app.asking(cx));
-    cx.simulate_keystrokes("enter");
-    cx.run_until_parked();
+    // The focus starts on "취소".
+    press_enter(cx);
+    assert_eq!((app.asking(cx), app.installs()), (false, 0));
+
+    app.click("update-go", cx);
+    cx.simulate_keystrokes("tab");
+    press_enter(cx);
     assert_eq!((app.asking(cx), app.installs()), (false, 1));
 }
 

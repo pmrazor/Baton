@@ -16,6 +16,7 @@ const BONUS_PREFIX_BASENAME: f64 = 20.;
 const BONUS_PREFIX_TEXT: f64 = 10.;
 const PENALTY_GAP: f64 = 1.;
 const PENALTY_LENGTH: f64 = 0.05;
+const PENALTY_SECONDARY: f64 = 25.;
 
 #[derive(Debug, PartialEq)]
 pub struct Match {
@@ -33,7 +34,7 @@ pub struct Ranked {
 }
 
 /// One character for one, so indices stay those of the original.
-fn lower(c: char) -> char {
+pub fn lower(c: char) -> char {
     c.to_lowercase().next().unwrap_or(c)
 }
 
@@ -156,11 +157,20 @@ pub fn score(query: &str, text: &str) -> Option<Match> {
 
 /// The best `limit` matches; equal scores keep the given order. An empty query keeps them all.
 pub fn rank<'a>(query: &str, texts: impl IntoIterator<Item = &'a str>, limit: usize) -> Vec<Ranked> {
+    rank_with(query, texts.into_iter().map(|text| (text, "")), limit)
+}
+
+/// Like [`rank`], for texts with further words: these count less, and have no matched characters.
+pub fn rank_with<'a>(query: &str, texts: impl IntoIterator<Item = (&'a str, &'a str)>, limit: usize) -> Vec<Ranked> {
     let query = query.trim();
-    let matches = texts
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, text)| score(query, text).map(|m| Ranked { index, score: m.score, indices: m.indices }));
+    let matches = texts.into_iter().enumerate().filter_map(|(index, (text, more))| {
+        let secondary = || {
+            let found = score(query, more).filter(|_| !more.is_empty())?;
+            Some(Match { score: found.score - PENALTY_SECONDARY, indices: Vec::new() })
+        };
+        let found = score(query, text).or_else(secondary)?;
+        Some(Ranked { index, score: found.score, indices: found.indices })
+    });
     if query.is_empty() {
         return matches.take(limit).collect();
     }

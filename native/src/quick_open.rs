@@ -1,56 +1,98 @@
-//! The dialog that opens a file or a conversation of the folder by name, or goes to a line.
+//! The dialog that opens a file or a conversation of the folder by name, or goes to a line. After `>`
+//! it lists commands ([`crate::commands`]), after `#` messages of past conversations
+//! ([`crate::chat_search`]). `quick_open_rows.rs` draws it.
 
-use std::{ops::Range, sync::Arc};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Icon, WindowExt as _,
+    WindowExt as _,
     dialog::DialogId,
-    input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp},
+    input::{InputEvent, InputState},
 };
-use gpui_kit_assets::IconName;
 
 use crate::{
+    chat_search::{self, Found, Index},
     code::{Code, Doc, Place},
+    commands::{self, Command},
     fuzzy,
     shell_frame::Frame,
     shell_tabs::home,
-    theme::{Tokens, tokens},
+    store::StoreEvent,
 };
 
 const LIMIT: usize = 50;
-const ROW_HEIGHT: Pixels = px(26.);
-const SHOWN_ROWS: usize = 12;
+/// Main-thread time one step of reading the conversations may take, and the pause after it.
+const READ_BUDGET: Duration = Duration::from_millis(1);
+const READ_PAUSE: Duration = Duration::from_millis(1);
 
 #[derive(Clone, Debug, PartialEq)]
-enum Target {
+pub(crate) enum Target {
     File(String),
     Chat(String),
     /// A line of the file in front.
     Line(String),
+    /// The id of a command.
+    Command(String),
+    /// Look for the query in past conversations instead.
+    SearchChats,
+    /// The name of a conversation above its hits, by its place in `found`. Can't be chosen.
+    Heading(usize),
+    /// A hit in it; without a message its title.
+    Message(usize, Option<usize>),
+    /// Lists the rest of its hits.
+    More(usize),
 }
 
 #[derive(Clone)]
-struct Hit {
-    target: Target,
+pub(crate) struct Hit {
+    pub(crate) target: Target,
     /// The path or the title.
-    label: String,
+    pub(crate) label: String,
     /// The matched characters of `label`.
-    matched: Vec<usize>,
+    pub(crate) matched: Vec<usize>,
 }
 
 impl Hit {
+    fn new(target: Target, label: impl Into<String>, matched: Vec<usize>) -> Self {
+        Self { target, label: label.into(), matched }
+    }
+
     fn file(path: &str, matched: Vec<usize>) -> Self {
-        Self { target: Target::File(path.to_owned()), label: path.to_owned(), matched }
+        Self::new(Target::File(path.to_owned()), path, matched)
     }
 
     fn chat((key, title): &(String, String), matched: Vec<usize>) -> Self {
-        Self { target: Target::Chat(key.clone()), label: title.clone(), matched }
+        Self::new(Target::Chat(key.clone()), title, matched)
+    }
+
+    pub(crate) fn can_choose(&self) -> bool {
+        !matches!(self.target, Target::Heading(_))
+    }
+}
+
+/// What the first character of the query asks for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Mode {
+    /// Files and conversations by name, or a line.
+    Names,
+    Commands,
+    Chats,
+}
+
+/// The mode and the query without the character for it.
+pub(crate) fn mode_of(query: &str) -> (Mode, &str) {
+    if let Some(rest) = query.strip_prefix('>') {
+        (Mode::Commands, rest.trim())
+    } else if let Some(rest) = query.strip_prefix('#') {
+        (Mode::Chats, rest.trim())
+    } else {
+        (Mode::Names, query)
     }
 }
 
 /// `name:12` is the name and line 12; `:12` has no name.
-fn parse(query: &str) -> (&str, Option<usize>) {
+pub(crate) fn parse(query: &str) -> (&str, Option<usize>) {
     if let Some((name, line)) = query.rsplit_once(':')
         && line.trim().chars().all(|c| c.is_ascii_digit())
     {
@@ -75,38 +117,64 @@ fn find(name: &str, files: &[String], open: &[String], chats: &[(String, String)
         .collect()
 }
 
+/// The rows of a search: each conversation with its hits below it. `open` holds those that list them all.
+fn chat_rows(found: &Found, open: &HashSet<String>) -> Vec<Hit> {
+    let groups = found.groups.iter().enumerate().flat_map(|(at, group)| {
+        let all = open.contains(&group.chat.key);
+        let hits = group.hits(all).into_iter().map(move |message| Hit::new(Target::Message(at, message), "", Vec::new()));
+        let more = (!all && group.more() > 0).then(|| Hit::new(Target::More(at), format!("{}개 더", group.more()), Vec::new()));
+        std::iter::once(Hit::new(Target::Heading(at), &*group.chat.title, Vec::new())).chain(hits).chain(more)
+    });
+    groups.collect()
+}
+
 /// The dialog that is open, or was.
 struct Current(AnyWindowHandle, WeakEntity<QuickOpen>);
 
 impl Global for Current {}
 
-struct QuickOpen {
+pub(crate) struct QuickOpen {
     frame: Entity<Frame>,
     code: Entity<Code>,
-    folder: String,
-    input: Entity<InputState>,
+    folder: Option<String>,
+    pub(crate) input: Entity<InputState>,
     files: Arc<Vec<String>>,
     /// The files are still being listed.
-    loading: bool,
-    error: Option<String>,
+    pub(crate) loading: bool,
+    pub(crate) error: Option<String>,
     /// Key and title, the latest first.
     chats: Arc<Vec<(String, String)>>,
     open_files: Arc<Vec<String>>,
-    hits: Vec<Hit>,
-    selected: usize,
-    line: Option<usize>,
+    pub(crate) hits: Vec<Hit>,
+    pub(crate) selected: usize,
+    pub(crate) line: Option<usize>,
+    /// The commands among `hits`, in the same order.
+    pub(crate) commands: Vec<Command>,
+    /// What the messages among `hits` belong to.
+    pub(crate) found: Found,
+    /// The conversations that list all their hits.
+    unfolded: HashSet<String>,
+    index: Index,
+    /// Conversations are being read into `index`. Unlike a ranking it isn't dropped when more is typed.
+    reading: Option<Task<()>>,
     /// The ranking for what is typed now; replacing it drops an older one's result.
     ranking: Option<Task<()>>,
     /// Enter came before the ranking did.
     chosen_early: bool,
     /// `None` once it is closed.
     dialog: Option<DialogId>,
-    scroll: UniformListScrollHandle,
-    _subscription: Subscription,
+    pub(crate) scroll: UniformListScrollHandle,
+    _subscriptions: [Subscription; 2],
 }
 
 /// Opens the dialog, or closes it if it is open.
 pub fn toggle(frame: &Entity<Frame>, window: &mut Window, cx: &mut App) {
+    open(frame, "", window, cx);
+}
+
+/// Opens the dialog with `start` typed: `>`, `#`, `:` or nothing. If it is open it turns to that, or
+/// closes if it shows that already.
+pub fn open(frame: &Entity<Frame>, start: &'static str, window: &mut Window, cx: &mut App) {
     let frame = frame.clone();
     // This may run while the window's root is being updated.
     window.defer(cx, move |window, cx| {
@@ -114,14 +182,23 @@ pub fn toggle(frame: &Entity<Frame>, window: &mut Window, cx: &mut App) {
             .try_global::<Current>()
             .and_then(|current| (current.0 == window.window_handle()).then(|| current.1.upgrade()).flatten());
         match open.filter(|view| view.read(cx).dialog.is_some()) {
-            Some(view) => view.update(cx, |view, cx| view.close(window, cx)),
-            None => show(frame, window, cx),
+            Some(view) => view.update(cx, |view, cx| {
+                let typed = view.input.read(cx).value();
+                if mode_of(&typed).0 == mode_of(start).0 {
+                    view.close(window, cx);
+                } else {
+                    view.set_query(start, window, cx);
+                }
+            }),
+            None => show(frame, start, window, cx),
         }
     });
 }
 
-fn show(frame: Entity<Frame>, window: &mut Window, cx: &mut App) {
-    if window.has_active_dialog(cx) || frame.read(cx).code.read(cx).folder().is_none() {
+fn show(frame: Entity<Frame>, start: &str, window: &mut Window, cx: &mut App) {
+    // Commands and past conversations need no folder.
+    let nothing_to_find = mode_of(start).0 == Mode::Names && frame.read(cx).code.read(cx).folder().is_none();
+    if window.has_active_dialog(cx) || nothing_to_find {
         return;
     }
     let view = cx.new(|cx| QuickOpen::new(frame, window, cx));
@@ -138,115 +215,238 @@ fn show(frame: Entity<Frame>, window: &mut Window, cx: &mut App) {
             .keyboard(false)
             .on_close({
                 let view = view.clone();
-                move |_, _, cx| view.update(cx, |view, _| view.dialog = None)
+                move |_, _, cx| view.update(cx, |view, cx| view.closed(cx))
             })
             .child(view)
     });
     view.update(cx, |view, cx| {
         view.dialog = Some(dialog);
         view.input.update(cx, |input, cx| input.focus(window, cx));
+        if !start.is_empty() {
+            view.set_query(start, window, cx);
+        }
     });
 }
 
 impl QuickOpen {
     fn new(frame: Entity<Frame>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let code = frame.read(cx).code.clone();
-        let folder = code.read(cx).folder().unwrap_or_default().to_owned();
+        let folder = code.read(cx).folder().map(str::to_owned);
         let open_files = code.read(cx).docs().iter().filter(|open| open.doc.is_file());
         let open_files = open_files.map(|open| open.doc.path.clone()).collect();
-        let state = &frame.read(cx).store.read(cx).state;
-        let mut sessions: Vec<_> = state.sessions.iter().filter(|s| !s.draft && home(s, state) == folder).collect();
+        let store = frame.read(cx).store.clone();
+        let state = &store.read(cx).state;
+        let here = |s: &&baton_model::Session| !s.draft && Some(home(s, state)) == folder.as_deref();
+        let mut sessions: Vec<_> = state.sessions.iter().filter(here).collect();
         sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
         let chats = sessions.iter().map(|s| (s.key.clone(), s.title.clone())).collect();
 
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("파일이나 대화 이름, :줄 번호"));
-        let subscription = cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
-            InputEvent::Change => {
-                this.chosen_early = false;
-                this.selected = 0;
-                this.refresh(window, cx);
-            }
-            InputEvent::PressEnter { .. } => {
-                // Enter belongs to the input method while it is composing.
-                if input.update(cx, |input, cx| input.marked_text_range(window, cx).is_none()) {
-                    this.choose(this.selected, window, cx);
+        let placeholder = "파일, 대화 검색 · > 명령 · :줄 번호 · # 대화 내용";
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let subscriptions = [
+            cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => this.typed(window, cx),
+                InputEvent::PressEnter { .. } => {
+                    // Enter belongs to the input method while it is composing.
+                    if input.update(cx, |input, cx| input.marked_text_range(window, cx).is_none()) {
+                        this.choose(this.selected, window, cx);
+                    }
                 }
-            }
-            _ => {}
-        });
+                _ => {}
+            }),
+            cx.subscribe(&store, |this, _, StoreEvent::Changed(changes), _| this.index.changed(changes)),
+        ];
 
-        let files = code.read(cx).work.list_files(&folder);
-        cx.spawn_in(window, async move |this, cx| {
-            let files = files.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.loading = false;
-                match files {
-                    Ok(files) => this.files = Arc::new(files),
-                    Err(error) => this.error = Some(error.message),
-                }
-                this.refresh(window, cx);
-            });
-        })
-        .detach();
+        if let Some(folder) = &folder {
+            let files = code.read(cx).work.list_files(folder);
+            cx.spawn_in(window, async move |this, cx| {
+                let files = files.await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.loading = false;
+                    match files {
+                        Ok(files) => this.files = Arc::new(files),
+                        Err(error) => this.error = Some(error.message),
+                    }
+                    if this.mode(cx) == Mode::Names {
+                        this.refresh(window, cx);
+                    }
+                });
+            })
+            .detach();
+        }
 
         let mut this = Self {
             frame,
             code,
+            loading: folder.is_some(),
             folder,
             input,
             files: Arc::default(),
-            loading: true,
             error: None,
             chats: Arc::new(chats),
             open_files: Arc::new(open_files),
             hits: Vec::new(),
             selected: 0,
             line: None,
+            commands: Vec::new(),
+            found: Found::default(),
+            unfolded: HashSet::new(),
+            index: Index::default(),
+            reading: None,
             ranking: None,
             chosen_early: false,
             dialog: None,
             scroll: UniformListScrollHandle::new(),
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         };
         this.hits = find("", &[], &this.open_files, &this.chats);
         this
     }
 
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ranking = None;
+    pub(crate) fn mode(&self, cx: &App) -> Mode {
+        mode_of(&self.input.read(cx).value()).0
+    }
+
+    pub(crate) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(dialog) = self.dialog.take() {
             window.close_dialog_by_id(dialog, cx);
         }
+        self.closed(cx);
     }
 
+    fn closed(&mut self, cx: &mut Context<Self>) {
+        (self.dialog, self.ranking, self.reading) = (None, None, None);
+        // Copies of every conversation: freeing them takes a moment too.
+        let read = (std::mem::take(&mut self.index), std::mem::take(&mut self.found));
+        self.hits.retain(|hit| !matches!(hit.target, Target::Heading(_) | Target::Message(..) | Target::More(_)));
+        cx.background_spawn(async move { drop(read) }).detach();
+    }
+
+    fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.set_value(query.to_owned(), window, cx));
+        self.typed(window, cx);
+    }
+
+    fn typed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chosen_early = false;
+        self.selected = 0;
+        self.unfolded.clear();
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.refresh(window, cx);
+    }
+
+    /// Finds the rows for what is typed.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let query = self.input.read(cx).value();
-        let (name, line) = parse(&query);
-        self.line = line;
         cx.notify();
+        let typed = self.input.read(cx).value();
+        let (mode, query) = mode_of(&typed);
+        if mode != Mode::Names {
+            self.line = None;
+        }
+        match mode {
+            Mode::Names => self.find_names(query, window, cx),
+            Mode::Commands => {
+                self.ranking = None;
+                let found = commands::find(&self.frame, query, cx);
+                let hit = |(command, matched): &(Command, Vec<usize>)| {
+                    Hit::new(Target::Command(command.id.clone()), &*command.title, matched.clone())
+                };
+                self.set_hits(found.iter().map(hit).collect());
+                self.commands = found.into_iter().map(|(command, _)| command).collect();
+            }
+            Mode::Chats => self.find_chats(query.to_owned(), window, cx),
+        }
+    }
+
+    fn find_names(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let (name, line) = parse(query);
+        self.line = line;
         if name.is_empty() && line.is_some() {
             let front = self.code.read(cx).front().filter(|doc| doc.is_file());
-            self.hits = front
-                .map(|doc| Hit { target: Target::Line(doc.path.clone()), label: doc.path.clone(), matched: Vec::new() })
-                .into_iter()
-                .collect();
+            let hit = front.map(|doc| Hit::new(Target::Line(doc.path.clone()), &*doc.path, Vec::new()));
             self.selected = 0;
             self.ranking = None;
-            return;
+            return self.set_hits(hit.into_iter().collect());
         }
         let name = name.to_owned();
+        let in_chats = (query.trim().chars().count() >= 2)
+            .then(|| Hit::new(Target::SearchChats, format!("지난 대화에서 ‘{}’ 찾기 · #", query.trim()), Vec::new()));
         let (files, open, chats) = (self.files.clone(), self.open_files.clone(), self.chats.clone());
         self.ranking = Some(cx.spawn_in(window, async move |this, cx| {
-            let hits = cx.background_spawn(async move { find(&name, &files, &open, &chats) }).await;
+            let mut hits = cx.background_spawn(async move { find(&name, &files, &open, &chats) }).await;
+            hits.extend(in_chats);
             let _ = this.update_in(cx, |this, window, cx| this.ranked(hits, window, cx));
+        }));
+    }
+
+    /// Searches the past conversations, after reading those that are new or changed. The rows of an
+    /// older query stay until then.
+    fn find_chats(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.ranking = None;
+        if query.is_empty() {
+            self.found = Found::default();
+            self.set_hits(Vec::new());
+        }
+        let store = self.frame.read(cx).store.clone();
+        if self.reading.is_some() {
+            // It searches for what is typed by then.
+            return;
+        }
+        if let Some(mut reading) = self.index.read(&store.read(cx).state) {
+            self.reading = Some(cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    let step = this.update(cx, |this, cx| reading.step(&store.read(cx).state, &mut this.index, READ_BUDGET));
+                    match step {
+                        Ok(true) => break,
+                        Ok(false) => cx.background_executor().timer(READ_PAUSE).await,
+                        Err(_) => return,
+                    }
+                }
+                let read = cx.background_spawn(async move { chat_search::prepare(reading.finish()) }).await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.index.add(read);
+                    this.reading = None;
+                    let typed = this.input.read(cx).value();
+                    if let (Mode::Chats, query) = mode_of(&typed) {
+                        // Without looking for changes again: a running conversation always has some.
+                        this.search_chats(query.to_owned(), window, cx);
+                    }
+                });
+            }));
+            return;
+        }
+        self.search_chats(query, window, cx);
+    }
+
+    fn search_chats(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        if query.is_empty() {
+            return;
+        }
+        let chats = self.index.list(&self.frame.read(cx).store.read(cx).state);
+        // Dropped with the task, which ends a search that is already running.
+        let waiting = Arc::new(());
+        let wanted = Arc::downgrade(&waiting);
+        self.ranking = Some(cx.spawn_in(window, async move |this, cx| {
+            let search = async move {
+                let wanted = || wanted.strong_count() > 0;
+                chat_search::search(&chats, &query, chat_search::LIMIT, chat_search::PER_CHAT, wanted)
+            };
+            let found = cx.background_spawn(search).await;
+            drop(waiting);
+            let Some(found) = found else { return };
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.found = found;
+                let rows = chat_rows(&this.found, &this.unfolded);
+                this.ranked(rows, window, cx);
+            });
         }));
     }
 
     fn ranked(&mut self, hits: Vec<Hit>, window: &mut Window, cx: &mut Context<Self>) {
         let selected = self.hits.get(self.selected).filter(|_| self.selected > 0).map(|hit| &hit.target);
         self.selected = selected.and_then(|target| hits.iter().position(|hit| hit.target == *target)).unwrap_or(0);
-        self.hits = hits;
         self.ranking = None;
+        self.set_hits(hits);
         self.scroll.scroll_to_item(self.selected, ScrollStrategy::Nearest);
         cx.notify();
         if std::mem::take(&mut self.chosen_early) {
@@ -254,284 +454,81 @@ impl QuickOpen {
         }
     }
 
-    fn step(&mut self, down: bool, cx: &mut Context<Self>) {
-        let Some(last) = self.hits.len().checked_sub(1) else { return };
+    /// Shows these rows; the selection goes to the next one that can be chosen.
+    fn set_hits(&mut self, hits: Vec<Hit>) {
+        self.hits = hits;
+        let can_choose = |&at: &usize| self.hits[at].can_choose();
+        let next = (self.selected..self.hits.len()).chain(0..self.hits.len()).find(can_choose);
+        self.selected = next.unwrap_or(0);
+    }
+
+    pub(crate) fn step(&mut self, down: bool, cx: &mut Context<Self>) {
+        let count = self.hits.len();
         // Goes around at the ends.
-        self.selected = match self.selected {
-            at if down && at >= last => 0,
-            at if down => at + 1,
-            0 => last,
-            at => at - 1,
-        };
-        self.scroll.scroll_to_item(self.selected, ScrollStrategy::Nearest);
+        let next = (1..=count).map(|by| if down { self.selected + by } else { self.selected + count - by } % count);
+        let Some(next) = next.into_iter().find(|&at| self.hits[at].can_choose()) else { return };
+        self.selected = next;
+        // The name of the conversation comes into view with its first hit.
+        let named = next > 0 && !self.hits[next - 1].can_choose();
+        self.scroll.scroll_to_item(if named && !down { next - 1 } else { next }, ScrollStrategy::Nearest);
         cx.notify();
     }
 
-    fn choose(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ranking.is_some() {
-            // The rows are still those of an older query.
+    /// Whether the rows are still those of an older query.
+    pub(crate) fn is_searching(&self) -> bool {
+        self.ranking.is_some() || self.reading.is_some()
+    }
+
+    pub(crate) fn choose(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ranking.is_some() || (self.reading.is_some() && self.mode(cx) == Mode::Chats) {
             self.chosen_early = true;
             return;
         }
-        let Some(hit) = self.hits.get(at).cloned() else { return };
+        let Some(hit) = self.hits.get(at).filter(|hit| hit.can_choose()).cloned() else { return };
+        match hit.target {
+            Target::SearchChats => {
+                let query = format!("#{}", self.input.read(cx).value().trim());
+                return self.set_query(&query, window, cx);
+            }
+            Target::More(group) => {
+                self.unfolded.insert(self.found.groups[group].chat.key.clone());
+                self.selected = at;
+                self.set_hits(chat_rows(&self.found, &self.unfolded));
+                return cx.notify();
+            }
+            _ => {}
+        }
+        let command = self.commands.iter().find(|command| hit.target == Target::Command(command.id.clone())).cloned();
+        let message = match hit.target {
+            Target::Message(group, message) => {
+                let chat = &self.found.groups[group].chat;
+                Some((chat.key.clone(), message.map(|at| chat.item_id(at).to_owned())))
+            }
+            _ => None,
+        };
         // Closing gives the focus back, which must not come after what is opened takes it.
         self.close(window, cx);
-        if self.code.read(cx).folder() != Some(self.folder.as_str()) {
+        let frame = self.frame.clone();
+        if let Some(command) = command {
+            return window.defer(cx, move |window, cx| command.execute(&frame, window, cx));
+        }
+        if let Some((key, item)) = message {
+            return frame.update(cx, |frame, cx| frame.open_at(&key, item, frame.is_chat_beside(window), cx));
+        }
+        if self.code.read(cx).folder() != self.folder.as_deref() {
             return;
         }
         let place = self.line.map(|line| Place { line, column: 1 });
         match hit.target {
-            Target::Chat(key) => self.frame.update(cx, |frame, cx| frame.open(&key, cx)),
+            Target::Chat(key) => frame.update(cx, |frame, cx| frame.open(&key, cx)),
             Target::File(path) | Target::Line(path) => {
                 self.code.update(cx, |code, cx| code.open(Doc::file(path), place, cx));
             }
+            _ => {}
         }
-    }
-
-    fn row(&self, at: usize, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let t = tokens(cx);
-        let hit = self.hits.get(at)?;
-        let row = div()
-            .id(("quick-open-row", at))
-            .debug_selector(|| format!("quick-open-row-{at}"))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .w_full()
-            .h(ROW_HEIGHT)
-            .px(px(10.))
-            .rounded(px(5.))
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .cursor_pointer()
-            .when(self.selected == at, |d| d.bg(t.accent_soft))
-            .when(self.selected != at, |d| d.hover(|d| d.bg(t.hover)))
-            .on_click(cx.listener(move |this, _, window, cx| this.choose(at, window, cx)));
-        let icon = |name| Icon::new(name).size(px(13.)).text_color(t.muted);
-        Some(match &hit.target {
-            Target::Chat(_) => row
-                .child(icon(IconName::MessageSquare))
-                .child(div().min_w_0().truncate().child(highlighted(&hit.label, &hit.matched, &t))),
-            Target::File(_) | Target::Line(_) => {
-                let (name, in_name, dir, in_dir) = fuzzy::split_path(&hit.label, &hit.matched);
-                let name = match (&hit.target, self.line) {
-                    (Target::Line(_), Some(line)) => div().flex_none().child(format!("{line}번째 줄로 이동 · {name}")),
-                    _ => div().flex_none().child(highlighted(name, &in_name, &t)),
-                };
-                let folder = div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(t.muted);
-                row.child(icon(IconName::File)).child(name).child(folder.child(highlighted(dir, &in_dir, &t)))
-            }
-        })
-    }
-
-    /// What is said instead of, or below, the rows.
-    fn note(&self, cx: &App) -> Option<String> {
-        if let Some(error) = &self.error {
-            return Some(error.clone());
-        }
-        let query = self.input.read(cx).value();
-        if parse(&query).0.is_empty() && self.line.is_some() {
-            return self.hits.is_empty().then(|| "앞에 열어 둔 파일이 없어요.".into());
-        }
-        if self.loading {
-            return Some("파일을 불러오는 중…".into());
-        }
-        (self.hits.is_empty() && self.ranking.is_none()).then(|| "찾는 항목이 없어요.".into())
-    }
-}
-
-fn highlighted(text: &str, matched: &[usize], t: &Tokens) -> StyledText {
-    let style =
-        HighlightStyle { color: Some(t.accent.into()), font_weight: Some(FontWeight::SEMIBOLD), ..Default::default() };
-    let ranges = fuzzy::byte_ranges(text, matched);
-    StyledText::new(text.to_owned()).with_highlights(ranges.into_iter().map(|range| (range, style)))
-}
-
-impl Render for QuickOpen {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = tokens(cx);
-        let height = ROW_HEIGHT * self.hits.len().min(SHOWN_ROWS) as f32;
-        let list = uniform_list(
-            "quick-open-rows",
-            self.hits.len(),
-            cx.processor(|this, range: Range<usize>, _, cx| {
-                range.filter_map(|at| this.row(at, cx)).collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&self.scroll)
-        .w_full()
-        .h(height.min(window.viewport_size().height * 0.6));
-        div()
-            .flex()
-            .flex_col()
-            .w_full()
-            .gap(px(4.))
-            .p(px(6.))
-            .text_size(px(13.))
-            .text_color(t.text)
-            // The input passes Enter on; left alone it would be typed over a selection.
-            .on_action(|_: &Enter, _, _| {})
-            // Before the input, which would move its cursor or commit marked text.
-            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
-                cx.stop_propagation();
-                this.step(false, cx);
-            }))
-            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
-                cx.stop_propagation();
-                this.step(true, cx);
-            }))
-            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                let composing = this.input.update(cx, |input, cx| input.marked_text_range(window, cx).is_some());
-                if !composing {
-                    cx.stop_propagation();
-                    this.close(window, cx);
-                }
-            }))
-            .child(Input::new(&self.input))
-            .child(list)
-            .when_some(self.note(cx), |d, note| {
-                d.child(div().px(px(10.)).py(px(4.)).text_size(px(12.)).text_color(t.muted).child(note))
-            })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{
-        code::{CodeEvent, tests::TempFolder},
-        shell_demo::session,
-        shell_saved::Saved,
-        store::Store,
-    };
-    use baton_bridge::Work;
-    use baton_model::{Action, AppState};
-    use gpui_component::Root;
-    use std::{cell::RefCell, prelude::v1::test, rc::Rc};
-
-    #[test]
-    fn a_query_may_end_in_a_line() {
-        assert_eq!(parse("name:12"), ("name", Some(12)));
-        assert_eq!(parse(" src/a.rs : 3 "), ("src/a.rs", Some(3)));
-        assert_eq!(parse(":7"), ("", Some(7)));
-        assert_eq!(parse("name:"), ("name", None));
-        assert_eq!(parse("name:0"), ("name", None));
-        assert_eq!(parse("a:b"), ("a:b", None));
-    }
-
-    #[test]
-    fn files_and_conversations_are_ranked_together() {
-        let files = ["docs/plan.md".to_owned(), "src/main.rs".to_owned()];
-        let chats = [("claude:1".to_owned(), "main 고치기".to_owned())];
-        let targets = |hits: Vec<Hit>| hits.into_iter().map(|hit| hit.target).collect::<Vec<_>>();
-        let found = targets(find("main", &files, &[], &chats));
-        assert_eq!(found.len(), 2);
-        assert!(found.contains(&Target::Chat("claude:1".into())));
-        let open = ["src/main.rs".to_owned()];
-        let empty = targets(find("", &files, &open, &chats));
-        assert_eq!(empty, [Target::File("src/main.rs".into()), Target::Chat("claude:1".into())]);
-    }
-
-    struct Opened<'a> {
-        frame: Entity<Frame>,
-        code: Entity<Code>,
-        cx: &'a mut VisualTestContext,
-    }
-
-    fn open<'a>(folder: &TempFolder, cx: &'a mut TestAppContext) -> Opened<'a> {
-        cx.update(gpui_component::init);
-        let mut state = AppState::new();
-        state.apply(Action::WorkspaceAdd { path: folder.path().into() });
-        state.sessions.push(session("claude:1", folder.path(), 1));
-        state.sessions.push(session("claude:2", "/elsewhere", 2));
-        let store = cx.new(|_| Store::offline(state));
-        let frame = cx.new(|cx| Frame::new(store, Saved::default(), None, cx));
-        let code = frame.read_with(cx, |frame, _| frame.code.clone());
-        code.update(cx, |code, _| code.work = Work::inline());
-        let (_, cx) = cx.add_window_view(|window, cx| Root::new(cx.new(|_| Empty), window, cx));
-        cx.run_until_parked();
-        Opened { frame, code, cx }
-    }
-
-    impl Opened<'_> {
-        fn toggle(&mut self) {
-            let frame = self.frame.clone();
-            self.cx.update(|window, cx| toggle(&frame, window, cx));
-            self.cx.run_until_parked();
-        }
-
-        fn view(&mut self) -> Entity<QuickOpen> {
-            self.cx.update(|_, cx| cx.global::<Current>().1.upgrade().expect("the dialog is open"))
-        }
-
-        fn shown(&mut self) -> bool {
-            self.cx.update(|window, cx| window.has_active_dialog(cx))
-        }
-
-        fn front(&mut self) -> Option<Doc> {
-            self.code.read_with(self.cx, |code, _| code.front().cloned())
-        }
-    }
-
-    #[gpui::test]
-    fn opens_a_file_at_a_line_and_a_conversation(cx: &mut TestAppContext) {
-        let folder = TempFolder::new("quick-open", &[("src/main.rs", "a\nb\nc"), ("notes.md", "n")]);
-        let mut window = open(&folder, cx);
-        let went = Rc::new(RefCell::new(Vec::new()));
-        let seen = went.clone();
-        window.cx.update(|_, cx| {
-            cx.subscribe(&window.code, move |_, event: &CodeEvent, _| {
-                if let CodeEvent::Goto { place, .. } = event {
-                    seen.borrow_mut().push(*place);
-                }
-            })
-            .detach();
-        });
-
-        window.toggle();
-        let view = window.view();
-        let targets = view.read_with(window.cx, |v, _| v.hits.iter().map(|h| h.target.clone()).collect::<Vec<_>>());
-        assert_eq!(targets, [Target::Chat("claude:1".into())], "only this folder's conversations");
-        window.cx.simulate_input("main:2");
-        window.cx.run_until_parked();
-        window.cx.simulate_keystrokes("enter");
-        window.cx.run_until_parked();
-        assert!(!window.shown());
-        assert_eq!(window.front(), Some(Doc::file("src/main.rs")));
-        assert_eq!(*went.borrow(), [Place { line: 2, column: 1 }]);
-
-        // A line of the file in front.
-        window.toggle();
-        window.cx.simulate_input(":3");
-        window.cx.run_until_parked();
-        window.cx.simulate_keystrokes("enter");
-        window.cx.run_until_parked();
-        assert_eq!(went.borrow().last(), Some(&Place { line: 3, column: 1 }));
-
-        window.toggle();
-        window.cx.simulate_input("대화");
-        window.cx.run_until_parked();
-        let row = window.cx.debug_bounds("quick-open-row-0").expect("the conversation is drawn").center();
-        window.cx.simulate_click(row, Modifiers::default());
-        window.cx.run_until_parked();
-        assert!(!window.shown());
-        let active = window.frame.read_with(window.cx, |f, cx| f.store.read(cx).state.active_key.clone());
-        assert_eq!(active.as_deref(), Some("claude:1"));
-    }
-
-    #[gpui::test]
-    fn toggling_again_or_escape_closes_it(cx: &mut TestAppContext) {
-        let folder = TempFolder::new("quick-toggle", &[("a.txt", "")]);
-        let mut window = open(&folder, cx);
-        window.toggle();
-        assert!(window.shown());
-        window.toggle();
-        assert!(!window.shown());
-        window.toggle();
-        window.cx.simulate_keystrokes("escape");
-        window.cx.run_until_parked();
-        assert!(!window.shown());
-        window.toggle();
-        assert!(window.shown(), "it opens again");
-    }
-}
+#[path = "quick_open_tests.rs"]
+mod tests;

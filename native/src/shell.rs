@@ -120,6 +120,10 @@ struct Shell {
 
 impl Shell {
     fn new(frame: Entity<Frame>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_with(frame, crate::shell_menus::has_menu_bar(), window, cx)
+    }
+
+    fn new_with(frame: Entity<Frame>, show_menu_bar: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let terminals = frame.read(cx).terminals.clone();
         let code = frame.read(cx).code.clone();
         let updates = frame.read(cx).updates.clone();
@@ -159,7 +163,7 @@ impl Shell {
             }),
         ];
         let mut this = Self {
-            title: cx.new(|cx| Title::new(frame.clone(), cx)),
+            title: cx.new(|cx| Title::new_with(frame.clone(), show_menu_bar, cx)),
             rail: cx.new(|cx| Rail::new(frame.clone(), cx)),
             strip: cx.new(|cx| TabStrip::new(frame.clone(), cx)),
             panel_head: cx.new(|cx| PanelHead::new(frame.clone(), cx)),
@@ -250,6 +254,15 @@ impl Shell {
             (Content::Chat(key), _) => self.prepare_pane(key, false, &store, window, cx),
             (_, Some(Dock::Chat(key))) => self.prepare_pane(key, true, &store, window, cx),
             _ => {}
+        }
+        if let Some((key, item)) = self.frame.update(cx, |frame, _| frame.take_reveal()) {
+            let shown = match (&content, &dock) {
+                (Content::Chat(shown), _) | (_, Some(Dock::Chat(shown))) => Some(shown),
+                _ => None,
+            };
+            if let Some(pane) = self.panes.get(&key).filter(|_| shown == Some(&key)) {
+                pane.update(cx, |pane, cx| pane.reveal(&item, cx));
+            }
         }
         let moved = content != self.content;
         if (panel_open, panel_tab) != (self.panel_open, self.panel_tab) {
@@ -919,11 +932,20 @@ mod tests {
     }
 
     pub(super) fn show(store: Entity<Store>, saved: Saved, cx: &mut TestAppContext) -> (Opened, &mut VisualTestContext) {
+        show_with(store, saved, false, cx)
+    }
+
+    fn show_with(
+        store: Entity<Store>,
+        saved: Saved,
+        show_menu_bar: bool,
+        cx: &mut TestAppContext,
+    ) -> (Opened, &mut VisualTestContext) {
         let frame = cx.new(|cx| Frame::new(store.clone(), saved, None, cx));
-        cx.update(|cx| shell_menu::install(&frame, cx));
+        cx.update(|cx| shell_menu::install_with(&frame, show_menu_bar, cx));
         let mut shell = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
-            let view = cx.new(|cx| Shell::new(frame.clone(), window, cx));
+            let view = cx.new(|cx| Shell::new_with(frame.clone(), show_menu_bar, window, cx));
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
@@ -1716,5 +1738,244 @@ mod tests {
         assert_eq!(parse("app"), None);
         assert_eq!(parse("app --demo"), Some(None));
         assert_eq!(parse("app --demo auth"), Some(Some("auth".into())));
+    }
+
+    fn recent_menu_state(cx: &App) -> (bool, Vec<String>) {
+        let menus = cx.get_menus().unwrap_or_default();
+        let file = menus.iter().find(|menu| menu.name.as_ref() == "파일").expect("파일 menu");
+        let recent = file
+            .items
+            .iter()
+            .find_map(|item| match item {
+                OwnedMenuItem::Submenu(sub) if sub.name.as_ref() == "최근 폴더 열기" => Some(sub),
+                _ => None,
+            })
+            .expect("최근 폴더 열기 submenu");
+        let labels = recent
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                OwnedMenuItem::Action { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        (recent.disabled, labels)
+    }
+
+    #[gpui::test]
+    fn recent_folders_persist_switch_clear_and_sync_menus(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = std::env::temp_dir().join(format!("baton-shell-recent-{}", std::process::id()));
+        let prefs_path = dir.join("prefs.json");
+        cx.update(|cx| Prefs::load(prefs_path.clone(), cx));
+
+        let store = cx.new(|_| Store::offline(sample()));
+        let (app, cx) = show_with(store, Saved::default(), true, cx);
+
+        // Initial start records open folders with the current one first.
+        cx.update(|_, cx| {
+            assert_eq!(
+                crate::recent_folders::read(cx),
+                Some(vec!["/예시/baton".into(), "/예시/website".into()])
+            );
+            assert_eq!(recent_menu_state(cx), (false, vec!["website".into(), "최근 기록 지우기".into()]));
+        });
+
+        // Choosing an already-open folder switches to it and moves it to the front.
+        cx.dispatch_action(shell_menu::OpenRecentFolder { path: "/예시/website".into() });
+        cx.run_until_parked();
+        assert_eq!(app.folder(cx), "/예시/website");
+        cx.update(|_, cx| {
+            assert_eq!(
+                crate::recent_folders::read(cx),
+                Some(vec!["/예시/website".into(), "/예시/baton".into()])
+            );
+            assert_eq!(recent_menu_state(cx), (false, vec!["baton".into(), "최근 기록 지우기".into()]));
+        });
+
+        // Clearing writes [] and disables the submenu without re-adding open folders.
+        cx.dispatch_action(shell_menu::ClearRecentFolders);
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            assert_eq!(crate::recent_folders::read(cx), Some(Vec::new()));
+            assert_eq!(recent_menu_state(cx), (true, Vec::new()));
+        });
+
+        // Reloading Prefs restores the cleared list.
+        cx.update(|_, cx| {
+            Prefs::load(prefs_path, cx);
+            assert_eq!(crate::recent_folders::read(cx), Some(Vec::new()));
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn opening_existing_and_missing_recent_folders(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let dir = std::env::temp_dir().join(format!("baton-shell-recent-open-{}", std::process::id()));
+        let prefs_path = dir.join("prefs.json");
+        let existing = TempFolder::new("shell-recent-exists", &[("a.rs", "fn main() {}\n")]);
+        let existing_path = existing.path().to_owned();
+        let missing_path = dir.join("does-not-exist").to_string_lossy().into_owned();
+
+        cx.update(|cx| {
+            Prefs::load(prefs_path, cx);
+            crate::recent_folders::write(&[existing_path.clone(), missing_path.clone(), "/예시/baton".into()], cx);
+        });
+
+        let store = cx.new(|_| Store::offline(sample()));
+        let (app, cx) = show_with(store, Saved::default(), true, cx);
+
+        // Closed existing folder opens and becomes current.
+        cx.dispatch_action(shell_menu::OpenRecentFolder { path: existing_path.clone() });
+        cx.run_until_parked();
+        assert_eq!(app.folder(cx), existing_path);
+        cx.update(|_, cx| {
+            assert_eq!(
+                crate::recent_folders::read(cx).unwrap().first().map(String::as_str),
+                Some(existing_path.as_str())
+            );
+        });
+
+        // Missing folder is checked off the UI thread, removed from Prefs and menus, and reported as a Problem.
+        cx.dispatch_action(shell_menu::OpenRecentFolder { path: missing_path.clone() });
+        cx.run_until_parked();
+        assert_eq!(app.folder(cx), existing_path);
+        cx.update(|window, cx| {
+            assert_eq!(window.notifications(cx).len(), 1);
+            let list = crate::recent_folders::read(cx).unwrap();
+            assert!(!list.contains(&missing_path), "{list:?}");
+            let (_, labels) = recent_menu_state(cx);
+            assert!(!labels.iter().any(|l| l == "does-not-exist"), "{labels:?}");
+        });
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[gpui::test]
+    fn folder_menu_shows_recent_submenu_only_when_populated(cx: &mut TestAppContext) {
+        let (app, cx) = open(AppState::new(), cx);
+        cx.update(|_, cx| crate::recent_folders::write(&["/예시/baton".into(), "/예시/website".into()], cx));
+        cx.run_until_parked();
+
+        // When populated, "최근 폴더 열기" is the last item and opens a submenu containing "최근 기록 지우기".
+        app.click("folders", MouseButton::Left, cx);
+        let parent_menu = cx.update(|window, cx| window.focused(cx));
+        cx.simulate_keystrokes("up right");
+        cx.run_until_parked();
+        let submenu = cx.update(|window, cx| window.focused(cx));
+        assert!(submenu.is_some() && submenu != parent_menu, "recent folders submenu opened");
+        cx.simulate_keystrokes("up enter");
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(crate::recent_folders::read(cx), Some(Vec::new())));
+
+        // When empty, "최근 폴더 열기" is a plain disabled item and does not open a submenu.
+        app.click("folders", MouseButton::Left, cx);
+        let parent_menu = cx.update(|window, cx| window.focused(cx));
+        cx.simulate_keystrokes("up right");
+        cx.run_until_parked();
+        assert_eq!(cx.update(|window, cx| window.focused(cx)), parent_menu, "empty recent folders has no submenu");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn menu_bar_is_hidden_when_disabled(cx: &mut TestAppContext) {
+        let (_, cx) = open(sample(), cx);
+        assert!(cx.debug_bounds("menu-bar").is_none());
+    }
+
+    #[gpui::test]
+    fn menu_bar_is_interactive_when_enabled(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let store = cx.new(|_| Store::offline(sample()));
+        let (app, cx) = show_with(store, Saved::default(), true, cx);
+        assert!(cx.debug_bounds("menu-bar").is_some());
+        let bar = app.shell.read_with(cx, |shell, cx| shell.title.read(cx).menu_bar().expect("menu bar"));
+        assert_eq!(bar.read_with(cx, |bar, _| bar.menu_names().len()), 6);
+
+        // Press with 1px drift on menu-0 must NOT start a window move (which panics in test platform).
+        let at = cx.debug_bounds("menu-0").expect("menu-0").center();
+        let drift = point(at.x + px(1.), at.y);
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(drift, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(drift, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(bar.read_with(cx, |bar, _| bar.open_index()), Some(0));
+
+        // Keyboard right/left switches menus; escape closes.
+        cx.simulate_keystrokes("right");
+        cx.run_until_parked();
+        assert_eq!(bar.read_with(cx, |bar, _| bar.open_index()), Some(1));
+        cx.simulate_keystrokes("left");
+        cx.run_until_parked();
+        assert_eq!(bar.read_with(cx, |bar, _| bar.open_index()), Some(0));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(bar.read_with(cx, |bar, _| bar.open_index()), None);
+
+        // Clicking menu-0 opens it, clicking again closes it instead of reopening.
+        app.click("menu-0", MouseButton::Left, cx);
+        assert_eq!(bar.read_with(cx, |bar, _| bar.open_index()), Some(0));
+        app.click("menu-0", MouseButton::Left, cx);
+        assert_eq!(bar.read_with(cx, |bar, _| bar.open_index()), None);
+
+        // Reload picks up menus changed via `cx.set_menus`.
+        cx.update(|_, cx| cx.set_menus([Menu::new("임시")]));
+        bar.update(cx, |bar, cx| bar.reload(cx));
+        cx.run_until_parked();
+        assert_eq!(bar.read_with(cx, |bar, _| bar.menu_names()), vec![SharedString::from("임시")]);
+    }
+
+    #[gpui::test]
+    fn menu_bar_executes_help_about_action(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let store = cx.new(|_| Store::offline(sample()));
+        let (app, cx) = show_with(store, Saved::default(), true, cx);
+        let bar = app.shell.read_with(cx, |shell, cx| shell.title.read(cx).menu_bar().expect("menu bar"));
+        // 도움말 is the last menu (index 5); its last item is 정보 (OpenAbout).
+        app.click("menu-5", MouseButton::Left, cx);
+        assert_eq!(bar.read_with(cx, |bar, _| bar.open_index()), Some(5));
+        cx.simulate_keystrokes("up enter");
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(cx.debug_bounds("license-row-0").is_some());
+    }
+
+    #[gpui::test]
+    fn menu_bar_title_layout_centers_wide_and_never_overlaps_narrow(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let store = cx.new(|_| Store::offline(sample()));
+        let (_, cx) = show_with(store, Saved::default(), true, cx);
+
+        cx.simulate_resize(size(px(1280.), px(820.)));
+        cx.run_until_parked();
+        let center = cx.debug_bounds("title-center").expect("title-center");
+        let diff = (f32::from(center.center().x) - 640.).abs();
+        assert!(diff <= 2., "expected centered at 640, got {} (bounds {center:?})", center.center().x);
+        for i in 0..6 {
+            let selector: &'static str = format!("menu-{i}").leak();
+            assert!(cx.debug_bounds(selector).is_some(), "missing {selector}");
+        }
+        let bar = cx.debug_bounds("menu-bar").expect("menu-bar");
+        assert!(bar.right() <= center.left(), "wide overlap: bar {bar:?}, center {center:?}");
+
+        cx.simulate_resize(size(px(860.), px(560.)));
+        cx.run_until_parked();
+        let bar = cx.debug_bounds("menu-bar").expect("menu-bar");
+        let center = cx.debug_bounds("title-center").expect("title-center");
+        let back = cx.debug_bounds("back").expect("back");
+        let forward = cx.debug_bounds("forward").expect("forward");
+        let search = cx.debug_bounds("search").expect("search");
+        let side = cx.debug_bounds("toggle-side").expect("toggle-side");
+        let chat = cx.debug_bounds("toggle-chat-beside").expect("toggle-chat-beside");
+        assert!(
+            search.size.width < px(480.),
+            "search did not shrink: search={search:?} center={center:?} bar={bar:?} side={side:?} chat={chat:?}"
+        );
+        assert!(bar.right() <= back.left(), "bar {bar:?} overlaps back {back:?}");
+        assert!(back.right() <= forward.left(), "back {back:?} overlaps forward {forward:?}");
+        assert!(forward.right() <= search.left(), "forward {forward:?} overlaps search {search:?}");
+        assert!(search.right() <= side.left(), "search {search:?} overlaps side {side:?}");
+        assert!(chat.right() <= px(860.), "chat button overflows 860: {chat:?}");
     }
 }

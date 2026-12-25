@@ -113,11 +113,15 @@ no legacy migration; set `BATON_NATIVE_HOME=<temp dir>` for every test run. Comm
   `usage_ring.rs` (context ring and usage popover), `team_picker.rs` (chat/agent segmented switch, team menu, team file import),
   `chat_banners.rs` (banners above the conversation and `OtherWork` warning above the composer).
 - `src/folder_banners.rs` — banners about the chat's folder, below `ChatBanners`: chats left at its old place (`MigrateBanner.tsx`) and the project guide offer (`GuideBanner.tsx`); lookups are kept per folder for the run, shared by all panes (tests: `folder_banners_tests.rs`).
+- `src/dialog_keys.rs` — Enter in any dialog presses the focused control (gpui-base binds it to the dialog's OK, even with the focus on "취소"); text inputs and an unfocused dialog still confirm. Turned on by `shell_menu::install`; tests that press Enter on a focused button use its `press_enter` (a button clicks on key up).
 - `src/code.rs` — `Code`: open files/diffs per folder, which one is in front of the chat, and the events (`CodeEvent`) between the side views, the editor and the window.
   `code_view.rs` (the one editor/diff view; `code_text.rs` line ends/places/languages, `code_diff.rs` patches and gutter marks), `file_tree.rs` (+`file_tree_rows.rs`, pure rows/icons),
-  `git_panel.rs` (+`git_model.rs` pure groups/labels, `git_graph.rs` commit lanes), `search_panel.rs`, `quick_open.rs` (+`fuzzy.rs`); their file, search and Git commands are in `crates/bridge/src/work.rs` (`Work`).
+  `git_panel.rs` (+`git_model.rs` pure groups/labels, `git_graph.rs` commit lanes), `search_panel.rs`; their file, search and Git commands are in `crates/bridge/src/work.rs` (`Work`).
+- `src/quick_open.rs` (`CommandCenter.tsx`; drawn by `quick_open_rows.rs`, +`fuzzy.rs`) — the box of `QuickOpen`/`OpenCommands`/`SearchChats`: files and conversations by name, `:` line, `>` commands, `#` past messages.
+  `commands.rs` — the palette's commands (add new ones to `all`; recently used ids in `Prefs` key `recentCommands`). `chat_search.rs` — port of `conversationSearch.ts` (pure): conversations are copied
+  in 1 ms steps, prepared and searched on the background executor, and shared by later searches. A chosen hit goes `Frame::open_at` → `Shell::refresh` → `ChatPane::reveal`.
 - `src/shell.rs` — window, side bar and splitters; `shell_frame.rs` (`Frame`: tabs, side bar state + user actions), `shell_tabs.rs` (pure tab/history logic), `shell_title.rs`/`shell_rail.rs`/`shell_strip.rs`
-  (cached views that redraw only when what they show changes), `shell_menu.rs`, `shell_saved.rs` (`shell.json`), `shell_demo.rs` (`--demo`), `theme.rs` (tokens from `styles.css`, bundled fonts).
+  (cached views that redraw only when what they show changes), `shell_menu.rs`, `shell_menus.rs` (shared menu builder for `cx.set_menus` + Windows/Linux title-bar `MenuBar`), `recent_folders.rs` (port of `recentFolders.ts`, stored in `Prefs` key `recentFolders`), `shell_saved.rs` (`shell.json`), `shell_demo.rs` (`--demo`), `theme.rs` (tokens from `styles.css`, bundled fonts).
   `shell_dock.rs` (child module of `shell.rs`) — "대화 옆에 보기": the shown conversation's `ChatPane` in a card beside the document in front (windows ≥ 1100 px; on/off and width in `shell.json`).
 - Fonts: `native/assets/fonts/` (static Pretendard 400/500/600/700 = UI, Baton Mono 400/700 = code and terminals: JetBrains Mono plus D2Coding's Hangul, made by `scripts/build-mono-font.py`; with their OFL texts), embedded and registered by
   `theme::register_fonts` before the first window; no variable fonts (slow to shape).

@@ -332,6 +332,8 @@ impl CodeView {
             CodeEvent::AskClose { folder, doc } => self.ask_close(folder, doc, window, cx),
             CodeEvent::DiskChanged { folder } => self.check(folder, window, cx),
             CodeEvent::Moved { folder, from, to } => self.follow(folder, from, to, window, cx),
+            CodeEvent::Save => self.save_shown(&Save, window, cx),
+            CodeEvent::ToggleBlame => self.toggle_blame(window, cx),
             CodeEvent::RevealInTree { .. } | CodeEvent::Problem(_) => {}
         }
     }

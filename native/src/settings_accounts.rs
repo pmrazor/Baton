@@ -569,6 +569,7 @@ mod tests {
 
     use super::*;
     use crate::{
+        dialog_keys::press_enter,
         shell_menu,
         shell_saved::Saved,
         store::tests::{FakeApi, Later, fake, open as open_store},
@@ -736,8 +737,12 @@ mod tests {
         // Delete own account: shows own confirmation message.
         click("acct-delete-claude-p1", cx);
         assert!(cx.debug_bounds("acct-delete-own").is_some());
-        cx.simulate_keystrokes("enter");
-        cx.run_until_parked();
+        // The focus starts on "취소".
+        press_enter(cx);
+        assert!(api.deletes.borrow().is_empty());
+        click("acct-delete-claude-p1", cx);
+        cx.simulate_keystrokes("tab");
+        press_enter(cx);
         assert_eq!(api.deletes.borrow().len(), 1);
         assert_eq!(api.deletes.borrow()[0].0.1, "p1");
         store_api.profiles.borrow_mut().retain(|p| p.id != "p1");
@@ -747,8 +752,8 @@ mod tests {
 
         // A failure is shown and the account stays.
         click("acct-delete-claude-p2", cx);
-        cx.simulate_keystrokes("enter");
-        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        press_enter(cx);
         api.deletes.borrow()[1].1.give(Err("없는 계정이에요".into()));
         cx.run_until_parked();
         assert!(cx.debug_bounds("acct-error-claude").is_some());
@@ -756,8 +761,8 @@ mod tests {
         // Delete shared account: shows shared confirmation message.
         click("acct-delete-claude-p2", cx);
         assert!(cx.debug_bounds("acct-delete-shared").is_some());
-        cx.simulate_keystrokes("enter");
-        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        press_enter(cx);
         assert_eq!(api.deletes.borrow().len(), 3);
         assert_eq!(api.deletes.borrow()[2].0.1, "p2");
         assert!(cx.debug_bounds("acct-error-claude").is_none());

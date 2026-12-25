@@ -384,3 +384,32 @@ fn tool_locations_resolve_inside_the_chat_folder_only(cx: &mut TestAppContext) {
         assert_eq!(shown.locations[1].inside, None);
     });
 }
+
+#[gpui::test]
+fn a_revealed_step_opens_its_process_and_is_highlighted_for_a_moment(cx: &mut TestAppContext) {
+    let (Chat { api, store, key, pane }, cx) = chat(cx);
+    send(&store, &key, "질문", cx);
+    say(&store, &key, "먼저 찾아볼게요", cx);
+    stream(&store, &key, tool("t1", "completed", "결과"), cx);
+    say(&store, &key, "답이에요", cx);
+    finish(&api, end_turn(), cx);
+    cx.run_until_parked();
+    assert_eq!(rows(&pane, cx), [Row::User(0), Row::ProcessHead(0), Row::Answer(0)]);
+    let id = |ix: usize, cx: &mut VisualTestContext| {
+        store.read_with(cx, |s, _| s.state.session(&key).unwrap().items[ix].id().unwrap().to_owned())
+    };
+    let note = id(1, cx);
+    pane.update(cx, |pane, cx| pane.reveal(&note, cx));
+    assert_eq!(rows(&pane, cx)[..3], [Row::User(0), Row::ProcessHead(0), Row::Step(0, 1)]);
+    let flash = |cx: &mut VisualTestContext| pane.read_with(cx, |pane, _| pane.flash.as_ref().map(|(item, _)| *item));
+    assert_eq!(flash(cx), Some(1));
+    cx.executor().advance_clock(FLASH);
+    cx.run_until_parked();
+    assert_eq!(flash(cx), None);
+
+    let answer = id(3, cx);
+    pane.update(cx, |pane, cx| pane.reveal(&answer, cx));
+    assert_eq!(flash(cx), Some(3));
+    pane.update(cx, |pane, cx| pane.reveal("gone", cx));
+    assert_eq!(flash(cx), Some(3), "a message that is gone changes nothing");
+}

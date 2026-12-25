@@ -67,15 +67,27 @@ impl Store {
         if known { &self.ui.team } else { AUTO_TEAM }
     }
 
+    /// Whether the mode can't be changed now, or with `team_only` the team.
+    fn mode_is_locked(&self, session: Option<&Session>, team_only: bool) -> bool {
+        let opening = self.connecting.is_some() && session.is_none_or(|s| s.draft);
+        // A lead's team can change in the middle of its turn.
+        let blocked = |s: &Session| (s.busy && !(team_only && s.lead.is_some())) || !s.attached || s.parent.is_some() || self.is_attaching(&s.key);
+        opening || session.is_some_and(blocked)
+    }
+
+    /// The mode the active conversation can be switched to now, or without one the next conversation:
+    /// true is agent mode.
+    pub fn other_mode(&self) -> Option<bool> {
+        let session = self.state.active_key.as_ref().and_then(|key| self.state.session(key));
+        let is_lead = session.map_or(self.ui.agent_mode, |s| s.lead.is_some());
+        (!self.mode_is_locked(session, false)).then_some(!is_lead)
+    }
+
     /// Changes mode or team. A running conversation is reattached, a running lead switches team in
     /// place, an unused draft is opened again. Remembered for new chats too.
     pub fn change_mode(&mut self, key: Option<&str>, lead: Option<bool>, team: Option<String>, cx: &mut Context<Self>) {
         let session = key.and_then(|key| self.state.session(self.current_key(key)));
-        let opening = self.connecting.is_some() && session.is_none_or(|s| s.draft);
-        // A lead's team can change in the middle of its turn.
-        let team_only = lead.is_none();
-        let blocked = |s: &Session| (s.busy && !(team_only && s.lead.is_some())) || !s.attached || s.parent.is_some() || self.is_attaching(&s.key);
-        if self.api.is_none() || opening || session.is_some_and(blocked) {
+        if self.api.is_none() || self.mode_is_locked(session, lead.is_none()) {
             return;
         }
         let reopened = |s: &Session| NewChat {

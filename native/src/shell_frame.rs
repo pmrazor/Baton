@@ -11,11 +11,12 @@ use std::{
 
 use baton_bridge::{Admin, LoginRequest};
 use baton_model::{AppState, Changes, Launch, MergeState};
-use gpui::{AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, Pixels, Subscription, WindowBounds, px};
+use gpui::{AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, Pixels, Subscription, Window, WindowBounds, px};
 use serde_json::Value;
 
 use crate::{
     code::Code,
+    recent_folders,
     shell_saved::{Saved, Writer},
     shell_tabs::{Tabs, home, parent_key},
     store::{Store, StoreEvent},
@@ -34,6 +35,8 @@ pub const SIDE_MAX: Pixels = px(480.);
 pub const DOCK_WIDTH: Pixels = px(380.);
 pub const DOCK_MIN: Pixels = px(280.);
 pub const DOCK_MAX: Pixels = px(640.);
+/// In a narrower window the conversation is only shown in its tab.
+const DOCK_WINDOW: Pixels = px(1100.);
 
 /// What the side bar shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -143,6 +146,8 @@ pub struct Frame {
     pub chat_beside: bool,
     /// The width the user gave it there; less is shown in a narrow window.
     pub dock_width: Pixels,
+    /// A message to scroll to, once the window shows its conversation: the conversation's key and the item's id.
+    reveal: Option<(String, String)>,
     /// Whether the question about unsaved files is on screen.
     pub asking: bool,
     /// The selected folder, to notice a change.
@@ -212,6 +217,7 @@ impl Frame {
             side_width: saved.side_width.unwrap_or(SIDE_WIDTH),
             chat_beside: saved.chat_beside,
             dock_width: saved.dock_width.unwrap_or(DOCK_WIDTH),
+            reveal: None,
             asking: false,
             folder: None,
             working: Working::default(),
@@ -235,10 +241,11 @@ impl Frame {
             self.store.update(cx, |store, cx| store.activate(key, cx));
         }
         let state = &self.store.read(cx).state;
-        let (folder, working) = (state.workspace.clone(), Working::of(state));
+        let (folder, workspaces, working) = (state.workspace.clone(), state.workspaces.clone(), Working::of(state));
         let before = std::mem::replace(&mut self.working, working);
         if folder != self.folder {
             self.folder = folder.clone();
+            recent_folders::record(&workspaces, folder.as_deref(), cx);
             self.code.update(cx, |code, cx| code.set_folder(folder, cx));
             self.fill_panel(cx);
         } else if before.ended(&self.working) {
@@ -254,7 +261,8 @@ impl Frame {
         }
     }
 
-    fn show_chat(&mut self, cx: &mut Context<Self>) {
+    /// Shows the conversation instead of a document.
+    pub fn show_chat(&mut self, cx: &mut Context<Self>) {
         self.code.update(cx, Code::show_chat);
     }
 
@@ -270,6 +278,29 @@ impl Frame {
         self.show_chat(cx);
         self.store.update(cx, |store, cx| store.activate(key.to_owned(), cx));
         self.sync(cx);
+    }
+
+    /// Opens the conversation and scrolls to one of its messages, if given. With `beside`, a document
+    /// in front stays there.
+    pub fn open_at(&mut self, key: &str, item: Option<String>, beside: bool, cx: &mut Context<Self>) {
+        self.reveal = item.map(|item| (key.to_owned(), item));
+        if beside {
+            self.tabs.open(key, &self.store.read(cx).state);
+            self.store.update(cx, |store, cx| store.activate(key.to_owned(), cx));
+            self.sync(cx);
+        } else {
+            self.open(key, cx);
+        }
+    }
+
+    /// The message to scroll to, for the window that has just followed this.
+    pub fn take_reveal(&mut self) -> Option<(String, String)> {
+        self.reveal.take()
+    }
+
+    /// Whether a conversation is shown beside the document in front, if there is one.
+    pub fn is_chat_beside(&self, window: &Window) -> bool {
+        self.chat_beside && window.viewport_size().width >= DOCK_WINDOW
     }
 
     /// Closes the tab only; the conversation stays and its agent keeps working.
@@ -440,6 +471,42 @@ impl Frame {
 
     pub fn select_folder(&mut self, path: String, cx: &mut Context<Self>) {
         self.store.update(cx, |store, cx| store.select_workspace(path, cx));
+    }
+
+    pub fn open_recent_folder(&mut self, path: String, cx: &mut Context<Self>) {
+        let existing =
+            self.store.read(cx).state.workspaces.iter().find(|workspace| recent_folders::same_folder(workspace, &path)).cloned();
+        if let Some(existing) = existing {
+            return self.select_folder(existing, cx);
+        }
+        let check = path.clone();
+        cx.spawn(async move |this, cx| {
+            let exists = cx.background_spawn(async move { std::path::Path::new(&check).is_dir() }).await;
+            let _ = this.update(cx, |this, cx| {
+                if !exists {
+                    recent_folders::remove(&path, cx);
+                    cx.emit(Problem(format!("폴더를 찾을 수 없어요: {path}")));
+                    return;
+                }
+                let existing = this
+                    .store
+                    .read(cx)
+                    .state
+                    .workspaces
+                    .iter()
+                    .find(|workspace| recent_folders::same_folder(workspace, &path))
+                    .cloned();
+                match existing {
+                    Some(existing) => this.select_folder(existing, cx),
+                    None => this.store.update(cx, |store, cx| store.open_workspace(path, cx)),
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn clear_recent_folders(&mut self, cx: &mut Context<Self>) {
+        recent_folders::clear(cx);
     }
 
     pub fn remove_folder(&mut self, path: String, cx: &mut Context<Self>) {
