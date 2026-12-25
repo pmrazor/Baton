@@ -14,6 +14,7 @@ use gpui_component::{
 use crate::{
     bench::{Bench, Mode, Subject},
     chat_pane::ChatPane,
+    edition::APP_NAME,
     store::Store,
     theme,
 };
@@ -110,12 +111,12 @@ pub fn run() {
         cx.on_action(|_: &Quit, cx| cx.quit());
         let quit = if cfg!(target_os = "macos") { "cmd-q" } else { "ctrl-q" };
         cx.bind_keys([KeyBinding::new(quit, Quit, None)]);
-        cx.set_menus(vec![Menu::new("Baton Preview").items([MenuItem::action("종료", Quit)])]);
+        cx.set_menus(vec![Menu::new(APP_NAME).items([MenuItem::action("종료", Quit)])]);
         cx.on_window_closed(|cx, _| cx.quit()).detach();
 
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size(px(1400.), px(900.)), cx))),
-            titlebar: Some(TitlebarOptions { title: Some("Baton Preview".into()), ..Default::default() }),
+            titlebar: Some(TitlebarOptions { title: Some(APP_NAME.into()), ..Default::default() }),
             ..Default::default()
         };
         let opened = cx.open_window(options, move |window, cx| {

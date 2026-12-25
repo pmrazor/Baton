@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use gpui::{prelude::*, *};
 use gpui_component::{
+    Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
 };
@@ -223,19 +224,26 @@ impl Render for About {
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap(px(2.))
-                    .child(div().text_color(t.muted).child(concat!(
-                        "버전 ",
-                        env!("CARGO_PKG_VERSION"),
-                        " · 여러 코딩 에이전트를 한곳에서"
-                    )))
-                    .child(repo)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(div().text_color(t.muted).child(concat!(
+                                "버전 ",
+                                env!("CARGO_PKG_VERSION"),
+                                " · 여러 코딩 에이전트를 한곳에서"
+                            )))
+                            .child(repo),
+                    )
                     .child(
                         Button::new("check-update")
-                            .outline()
-                            .mt(px(6.))
+                            .small()
                             .label("업데이트 확인")
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(CheckUpdate), cx)),
                     ),

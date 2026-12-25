@@ -287,17 +287,23 @@ impl MovePanel {
         div()
             .flex()
             .flex_col()
-            .items_start()
             .gap(px(8.))
-            .child(div().text_size(text(13.)).font_weight(FontWeight::MEDIUM).text_color(tokens(cx).muted).child("기존 Baton에서 가져오기"))
-            .child(settings::note("기존 Baton 앱의 대화, 계정, 팀을 이 앱으로 복사해 올 수 있어요.", cx))
             .child(
-                Button::new("move-open-import")
-                    .debug_selector(|| "move-open-import".into())
-                    .small()
-                    .label("기존 Baton에서 가져오기")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx))),
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(div().text_size(text(13.)).font_weight(FontWeight::MEDIUM).text_color(tokens(cx).muted).child("기존 Baton에서 가져오기"))
+                    .child(
+                        Button::new("move-open-import")
+                            .debug_selector(|| "move-open-import".into())
+                            .small()
+                            .label("가져오기…")
+                            .on_click(cx.listener(|this, _, window, cx| this.open_import(window, cx))),
+                    ),
             )
+            .child(settings::note("기존 Baton 앱의 대화, 계정, 팀을 이 앱으로 복사해 올 수 있어요.", cx))
     }
 
     fn pending_card(&self, pending: &PendingMove, t: &Tokens, cx: &mut Context<Self>) -> Div {

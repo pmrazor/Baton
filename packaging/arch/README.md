@@ -3,8 +3,8 @@
 Arch 계열 배포판에서는 AppImage 대신 시스템 패키지(`baton-bin`)로 Baton을 설치할 수 있어요.
 릴리스에 올라간 `.deb`를 그대로 다시 묶는 방식이라 직접 빌드하지 않아도 돼요.
 
-`PKGBUILD.in`은 템플릿이에요. 릴리스 워크플로(`.github/workflows/release.yml`의 `arch-pkgbuild` 작업)가
-버전과 sha256을 채워서 각 릴리스에 `PKGBUILD` 파일로 올려요.
+`PKGBUILD.in`은 템플릿이에요. 릴리스 워크플로(`.github/workflows/native-release.yml`)가 버전과 sha256을 채워서
+각 릴리스에 `PKGBUILD` 파일로 올려요. 0.2.x(Tauri 앱)는 의존성이 달라서 `PKGBUILD-0.2.in`을 써요(`release.yml`).
 
 ## 설치하기
 
@@ -47,4 +47,5 @@ sudo pacman -R baton-bin
 
 ## Fedora
 
-Fedora에서는 릴리스의 `.rpm`을 내려받아 `sudo dnf install ./Baton-*.x86_64.rpm`으로 설치해요.
+0.3.0부터 `.rpm`은 제공하지 않아요. 릴리스의 `.AppImage`를 내려받아 `chmod +x`로 실행 권한을 주고 써 주세요.
+`.rpm`으로 설치한 0.2.x는 `sudo dnf remove baton`으로 지워요.

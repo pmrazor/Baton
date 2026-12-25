@@ -14,6 +14,7 @@ use gpui_component::{
 };
 
 use crate::{
+    edition,
     shell_frame::Frame,
     shell_menu::tip,
     shell_tabs::base_name,
@@ -24,8 +25,12 @@ use crate::{
 actions!(baton_import, [OpenImport]);
 
 const TITLE: &str = "기존 Baton에서 가져오기";
-const EXPLANATION: &str =
-    "원본은 그대로 두고 복사해요. 가져온 대화를 두 앱에서 동시에 이어 가면 내용이 섞일 수 있으니 한쪽에서만 이어 가 주세요.";
+const EXPLANATION: &str = if edition::SHIPPING {
+    // This app took the old one's place: there is no second app to go on in.
+    "원본은 그대로 두고 복사해요."
+} else {
+    "원본은 그대로 두고 복사해요. 가져온 대화를 두 앱에서 동시에 이어 가면 내용이 섞일 수 있으니 한쪽에서만 이어 가 주세요."
+};
 const LEFT_OUT: &str = "두 앱에서 모두 이어 쓴 대화는 가져오지 않아요.";
 const NOTHING: &str = "가져올 새 대화가 없어요.";
 const ROW_HEIGHT: Pixels = px(32.);

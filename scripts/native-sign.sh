@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Signs the files Baton Preview's updater downloads, each into <file>.sig, with the Tauri CLI of node_modules.
+# Signs the files the updater of either edition downloads, each into <file>.sig, with the Tauri CLI of node_modules.
 # The key comes from TAURI_SIGNING_PRIVATE_KEY and TAURI_SIGNING_PRIVATE_KEY_PASSWORD (empty without a password).
 #
 #   scripts/native-sign.sh <dist dir> <version>

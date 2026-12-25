@@ -93,7 +93,7 @@ Frontend `src/`:
 - `extensions/` — registry content: `index.json` + `<id>/extension.json` per extension (see `extensions/README.md`);
   `lang-*` grammar and `theme-*` color-theme extensions. `scripts/build-extension-index.mjs` regenerates the index with sha256.
 
-Native front end (in progress; shipped only as the preview app "Baton Preview"): `native/` — GPUI app that will replace the Tauri UI; a separate cargo workspace (binary `baton-native`,
+Native front end (in progress; shipped as "Baton Preview", and from 0.3.0 as "Baton" itself, see Packaging): `native/` — GPUI app that will replace the Tauri UI; a separate cargo workspace (binary `baton-native`,
 own `Cargo.lock`, `baton-core` by path). Its data is apart from the shipping app's: identifier `app.baton.native`, chats in `.baton/native-sessions`,
 no legacy migration; set `BATON_NATIVE_HOME=<temp dir>` for every test run. Commands, numbers and dependency rules are in `native/README.md`.
 - `crates/bridge` (`baton-bridge`, no GPUI) — `Backend`: tokio runtime, events as a channel, async commands awaitable from any executor, `shutdown`.
@@ -142,7 +142,7 @@ no legacy migration; set `BATON_NATIVE_HOME=<temp dir>` for every test run. Comm
 - `src/settings_mcp.rs` — settings tab MCP: list, checks and saving (`McpApi` trait, faked in `settings_mcp_tests.rs`); `settings_mcp_form.rs` — the form and the JSON/TOML import that replace the list; `mcp_edit.rs` — port of `mcp/helpers.ts` (pure); backend in `crates/bridge/src/admin/mcp.rs`.
 - `src/import_dialog.rs` — "기존 Baton에서 가져오기" dialog (`OpenImport`: gear menu, macOS app menu, and the empty window when `Store::can_import`): search, folder list, result.
   The copying is `baton_core::import`. An imported chat has `importedAt` in `Session::extra`; deleting it keeps the agent's record, which the other app shares.
-- `src/edition.rs` — `SHIPPING`, the cargo feature `shipping` (off: Baton Preview): the build that replaces the Tauri app. Only gate what runs with it; compile and test the logic in both.
+- `src/edition.rs` — `SHIPPING`, the cargo feature `shipping` (off: Baton Preview): the build that replaces the Tauri app. What differs between the two lives there: `APP_NAME` ("Baton" / "Baton Preview"), `APP_ID` (bundle id, Windows AppUserModelID, Wayland app id: `app.baton.desktop` / `app.baton.native`), `RELEASES_URL` and `UPDATES` (the `baton_bridge::Channel`: manifest address and user agent; shipping reads the Tauri updater's `releases/latest/download/latest.json`). The data folder is `app.baton.native` in both. Never spell the app's name or identifier elsewhere; compile and test the logic in both.
 - `src/move_in.rs` (tests: `move_in_tests.rs`) — first start of the shipping build, once: `before_backend` copies settings (`baton_core::move_in`; `move_in_ui.rs` = pure mapping of
   the Tauri app's localStorage to `ui.json`/`prefs.json`), `with_window` imports all chats, accounts and teams behind a dialog that can't be closed, then opens the chat that was open there.
 - `src/toast.rs` — all in-app toasts go through `toast::push`, which lines the icon up with the first line.
@@ -150,19 +150,23 @@ no legacy migration; set `BATON_NATIVE_HOME=<temp dir>` for every test run. Comm
 - `src/settings_{accounts,agents,move}.rs` — settings tabs for 계정, 에이전트 and 대화 이전 (`store_settings.rs` reloads accounts, agents and the chats of a moved folder; commands in `crates/bridge/src/admin/{accounts,agents}.rs`).
 - `src/terminal_view.rs` — one terminal: keys, IME, mouse, focus, blinking; `terminal_paint.rs` — its drawing (cells shaped one by one, box/block characters drawn by us).
 - `src/update.rs` — `Updates` (on `Frame`; `UpdateApi` trait, faked in `update_tests.rs`) and the card above the content: checks 5 s after start and every 6 h, asks before a restart
-  ends work. `crates/bridge/src/updater.rs` — `Updater`/`InstallKind` on `cargo-packager-updater` (own threads; endpoint: release `native-latest`); its test package in `crates/bridge/fixtures/` is signed with a throwaway key.
+  ends work. `crates/bridge/src/updater.rs` — `Updater`/`InstallKind` on `cargo-packager-updater` (own threads; endpoint: the `Channel` from `edition::UPDATES`); its test package in `crates/bridge/fixtures/` is signed with a throwaway key.
 - `src/viewer.rs`/`bench.rs` — `--session <file>` read-only viewer and `--bench*`. `src/dev_script.rs` (feature `snapshot`) — drives the window from a script and saves PNGs.
 - `.github/workflows/native-test-build.yml` — manual Windows/Linux builds as artifacts.
 
-Packaging: `packaging/arch/` — `PKGBUILD.in` (Arch/CachyOS `baton-bin`, repackages the release `.deb`; the `arch-pkgbuild` job in
-`.github/workflows/release.yml` fills version/sha256 and uploads `PKGBUILD` to the release) and a Korean `README.md`.
-Bundle targets (`src-tauri/tauri.conf.json`): app, dmg, nsis, deb, rpm, appimage.
-Baton Preview (native app; installs next to Baton): `cargo-packager` 0.11.8 configured in `native/Cargo.toml`
-(`[package.metadata.packager]`; app/dmg, nsis, deb/appimage), `native/build.rs` (Windows icon/version; GPUI embeds the manifest),
-`native/packaging/main.desktop` (`StartupWMClass` = the window's `app_id`), `packaging/arch/PKGBUILD-preview.in`.
-`.github/workflows/native-release.yml` (tags `native-v*`: draft pre-release; `scripts/native-collect.sh` names the files, `scripts/native-sign.sh` signs them with the Tauri CLI,
-`scripts/native-manifest.mjs` writes `latest.json`) and `native-latest.yml` (on publish: copies it to the `native-latest`
-release). A native release must never become "latest" (the Tauri updater reads `releases/latest`). Steps: `native/README.md` 배포.
+Packaging: `packaging/arch/` — templates that repackage a release's `.deb`, filled with version/sha256 by the release workflows and uploaded as `PKGBUILD`:
+`PKGBUILD.in` (`baton-bin`, native), `PKGBUILD-0.2.in` (`baton-bin`, Tauri app), `PKGBUILD-preview.in` (`baton-preview-bin`); and a Korean `README.md`.
+Tauri app (0.2.x only): `.github/workflows/release.yml`, tags `v0.2.*`. Bundle targets (`src-tauri/tauri.conf.json`): app, dmg, nsis, deb, rpm, appimage.
+Native app: one code base, two editions, version in `native/Cargo.toml`, packaged by `cargo-packager` 0.11.8 (app/dmg, nsis, deb/appimage). Steps: `native/README.md` 배포.
+- **preview** = "Baton Preview" (`app.baton.native`, installs next to Baton; tags `native-v*`, draft pre-release). Configured in `native/Cargo.toml` `[package.metadata.packager]`,
+  the one source for both. On publish `native-latest.yml` copies its `latest.json` to the `native-latest` release. It must never become "latest".
+- **shipping** = "Baton" (feature `shipping`; tags `v*` except `v0.2.*`, draft normal release). Has the Tauri app's identity (`app.baton.desktop`, executable and deb package `baton`) and
+  replaces 0.2.x through that app's own updater, which reads `releases/latest`. `scripts/native-packager-config.mjs` derives its config; `native/packaging/shipping.nsh` = NSIS hook that keeps existing shortcuts.
+- `.github/workflows/native-release.yml` builds either one. `scripts/`: `native-collect.sh <edition> …` names the files, `native-sign.sh` signs them with the Tauri CLI, `native-manifest.mjs --edition` writes
+  `latest.json` (shipping: `darwin-aarch64` and `macos-aarch64`, for both updaters), `native-upgrade-test.{sh,ps1}` put a shipping build over 0.2.20 (job `upgrade`; no manifest if it fails).
+  `scripts/fixtures/native-shipping-latest.json` is checked by the vitest test and by `src-tauri/src/lib.rs` with the Tauri updater's own type.
+- Also: `native/build.rs` (Windows icon/version; GPUI embeds the manifest), `native/packaging/main.desktop` (`StartupWMClass` = the window's `app_id`), `native/packaging/notes-{preview,shipping}.md` (release notes;
+  the part before the first `##` is shown in the app). Don't name a file `packager.json`/`packager.toml`: `cargo-packager` picks those up by itself.
 
 ## How a request flows
 1. UI action → `api.ts` wrapper → `invoke("cmd", args)` → wrapper in `src-tauri/src/commands/` → `baton_core` (`ops::` or a module) → hub/module logic.

@@ -1,12 +1,14 @@
-# Builds "Baton Preview" (native/) for every platform and uploads the installers, the signed updater
-# files and latest.json to a DRAFT PRE-RELEASE `native-v<version>`. Publish it by hand after review;
-# native-latest.yml then points the in-app updater at it. See native/README.md (배포).
+# Builds native/ for every platform and uploads the installers, the signed updater files and latest.json to a
+# DRAFT release. Publish it by hand after review. See native/README.md (배포). Two editions of the same code:
 #
-# A native release must never become the repository's "latest" release: the Tauri app's updater
-# (release.yml) reads releases/latest. So it is always `--prerelease --latest=false`.
+# - preview: "Baton Preview", tag native-v<version>, always a PRE-RELEASE. native-latest.yml points its updater
+#   at it. It must never become the repository's "latest" release, so it is `--prerelease --latest=false`.
+# - shipping: "Baton" (cargo feature `shipping`), tag v<version>, a normal release. It replaces the Tauri app
+#   0.2.x: that app's updater and this one read releases/latest, so publishing it updates everybody.
+#   Tags v0.2.* belong to the Tauri app (release.yml).
 #
-# Run it by pushing a tag (git tag native-v0.1.0 && git push origin native-v0.1.0) or from the Actions
-# tab. A manual run only keeps workflow artifacts unless "publish draft release" is checked.
+# Run it by pushing a tag (git tag native-v0.3.0 && git push origin native-v0.3.0) or from the Actions tab. A
+# manual run only keeps workflow artifacts unless "publish draft release" is checked.
 #
 # Secrets: TAURI_SIGNING_PRIVATE_KEY (+ _PASSWORD), the same key as the Tauri app.
 
@@ -14,9 +16,14 @@ name: Native Release
 
 on:
   push:
-    tags: ["native-v*"]
+    tags: ["native-v*", "v*", "!v0.2.*"]
   workflow_dispatch:
     inputs:
+      edition:
+        description: "preview: Baton Preview, shipping: Baton (replaces the Tauri app)"
+        type: choice
+        options: [preview, shipping]
+        default: preview
       publish:
         description: publish draft release
         type: boolean
@@ -41,9 +48,12 @@ jobs:
   # Checks the version and creates the draft, once, before any job uploads to it.
   prepare:
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     permissions:
       contents: write
     outputs:
+      edition: ${{ steps.release.outputs.edition }}
+      tag: ${{ steps.release.outputs.tag }}
       version: ${{ steps.release.outputs.version }}
       publish: ${{ steps.release.outputs.publish }}
       skip: ${{ steps.release.outputs.skip }}
@@ -51,6 +61,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
       PUBLISH: ${{ github.event_name == 'push' || inputs.publish == true }}
+      EDITION: ${{ inputs.edition || (startsWith(github.ref_name, 'native-v') && 'preview' || 'shipping') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -60,13 +71,21 @@ jobs:
           set -euo pipefail
           VERSION=$(cargo metadata --no-deps --format-version 1 --manifest-path native/Cargo.toml \
             | jq -r '.packages[] | select(.name == "baton-native") | .version')
-          TAG="native-v$VERSION"
+          case "$EDITION" in
+            preview) TAG="native-v$VERSION" TITLE="Baton Preview $VERSION" FLAGS=(--prerelease --latest=false) ;;
+            shipping) TAG="v$VERSION" TITLE="Baton v$VERSION" FLAGS=() ;;
+            *) echo "::error::unknown edition: $EDITION"; exit 1 ;;
+          esac
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "$TAG" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match native/Cargo.toml ($VERSION)"
             exit 1
           fi
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "publish=$PUBLISH" >> "$GITHUB_OUTPUT"
+          {
+            echo "edition=$EDITION"
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "publish=$PUBLISH"
+          } >> "$GITHUB_OUTPUT"
           [ "$PUBLISH" = true ] || exit 0
 
           if DRAFT=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>view.err); then
@@ -74,22 +93,17 @@ jobs:
               # Publishing a draft creates its tag, which starts this workflow again.
               echo "::notice::$TAG is already published; leaving it alone"
               echo "skip=true" >> "$GITHUB_OUTPUT"
+            elif gh release view "$TAG" --json assets --jq '.assets[].name' | grep -qx latest.json; then
+              # Its signatures are of files that this run replaces; the manifest job writes a new one.
+              gh release delete-asset "$TAG" latest.json --yes
             fi
             exit 0
           fi
           # Only "no such release" may lead to creating one: a second draft could share the tag.
           grep -q "release not found" view.err || { cat view.err >&2; exit 1; }
-          cat > notes.md <<NOTES
-          Baton 네이티브 앱의 **미리 보기** 버전이에요. 지금 쓰는 Baton과 따로 설치되고, 설정과 대화도 따로 저장해요.
-
-          - macOS (Apple Silicon): \`Baton-Preview_${VERSION}_aarch64.dmg\`
-          - Windows (x64): \`Baton-Preview_${VERSION}_x64-setup.exe\`
-          - Linux (x64): \`.AppImage\`, \`.deb\` (Debian/Ubuntu), \`PKGBUILD\` (Arch/CachyOS: \`makepkg -si\`)
-
-          코드 서명이 없어서 처음 실행할 때 경고가 나와요. macOS는 앱을 한 번 연 뒤 시스템 설정 → 개인정보 보호 및 보안에서 "그래도 열기"를, Windows는 SmartScreen 창에서 "추가 정보" → "실행"을 눌러 주세요.
-          NOTES
-          gh release create "$TAG" --draft --prerelease --latest=false \
-            --target "$GITHUB_SHA" --title "Baton Preview $VERSION" --notes-file notes.md
+          sed "s/@VERSION@/$VERSION/g" "native/packaging/notes-$EDITION.md" > notes.md
+          gh release create "$TAG" --draft "${FLAGS[@]}" \
+            --target "$GITHUB_SHA" --title "$TITLE" --notes-file notes.md
 
   test:
     needs: prepare
@@ -116,6 +130,10 @@ jobs:
         working-directory: native
         run: cargo test --locked --workspace --no-fail-fast
 
+      - name: Test the shipping edition
+        working-directory: native
+        run: cargo test --locked -p baton-native --features shipping --no-fail-fast
+
   # Each platform uploads on its own, so a queued macOS runner holds nothing else back.
   build:
     needs: [prepare, test]
@@ -138,6 +156,8 @@ jobs:
     permissions:
       contents: write
     env:
+      EDITION: ${{ needs.prepare.outputs.edition }}
+      TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
       PUBLISH: ${{ needs.prepare.outputs.publish }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -173,7 +193,8 @@ jobs:
         working-directory: native
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: cargo build --release --locked
+          FEATURES: ${{ needs.prepare.outputs.edition == 'shipping' && 'shipping' || '' }}
+        run: cargo build --release --locked --features "$FEATURES"
 
       # cargo-packager 0.11.8 downloads this file with mode 0764, so the copy in the AppImage gets 0744,
       # which appimagetool refuses. It uses a file that is already there as it is.
@@ -188,20 +209,32 @@ jobs:
           echo "f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f  $TOOLS/AppRun-x86_64" | sha256sum -c -
           chmod 0755 "$TOOLS/AppRun-x86_64"
 
-      # No --out-dir: the default (target/release) is absolute, and the NSIS and AppImage steps need that.
-      - name: Package
-        working-directory: native
-        env:
-          APPIMAGE_EXTRACT_AND_RUN: "1"
-        run: cargo packager --release --formats ${{ matrix.formats }}
-
-      - name: Collect files
-        run: scripts/native-collect.sh ${{ matrix.os }} native/target/release dist "$VERSION"
-
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
+
+      # No --out-dir: the default (target/release) is absolute, and the NSIS and AppImage steps need that.
+      - name: Package Baton Preview
+        if: needs.prepare.outputs.edition == 'preview'
+        working-directory: native
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          set -euo pipefail
+          cargo packager --release --formats ${{ matrix.formats }}
+          ../scripts/native-collect.sh preview ${{ matrix.os }} target/release ../dist "$VERSION"
+
+      - name: Package Baton
+        if: needs.prepare.outputs.edition == 'shipping'
+        working-directory: native
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          set -euo pipefail
+          CONFIG=$(node ../scripts/native-packager-config.mjs)
+          cargo packager --config "$CONFIG" --formats ${{ matrix.formats }}
+          ../scripts/native-collect.sh shipping ${{ matrix.os }} target/release/shipping ../dist "$VERSION"
 
       # With the Tauri CLI, like the Tauri app: cargo-packager 0.11.8 can't open a key that the CLI made
       # with an empty password ("Wrong password for that key"). The signatures are the same.
@@ -221,16 +254,20 @@ jobs:
           npm ci --ignore-scripts
           scripts/native-sign.sh dist "$VERSION"
 
-      # Fill packaging/arch/PKGBUILD-preview.in with the .deb's version and sha256.
+      # Fill the edition's template with the .deb's version and sha256.
       - name: Build PKGBUILD
         if: matrix.os == 'linux'
         run: |
           set -euo pipefail
-          SHA256=$(sha256sum "dist/baton-preview_${VERSION}_amd64.deb" | cut -d' ' -f1)
+          case "$EDITION" in
+            preview) TEMPLATE=PKGBUILD-preview.in DEB="baton-preview_${VERSION}_amd64.deb" ;;
+            shipping) TEMPLATE=PKGBUILD.in DEB="Baton_${VERSION}_amd64.deb" ;;
+          esac
+          SHA256=$(sha256sum "dist/$DEB" | cut -d' ' -f1)
           sed -e "s/@VERSION@/$VERSION/g" \
               -e "s/@PKGVER@/${VERSION//-/_}/g" \
               -e "s/@SHA256@/$SHA256/g" \
-              packaging/arch/PKGBUILD-preview.in > dist/PKGBUILD
+              "packaging/arch/$TEMPLATE" > dist/PKGBUILD
           if grep -qE '@[A-Z0-9]+@' dist/PKGBUILD; then
             echo "PKGBUILD still has placeholders" >&2
             exit 1
@@ -238,7 +275,7 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: baton-preview-${{ matrix.os }}
+          name: baton-${{ needs.prepare.outputs.edition }}-${{ matrix.os }}
           path: dist/
           if-no-files-found: error
 
@@ -246,24 +283,83 @@ jobs:
         if: needs.prepare.outputs.publish == 'true'
         run: |
           set -euo pipefail
-          TAG="native-v$VERSION"
           if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != true ]; then
             echo "::error::$TAG is published already; not replacing its files"
             exit 1
           fi
           gh release upload "$TAG" dist/* --clobber
 
-  # Runs even when a platform failed: the script refuses a manifest with a platform missing
-  # unless allow_missing names it.
-  manifest:
+  # The shipping edition has to replace the Tauri app that its updater installs it over. Also in runs that
+  # publish nothing. A platform named in allow_missing may lack its files.
+  upgrade:
     needs: [prepare, build]
+    if: >-
+      !cancelled() && needs.prepare.outputs.edition == 'shipping' && needs.prepare.outputs.skip != 'true'
+      && needs.build.result != 'skipped'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            os: macos
+            key: macos-aarch64
+            old: Baton_aarch64.app.tar.gz
+          - platform: windows-latest
+            os: windows
+            key: windows-x86_64
+            old: Baton_0.2.20_x64-setup.exe
+          - platform: ubuntu-22.04
+            os: linux
+            key: linux-x86_64
+            old: Baton_0.2.20_amd64.deb
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        id: new
+        continue-on-error: ${{ contains(inputs.allow_missing, matrix.key) }}
+        with:
+          name: baton-shipping-${{ matrix.os }}
+          path: new
+
+      - name: Download the old app
+        if: steps.new.outcome == 'success'
+        run: gh release download v0.2.20 --pattern '${{ matrix.old }}' --dir old
+
+      - name: Upgrade (macOS)
+        if: matrix.os == 'macos' && steps.new.outcome == 'success'
+        run: scripts/native-upgrade-test.sh macos "old/${{ matrix.old }}" new/Baton_aarch64.app.tar.gz "$VERSION"
+
+      - name: Upgrade (Linux)
+        if: matrix.os == 'linux' && steps.new.outcome == 'success'
+        run: scripts/native-upgrade-test.sh linux "old/${{ matrix.old }}" new "$VERSION"
+
+      - name: Upgrade (Windows)
+        if: matrix.os == 'windows' && steps.new.outcome == 'success'
+        shell: pwsh
+        run: scripts/native-upgrade-test.ps1 -Old "old/${{ matrix.old }}" -New "new/Baton_${env:VERSION}_x64-setup.exe" -Version $env:VERSION
+
+  # Runs even when a platform failed: the script refuses a manifest with a platform missing
+  # unless allow_missing names it. Without latest.json no app updates, so a failed upgrade test ends here.
+  manifest:
+    needs: [prepare, build, upgrade]
     if: >-
       !cancelled() && needs.prepare.outputs.publish == 'true' && needs.prepare.outputs.skip != 'true'
       && needs.build.result != 'skipped'
+      && (needs.upgrade.result == 'success' || needs.prepare.outputs.edition == 'preview')
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     permissions:
       contents: write
     env:
+      EDITION: ${{ needs.prepare.outputs.edition }}
+      TAG: ${{ needs.prepare.outputs.tag }}
       VERSION: ${{ needs.prepare.outputs.version }}
       ALLOW_MISSING: ${{ inputs.allow_missing }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -278,14 +374,14 @@ jobs:
       - name: Write and upload latest.json
         run: |
           set -euo pipefail
-          TAG="native-v$VERSION"
           if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != true ]; then
             echo "::error::$TAG is published already; not replacing its files"
             exit 1
           fi
           mkdir sigs
           gh release download "$TAG" --pattern '*.sig' --dir sigs
-          node scripts/native-manifest.mjs --version "$VERSION" --signatures sigs --out latest.json \
-            --repo "$GITHUB_REPOSITORY" --allow-missing "$ALLOW_MISSING"
+          gh release view "$TAG" --json body --jq .body > notes.md
+          node scripts/native-manifest.mjs --edition "$EDITION" --version "$VERSION" --signatures sigs \
+            --out latest.json --repo "$GITHUB_REPOSITORY" --notes-file notes.md --allow-missing "$ALLOW_MISSING"
           cat latest.json
           gh release upload "$TAG" latest.json --clobber

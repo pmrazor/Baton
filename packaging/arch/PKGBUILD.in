@@ -1,5 +1,5 @@
-# Template for the Arch Linux (CachyOS, EndeavourOS, Manjaro …) package.
-# The release workflow fills in the version and sha256 placeholders and uploads
+# Template for the Arch Linux (CachyOS, EndeavourOS, Manjaro …) package of Baton 0.3 and later, the native app.
+# The native release workflow fills in the version and sha256 placeholders and uploads
 # the result as `PKGBUILD` to the GitHub release. It repackages the release .deb
 # (the usual AUR "-bin" pattern), so nothing is compiled on the user's machine.
 #
@@ -14,9 +14,12 @@ pkgdesc="One workspace for all your coding agents"
 arch=('x86_64')
 url="https://github.com/pmrazor/Baton"
 license=('unknown')
-# Tauri's .deb depends on libwebkit2gtk-4.1-0 and libgtk-3-0.
-depends=('webkit2gtk-4.1' 'gtk3')
-optdepends=('nodejs: Claude Code / Codex agents'
+# Linked: fontconfig, freetype2, xkbcommon, xcb. Loaded at run time: wayland, EGL (libglvnd), Vulkan.
+depends=('glibc' 'gcc-libs' 'fontconfig' 'freetype2' 'libxkbcommon' 'libxkbcommon-x11' 'libxcb'
+         'wayland' 'libglvnd' 'vulkan-icd-loader' 'xdg-desktop-portal')
+optdepends=('vulkan-driver: GPU rendering (vulkan-intel, vulkan-radeon, nvidia-utils, …)'
+            'xdg-desktop-portal-gtk: folder dialogs (or the GNOME/KDE portal)'
+            'nodejs: Claude Code / Codex agents'
             'git: worktrees and source control')
 provides=('baton')
 conflicts=('baton')

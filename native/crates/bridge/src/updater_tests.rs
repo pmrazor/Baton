@@ -82,6 +82,7 @@ fn updater(base: &str, target: Option<&Path>) -> Updater {
     Updater {
         version: "0.1.0".into(),
         endpoint: format!("{base}/latest.json"),
+        user_agent: "Baton-test",
         public_key: KEY.into(),
         kind: if target.is_some() { InstallKind::Installed } else { InstallKind::Package },
         target: target.map(Path::to_owned),
@@ -144,7 +145,8 @@ fn the_kind_of_install_follows_from_where_the_app_is() {
 
 #[test]
 fn a_test_run_is_a_development_build() {
-    assert_eq!(Updater::new("0.1.0").kind(), InstallKind::Dev);
+    let channel = Channel { endpoint: "http://127.0.0.1:1/latest.json", user_agent: "Baton-test" };
+    assert_eq!(Updater::new("0.1.0", channel).kind(), InstallKind::Dev);
 }
 
 #[test]
@@ -174,6 +176,41 @@ fn nothing_released_yet_is_no_update_but_a_broken_server_is_an_error() {
     assert_eq!(check(503, ""), Err("업데이트 서버가 응답하지 않아요 (503).".into()));
     assert_eq!(check(200, "<html>"), Err(BAD_MANIFEST.into()));
     assert!(block_on(updater("http://127.0.0.1:1", None).check()).unwrap_err().contains("연결"));
+}
+
+/// A shipping release has one `latest.json`, which the Tauri updater reads as well.
+#[test]
+fn the_manifest_shared_with_the_tauri_updater_offers_the_next_version() {
+    const PLATFORMS: [(&str, &str); 4] =
+        [("darwin-aarch64", "app"), ("macos-aarch64", "app"), ("windows-x86_64", "nsis"), ("linux-x86_64", "appimage")];
+    let manifest = |base: &str| {
+        let entry = |format| json!({ "url": format!("{base}/package"), "signature": SIGNATURE, "format": format, "extra": true });
+        let platforms: serde_json::Map<_, _> = PLATFORMS.iter().map(|(name, format)| (name.to_string(), entry(*format))).collect();
+        json!({
+            "version": "0.3.0", "notes": "새 Baton이에요.", "pub_date": "2026-12-25T09:00:00.000Z",
+            "extra": { "url": "ignored" }, "platforms": platforms,
+        })
+    };
+
+    let remote: RemoteRelease = serde_json::from_value(manifest("https://example.com")).unwrap();
+    for (name, format) in PLATFORMS {
+        assert_eq!(remote.format(name).unwrap().to_string(), format, "{name}");
+        assert_eq!(remote.download_url(name).unwrap().as_str(), "https://example.com/package");
+        assert_eq!(remote.signature(name).unwrap(), SIGNATURE);
+    }
+
+    let base = serve(move |_, base| (200, manifest(base).to_string().into_bytes()));
+    let platform = cargo_packager_updater::target().unwrap();
+    // With a package of its own on the computers the release is for; elsewhere it is only news.
+    let covered = PLATFORMS.iter().any(|(name, _)| *name == platform);
+    let target = covered.then(|| Path::new("/x"));
+    for (current, newer) in [("0.2.0", true), ("0.2.21", true), ("0.2.99", true), ("0.3.0", false)] {
+        let mut updater = updater(&base, target);
+        updater.version = current.into();
+        let found = block_on(updater.check()).unwrap().map(|release| release.version);
+        assert_eq!(found.as_deref(), newer.then_some("0.3.0"), "{current}");
+        assert_eq!(updater.found().update.is_some(), newer && covered, "{current}");
+    }
 }
 
 #[test]

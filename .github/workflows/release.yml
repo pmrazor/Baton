@@ -1,8 +1,11 @@
+# The Tauri app, Baton 0.2.x only: from 0.3.0 on, "Baton" is the native app (native-release.yml). Once that is
+# published, don't publish another v0.2.* as the latest release: the updater would no longer find the new one.
+#
 # Runs the tests (ci.yml), then builds installers for every platform and
 # uploads them, with signed updater files and latest.json, to a draft GitHub
 # release. Nothing is built if a test fails.
 #
-# Run it by pushing a version tag (git tag v0.1.0-alpha.1 && git push origin --tags)
+# Run it by pushing a version tag (git tag v0.2.22 && git push origin --tags)
 # or from the Actions tab. Review the draft, then publish it as a normal
 # release (not "pre-release"): the in-app updater reads releases/latest, which
 # skips pre-releases.
@@ -14,7 +17,7 @@ name: Release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["v0.2.*"]
   workflow_dispatch:
 
 permissions:
@@ -86,7 +89,7 @@ jobs:
           prerelease: false
           args: ${{ matrix.args }}
 
-  # Arch/CachyOS: fill packaging/arch/PKGBUILD.in with the release .deb's
+  # Arch/CachyOS: fill packaging/arch/PKGBUILD-0.2.in with the release .deb's
   # version and sha256 and upload it to the same draft release as `PKGBUILD`.
   arch-pkgbuild:
     needs: build
@@ -112,7 +115,7 @@ jobs:
           sed -e "s/@VERSION@/$VERSION/g" \
               -e "s/@PKGVER@/$PKGVER/g" \
               -e "s/@SHA256@/$SHA256/g" \
-              packaging/arch/PKGBUILD.in > PKGBUILD
+              packaging/arch/PKGBUILD-0.2.in > PKGBUILD
           if grep -qE '@[A-Z0-9]+@' PKGBUILD; then
             echo "PKGBUILD still has placeholders" >&2
             exit 1

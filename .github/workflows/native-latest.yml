@@ -1,6 +1,7 @@
 # Runs when a `native-v*` release is published: copies its latest.json to the rolling pre-release
 # `native-latest`, which is where the installed Baton Preview looks for updates.
-# (The Tauri app reads releases/latest, so neither release may ever become "latest".)
+# "Baton" itself (`v*`: the Tauri app and the native app that replaces it) reads releases/latest, so neither of
+# these releases may ever become "latest", and this workflow leaves `v*` releases alone.
 
 name: Native Latest
 
@@ -19,6 +20,7 @@ jobs:
   update:
     if: startsWith(github.event.release.tag_name, 'native-v')
     runs-on: ubuntu-22.04
+    timeout-minutes: 10
     env:
       TAG: ${{ github.event.release.tag_name }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

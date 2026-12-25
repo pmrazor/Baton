@@ -21,6 +21,7 @@ use crate::{
     chat_pane::ChatPane,
     code::{Code, CodeEvent, Doc},
     code_view::CodeView,
+    edition,
     file_tree::FileTree,
     git_panel::GitPanel,
     import_dialog,
@@ -891,13 +892,13 @@ fn window_options(saved: Option<WindowBounds>, cx: &App) -> WindowOptions {
         window_bounds: Some(shell_saved::window_bounds(saved, cx)),
         window_min_size: Some(shell_saved::MIN_SIZE),
         titlebar: Some(TitlebarOptions {
-            title: Some("Baton Preview".into()),
+            title: Some(edition::APP_NAME.into()),
             appears_transparent: true,
             traffic_light_position: Some(TRAFFIC_LIGHTS),
         }),
         window_decorations: cfg!(target_os = "linux").then_some(WindowDecorations::Client),
         // Wayland app id / X11 WM_CLASS: the .desktop file's StartupWMClass (packaging/main.desktop).
-        app_id: Some(baton_bridge::NATIVE_IDENTIFIER.into()),
+        app_id: Some(edition::APP_ID.into()),
         ..TitleBar::window_options()
     }
 }
@@ -931,7 +932,7 @@ pub fn run() {
         gpui_component::init(cx);
         crate::korean::install();
         theme::register_fonts(cx);
-        cx.set_app_identity(baton_bridge::NATIVE_IDENTIFIER, "Baton Preview");
+        cx.set_app_identity(edition::APP_ID, edition::APP_NAME);
         let terminals = backend.as_ref().map(|(backend, _)| backend.terminals());
         let work = backend.as_ref().map(|(backend, _)| backend.work()).unwrap_or_default();
         let admin = backend.as_ref().map(|(backend, _)| backend.admin());
@@ -955,7 +956,7 @@ pub fn run() {
         frame.read(cx).code.clone().update(cx, |code, _| code.work = work);
         if let Some(backend) = terminals {
             frame.read(cx).terminals.clone().update(cx, |terminals, cx| terminals.connect(backend, cx));
-            let updater = Rc::new(Updater::new(env!("CARGO_PKG_VERSION")));
+            let updater = Rc::new(Updater::new(env!("CARGO_PKG_VERSION"), edition::UPDATES));
             frame.read(cx).updates.clone().update(cx, |updates, cx| updates.connect(updater, cx));
             notify::install(&frame, cx);
         }

@@ -17,19 +17,15 @@ use cargo_packager_updater::reqwest::{StatusCode, blocking::Client};
 use cargo_packager_updater::semver::Version;
 use cargo_packager_updater::{Config, Error, RemoteRelease, Update, UpdateFormat};
 
-/// Where people get the app by hand.
-pub const RELEASES_URL: &str = "https://github.com/pmrazor/Baton/releases";
-const ENDPOINT: &str = "https://github.com/pmrazor/Baton/releases/download/native-latest/latest.json";
 /// `plugins.updater.pubkey` of src-tauri/tauri.conf.json: both apps are signed with the same key.
 const PUBLIC_KEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU5OUU4Qzk0ODc4MkU1QjIKUldTeTVZS0hsSXllV1UwU3BQdDk5VFBXTXY4NnlqME5TUXplU2tvUUhqQndIak1ob2NKd3ltTFAK";
-const USER_AGENT: &str = "Baton-Preview";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
 const NOT_CHECKED: &str = "업데이트를 확인하지 못했어요.";
 const BAD_MANIFEST: &str = "업데이트 정보를 읽지 못했어요.";
 const NOT_DOWNLOADED: &str = "새 버전을 내려받지 못했어요.";
 const NOT_INSTALLED: &str = "새 버전을 설치하지 못했어요.";
-const READ_ONLY: &str = "지금 위치에서는 업데이트할 수 없어요. Baton Preview를 응용 프로그램 폴더로 옮긴 다음 다시 열어 주세요.";
+const READ_ONLY: &str = "지금 위치에서는 업데이트할 수 없어요. 이 앱을 응용 프로그램 폴더로 옮긴 다음 다시 열어 주세요.";
 
 /// How the running app got onto this computer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,12 +124,21 @@ struct Found {
     package: Option<(Update, Vec<u8>)>,
 }
 
+/// Where one edition of the app gets its newer versions.
+#[derive(Clone, Copy, Debug)]
+pub struct Channel {
+    /// The address of the release manifest.
+    pub endpoint: &'static str,
+    pub user_agent: &'static str,
+}
+
 /// Looks for, downloads and installs a newer version of the app. The work starts with each call and
 /// goes on when the reply is dropped; replies can be awaited from any executor. Errors are for the user.
 #[derive(Clone)]
 pub struct Updater {
     version: String,
     endpoint: String,
+    user_agent: &'static str,
     public_key: String,
     kind: InstallKind,
     /// What an update replaces.
@@ -143,10 +148,17 @@ pub struct Updater {
 
 impl Updater {
     /// `version` is the running app's.
-    pub fn new(version: &str) -> Self {
+    pub fn new(version: &str, channel: Channel) -> Self {
         let (kind, target) = this_install();
-        let (endpoint, public_key) = (ENDPOINT.to_owned(), PUBLIC_KEY.to_owned());
-        Self { version: version.to_owned(), endpoint, public_key, kind, target, found: Arc::default() }
+        Self {
+            version: version.to_owned(),
+            endpoint: channel.endpoint.to_owned(),
+            user_agent: channel.user_agent,
+            public_key: PUBLIC_KEY.to_owned(),
+            kind,
+            target,
+            found: Arc::default(),
+        }
     }
 
     pub fn kind(&self) -> InstallKind {
@@ -210,7 +222,7 @@ impl Updater {
     fn find(&self) -> Result<Option<(Release, Option<Update>)>, String> {
         let failed = |error| check_error(&error);
         let client = Client::builder().timeout(CHECK_TIMEOUT).build().map_err(|error| failed(error.into()))?;
-        let request = client.get(&self.endpoint).header(header::ACCEPT, "application/json").header(header::USER_AGENT, USER_AGENT);
+        let request = client.get(&self.endpoint).header(header::ACCEPT, "application/json").header(header::USER_AGENT, self.user_agent);
         let response = request.send().map_err(|error| failed(error.into()))?;
         match response.status() {
             StatusCode::NOT_FOUND | StatusCode::NO_CONTENT => return Ok(None),
@@ -255,7 +267,7 @@ impl Updater {
             extract_path: target.to_owned(),
             // One for the whole download; without it, 30 seconds without any data.
             timeout: None,
-            headers: HeaderMap::from_iter([(header::USER_AGENT, HeaderValue::from_static(USER_AGENT))]),
+            headers: HeaderMap::from_iter([(header::USER_AGENT, HeaderValue::from_static(self.user_agent))]),
             format,
         })
     }
@@ -320,7 +332,7 @@ fn check_place(target: &Path) -> Result<(), String> {
     }
     // The crate puts the path into a shell command that runs as the administrator.
     if target.to_string_lossy().contains(['\'', '"', '\\']) {
-        return Err("Baton Preview가 있는 폴더 이름에 따옴표나 역슬래시가 있어서 업데이트할 수 없어요.".into());
+        return Err("이 앱이 있는 폴더 이름에 따옴표나 역슬래시가 있어서 업데이트할 수 없어요.".into());
     }
     Ok(())
 }
@@ -367,7 +379,7 @@ fn download_error(error: &Error) -> String {
 fn install_error(error: &Error) -> String {
     match error {
         Error::Io(error) if error.kind() == ErrorKind::PermissionDenied => {
-            "Baton Preview가 있는 폴더에 쓸 수 없어서 설치하지 못했어요."
+            "이 앱이 있는 폴더에 쓸 수 없어서 설치하지 못했어요."
         }
         Error::Io(error) if error.kind() == ErrorKind::ReadOnlyFilesystem => READ_ONLY,
         Error::Io(error) if error.kind() == ErrorKind::StorageFull => "디스크에 남은 공간이 없어서 설치하지 못했어요.",

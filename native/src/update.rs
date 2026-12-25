@@ -3,7 +3,7 @@
 
 use std::{collections::HashSet, path::PathBuf, rc::Rc, time::Duration};
 
-use baton_bridge::{Download, InstallKind, RELEASES_URL, Release, Updater};
+use baton_bridge::{Download, InstallKind, Release, Updater};
 use baton_model::Session;
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -14,6 +14,7 @@ use gpui_component::{
 };
 
 use crate::{
+    edition::RELEASES_URL,
     shell_frame::Frame,
     shell_menu::unsaved_note,
     shell_tabs::parent_key,
@@ -356,7 +357,7 @@ pub fn card(frame: &Entity<Frame>, cx: &App) -> Option<impl IntoElement + use<>>
                 texts.child(note("설치한 패키지로 업데이트해 주세요.".into()))
             }
             Step::Available => texts.children(release.notes.clone().map(note)),
-            Step::Ready => texts.child(note("설치하면 Baton Preview가 다시 시작돼요.".into())),
+            Step::Ready => texts.child(note("설치하면 앱이 다시 시작돼요.".into())),
             Step::Failed(error) => texts.child(div().text_size(text(12.)).text_color(t.danger).child(error.clone())),
             Step::Downloading(_) | Step::Installing => texts,
         });

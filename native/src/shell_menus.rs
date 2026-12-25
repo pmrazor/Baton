@@ -14,6 +14,7 @@ use gpui_component::{
 use crate::{
     about::OpenAbout,
     code_view,
+    edition::APP_NAME,
     import_dialog::OpenImport,
     prefs::Prefs,
     recent_folders::{self, RecentFolder},
@@ -87,8 +88,8 @@ fn recent_menu(recent: &[RecentFolder]) -> MenuItem {
 }
 
 fn app_menu() -> Menu {
-    Menu::new("Baton Preview").items([
-        MenuItem::action("Baton Preview 정보", OpenAbout),
+    Menu::new(APP_NAME).items([
+        MenuItem::action(format!("{APP_NAME} 정보"), OpenAbout),
         MenuItem::action("업데이트 확인…", CheckUpdate),
         MenuItem::separator(),
         MenuItem::action("설정…", OpenSettings),
@@ -503,11 +504,11 @@ mod tests {
         };
 
         let mac = build_menus(true, &state);
-        assert_eq!(top_names(&mac), ["Baton Preview", "파일", "편집", "보기", "이동", "터미널", "도움말"]);
+        assert_eq!(top_names(&mac), [APP_NAME, "파일", "편집", "보기", "이동", "터미널", "도움말"]);
         assert_eq!(
-            item_names(find_menu(&mac, "Baton Preview")),
+            item_names(find_menu(&mac, APP_NAME)),
             [
-                Some("Baton Preview 정보"),
+                Some(format!("{APP_NAME} 정보").as_str()),
                 Some("업데이트 확인…"),
                 None,
                 Some("설정…"),

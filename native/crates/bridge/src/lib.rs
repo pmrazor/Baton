@@ -30,7 +30,7 @@ mod work;
 pub use admin::Admin;
 pub use admin::agents::{AdapterCheck, AgentCliInfo, MigrateCandidate, MigrateOrphan, MigrateScan, MigrateSummary};
 pub use terminals::{LoginRequest, TermEvent, TerminalBackend};
-pub use updater::{Download, Downloading, InstallKind, RELEASES_URL, Release, Updater};
+pub use updater::{Channel, Download, Downloading, InstallKind, Release, Updater};
 pub use work::Work;
 
 pub use baton_core::files::{FileContent, FsEntry, FsError};

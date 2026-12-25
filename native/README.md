@@ -1,6 +1,6 @@
 # baton-native — Baton의 GPUI 앱 (개발 중)
 
-Baton 화면을 GPUI로 옮기는 앱이에요. 백엔드는 Tauri 앱과 같은 `baton-core`를 써요. **Baton Preview**라는 별도의 미리 보기 앱으로 배포해요([배포](#배포)). 지금은 5단계(설치 파일·자동 업데이트)까지 준비됐어요.
+Baton 화면을 GPUI로 옮기는 앱이에요. 백엔드는 Tauri 앱과 같은 `baton-core`를 써요. 지금은 **Baton Preview**라는 별도의 미리 보기 앱으로 배포하고, 0.3.0부터 기존 앱을 대신하는 **Baton**으로도 내보내요([배포](#배포)). 지금은 5단계(설치 파일·자동 업데이트)까지 준비됐어요.
 
 Tauri 앱의 데이터는 건드리지 않아요. 설정은 `app.baton.native` 폴더에, 대화는 `<작업 폴더>/.baton/native-sessions/`에 따로 저장해요.
 
@@ -130,25 +130,47 @@ Tauri 앱을 대신할 정식 빌드에만 있어요. Baton Preview에서는 실
 
 ## 배포
 
-네이티브 앱은 **Baton Preview**라는 별도 앱으로 내보내요(식별자 `app.baton.native`). Tauri 앱 "Baton"과 이름·식별자·설치 위치·패키지 이름이 달라서 나란히 설치돼요. 설정은 `native/Cargo.toml`의 `[package.metadata.packager]`에 있고, 도구는 `cargo-packager 0.11.8`이에요(rpm은 만들지 못해요).
+같은 코드를 두 가지 앱으로 내보내요. 도구는 `cargo-packager 0.11.8`이에요(rpm은 만들지 못해요).
 
-| 플랫폼 | 설치 파일 | 앱 안 업데이트 파일 |
+| | Baton Preview | Baton (정식) |
 | --- | --- | --- |
-| macOS (Apple Silicon, 11 이상) | `Baton-Preview_<버전>_aarch64.dmg` | `Baton-Preview_<버전>_aarch64.app.tar.gz` |
-| Windows x64 (현재 사용자에게만 설치, 관리자 권한 없음, 한국어·영어) | `Baton-Preview_<버전>_x64-setup.exe` | 설치 파일과 같음 |
-| Linux x64 | `.AppImage`, `baton-preview_<버전>_amd64.deb`, Arch용 `PKGBUILD`(`baton-preview-bin`) | `.AppImage` |
+| 빌드 | `cargo build --release --locked` | `cargo build --release --locked --features shipping` |
+| 식별자 · 실행 파일 · deb 패키지 | `app.baton.native` · `baton-native` · `baton-preview` | `app.baton.desktop` · `baton` · `baton` |
+| 기존 Tauri 앱(0.2.x)과 | 나란히 설치돼요 | 그 자리에 덮어써요 |
+| 태그와 릴리스 | `native-v<버전>`, pre-release | `v<버전>`, 일반 릴리스 |
+| 업데이트 정보 | `releases/download/native-latest/latest.json` | `releases/latest/download/latest.json` |
+| 릴리스 노트 | `packaging/notes-preview.md` | `packaging/notes-shipping.md` |
 
-업데이트 정보는 `releases/download/native-latest/latest.json`에서 읽어요. 키는 `macos-aarch64`, `windows-x86_64`, `linux-x86_64`예요.
+버전은 둘 다 `native/Cargo.toml`의 `version`이에요. `v0.2.*` 태그는 Tauri 앱 것이에요(`release.yml`).
+
+패키지 설정은 `native/Cargo.toml`의 `[package.metadata.packager]` 한 곳에 있고, Preview 기준이에요. 정식 앱은 `scripts/native-packager-config.mjs`가 여기서 이름·식별자·실행 파일만 바꿔 만들어요.
+
+| 플랫폼 | Preview 파일 | 정식 파일 | 앱 안 업데이트 |
+| --- | --- | --- | --- |
+| macOS (Apple Silicon, 11 이상) | `Baton-Preview_<버전>_aarch64.dmg` | `Baton_<버전>_aarch64.dmg` | `Baton-Preview_<버전>_aarch64.app.tar.gz`, `Baton_aarch64.app.tar.gz` |
+| Windows x64 (현재 사용자에게만 설치, 관리자 권한 없음, 한국어·영어) | `Baton-Preview_<버전>_x64-setup.exe` | `Baton_<버전>_x64-setup.exe` | 설치 파일과 같음 |
+| Linux x64 | `Baton-Preview_<버전>_x86_64.AppImage`, `baton-preview_<버전>_amd64.deb` | `Baton_<버전>_amd64.AppImage`, `Baton_<버전>_amd64.deb` | `.AppImage` |
+| Arch | `PKGBUILD`(`baton-preview-bin`) | `PKGBUILD`(`baton-bin`) | 없음 |
+
+### 정식 앱이 기존 Baton을 대신하는 방법
+
+- 0.2.x 앱의 업데이트가 읽는 `releases/latest`의 `latest.json`에 네이티브 앱을 올려요. 기존 앱은 macOS를 `darwin-aarch64`, 네이티브 앱은 `macos-aarch64`로 찾아서 같은 파일을 두 키로 적어요. deb·rpm·Arch로 설치한 사람에게는 릴리스 페이지 링크만 보여요.
+- Windows에서는 레지스트리 키와 설치 폴더가 기존 앱과 같아서 덮어써져요. 이미 설치된 앱 위에 설치할 때는 바로 가기를 새로 만들지 않아요(`packaging/shipping.nsh`). 이게 없으면 시작 메뉴에 Baton이 두 개 생겨요.
+- 워크플로의 `upgrade` 작업이 0.2.20 위에 새 파일을 올려 봐요(`scripts/native-upgrade-test.ps1`, `.sh`). Windows는 실제로 설치하고, macOS는 앱 폴더를 바꿔 보고, Linux는 패키지 내용만 봐요. 앱은 실행하지 않아요.
+- `scripts/fixtures/native-shipping-latest.json`은 매니페스트 예시예요. 스크립트 테스트와 `src-tauri` 테스트가 함께 써서, 기존 앱이 읽지 못하는 모양으로 바뀌면 실패해요.
 
 ### 릴리스 만들기
 
-네이티브 릴리스는 **절대로 "latest"가 되면 안 돼요.** Tauri 앱의 업데이트가 `releases/latest`를 읽기 때문이에요. 워크플로는 늘 pre-release로 만들어요.
-
-1. `native/Cargo.toml`의 `version`을 올리고, `cd native && cargo update --offline -p baton-native`로 `Cargo.lock`을 맞춘 뒤 `main`에 올려요.
-2. 태그를 밀어요: `git tag native-v0.1.1 && git push origin native-v0.1.1`. 태그와 버전이 다르면 워크플로가 멈춰요.
-3. Actions의 **Native Release**가 테스트하고 빌드해서 드래프트 pre-release `native-v0.1.1`에 올려요. 플랫폼마다 따로 올라오고, macOS는 러너를 오래 기다릴 수 있어요.
-4. 드래프트를 검토해요. 설치 파일(dmg, setup.exe, AppImage, deb, PKGBUILD), `.app.tar.gz`, `.sig` 3개, `latest.json`이 다 있는지 보고, 설치해 봐요.
-5. **Publish release**를 눌러요. "Set as a pre-release" 체크는 그대로 둬요. 게시하면 **Native Latest** 워크플로가 `latest.json`을 `native-latest` 릴리스로 복사하고, 그때부터 설치된 앱이 새 버전을 알게 돼요.
+1. `native/Cargo.toml`의 `version`을 올리고, `cd native && cargo update --offline -p baton-native`로 `Cargo.lock`을 맞춰요. 내보낼 앱의 릴리스 노트도 고쳐요. 첫 `##` 제목 앞까지는 앱의 업데이트 알림에도 그대로 나와요. 모두 `main`에 올려요.
+2. 정식 앱이라면 먼저 **Run workflow**에서 `edition`을 `shipping`으로 골라, 게시 없이 `upgrade`까지 통과하는지 봐요.
+3. 태그를 밀어요. 태그와 버전이 다르면 워크플로가 멈춰요.
+   - Preview: `git tag native-v0.3.0 && git push origin native-v0.3.0`
+   - 정식: `git tag v0.3.0 && git push origin v0.3.0`
+4. Actions의 **Native Release**가 테스트하고 빌드해서 드래프트 릴리스에 올려요. 플랫폼마다 따로 올라오고, macOS는 러너를 오래 기다릴 수 있어요.
+5. 드래프트를 검토해요. 설치 파일(dmg, setup.exe, AppImage, deb, PKGBUILD), `.app.tar.gz`, `.sig` 3개, `latest.json`이 다 있는지 보고, 설치해 봐요. `latest.json`이 없으면 빌드나 `upgrade`가 실패한 것이니 게시하지 않아요.
+6. **Publish release**를 눌러요.
+   - Preview: "Set as a pre-release" 체크를 그대로 둬요. **절대로 "latest"가 되면 안 돼요.** 정식 앱과 Tauri 앱의 업데이트가 `releases/latest`를 읽어요. 게시하면 **Native Latest** 워크플로가 `latest.json`을 `native-latest` 릴리스로 복사하고, 그때부터 설치된 Preview가 새 버전을 알게 돼요.
+   - 정식: "Set as the latest release"로 게시해요(pre-release가 아니에요). 그 순간부터 0.2.x를 쓰는 모두에게 업데이트가 나가요. 그 뒤에는 `v0.2.*`를 latest로 게시하지 않아요.
 
 - 한 플랫폼이 실패하면 "Re-run failed jobs"로 다시 돌려요. 빠진 플랫폼이 있으면 `latest.json`을 만들지 않아요. 그 플랫폼 없이 내보내려면 **Run workflow**에서 "publish draft release"를 켜고 `allow_missing`에 키를 적어요(전부 다시 빌드해요).
 - 배포 없이 빌드만 해 보려면 **Run workflow**를 그대로 실행해요. 파일은 워크플로 아티팩트로만 남아요.
@@ -161,10 +183,19 @@ Tauri 앱을 대신할 정식 빌드에만 있어요. Baton Preview에서는 실
 cargo install cargo-packager --version 0.11.8 --locked
 cd native
 export CARGO_TARGET_DIR=/tmp/baton-native-target
+export CI=true   # macOS: Finder로 dmg 창을 꾸미는 단계를 건너뛰어요. 이 단계는 실패할 수 있어요
+
+# Baton Preview. 결과는 $CARGO_TARGET_DIR/release에 생겨요
 cargo build --release --locked
-CI=true cargo packager --release --formats app,dmg   # macOS(CI=true: Finder로 dmg 창을 꾸미는 단계를 건너뛰어요. 이 단계는 실패할 수 있어요). 결과는 $CARGO_TARGET_DIR/release에 생겨요
+cargo packager --release --formats app,dmg
+
+# Baton. 결과는 $CARGO_TARGET_DIR/release/shipping에 생겨요
+cargo build --release --locked --features shipping
+cargo packager --config "$(node ../scripts/native-packager-config.mjs)" --formats app,dmg
 # Windows: --formats nsis   ·   Linux: --formats deb,appimage
 ```
+
+두 앱은 같은 `target/release/baton-native`를 쓰니, 패키지를 만들기 직전에 그 앱으로 빌드해요. 정식 앱은 기존 Baton과 식별자가 같으니 시험할 때도 `/Applications`에 넣지 않아요.
 
 처음에는 패키징 도구를 GitHub에서 내려받아요. `--out-dir`을 줄 때는 절대 경로를 써요. 서명은 `scripts/native-collect.sh`로 모은 파일에 `scripts/native-sign.sh`가 Tauri CLI로 해요(`cargo-packager`는 Tauri CLI가 빈 암호로 만든 키를 열지 못해요). 시험할 때는 `npx tauri signer generate`로 만든 임시 키를 `TAURI_SIGNING_PRIVATE_KEY`에 줘요.
 

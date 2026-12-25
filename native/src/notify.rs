@@ -363,7 +363,7 @@ mod tests {
         let frame = cx.new(|cx| Frame::new(store.clone(), Saved::default(), None, cx));
         let (_, cx) = cx.add_window_view(|_, _| Empty);
         cx.update(|_, cx| {
-            cx.set_app_identity(baton_bridge::NATIVE_IDENTIFIER, "Baton Preview");
+            cx.set_app_identity(crate::edition::APP_ID, crate::edition::APP_NAME);
             install(&frame, cx);
         });
         cx.deactivate_window();

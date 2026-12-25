@@ -17,13 +17,18 @@ fn windows_resources() {
     }
     let icon = concat!(env!("CARGO_MANIFEST_DIR"), "/../src-tauri/icons/icon.ico");
     println!("cargo:rerun-if-changed={icon}");
+    // The two editions (src/edition.rs); the packaged executable of the shipping one is called `baton`.
+    let (name, file) = match std::env::var_os("CARGO_FEATURE_SHIPPING") {
+        Some(_) => ("Baton", "baton.exe"),
+        None => ("Baton Preview", "baton-native.exe"),
+    };
     // File and product version come from Cargo.toml.
     winresource::WindowsResource::new()
         .set_icon(icon)
-        .set("ProductName", "Baton Preview")
-        .set("FileDescription", "Baton Preview")
+        .set("ProductName", name)
+        .set("FileDescription", name)
         .set("CompanyName", "pmrazor")
-        .set("OriginalFilename", "baton-native.exe")
+        .set("OriginalFilename", file)
         .compile()
         .expect("embedding the Windows icon and version information failed");
 }

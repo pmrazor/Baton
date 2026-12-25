@@ -172,3 +172,30 @@ pub fn run() {
             }
         });
 }
+
+#[cfg(test)]
+mod tests {
+    use tauri_plugin_updater::RemoteRelease;
+
+    /// Baton 0.3 (`native/`) is installed by this app's updater, so its manifest must be readable here. The file is
+    /// also what `scripts/native-manifest.test.ts` expects `scripts/native-manifest.mjs` to write.
+    #[test]
+    fn updater_accepts_the_native_release_manifest() {
+        let json = include_str!("../../scripts/fixtures/native-shipping-latest.json");
+        let release: RemoteRelease = serde_json::from_str(json).unwrap();
+        assert!(release.version > env!("CARGO_PKG_VERSION").parse().unwrap());
+
+        for (target, file) in [
+            ("darwin-aarch64", "Baton_aarch64.app.tar.gz"),
+            ("windows-x86_64", "Baton_0.3.0_x64-setup.exe"),
+            ("linux-x86_64", "Baton_0.3.0_amd64.AppImage"),
+        ] {
+            let url = format!("https://github.com/pmrazor/Baton/releases/download/v0.3.0/{file}");
+            assert_eq!(release.download_url(target).unwrap().as_str(), url);
+            assert!(!release.signature(target).unwrap().is_empty());
+        }
+        // Installs from a .deb or .rpm must not find a package here: the updater would try to install it.
+        assert!(release.download_url("linux-x86_64-deb").is_err());
+        assert!(release.download_url("linux-x86_64-rpm").is_err());
+    }
+}
