@@ -11,7 +11,7 @@ use std::{
 
 use baton_bridge::{Admin, LoginRequest};
 use baton_model::{AppState, Changes, Launch, MergeState};
-use gpui::{AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, Pixels, Subscription, Window, WindowBounds, px};
+use gpui::{AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, Pixels, Subscription, WindowBounds, px};
 use serde_json::Value;
 
 use crate::{
@@ -20,7 +20,7 @@ use crate::{
     shell_saved::{Saved, Writer},
     shell_tabs::{Tabs, home, parent_key},
     store::{Store, StoreEvent},
-    terminal_panel::DEFAULT_HEIGHT,
+    terminal_panel::{Close, DEFAULT_HEIGHT},
     terminals::{Terminal, Terminals},
     update::Updates,
 };
@@ -36,7 +36,7 @@ pub const DOCK_WIDTH: Pixels = px(380.);
 pub const DOCK_MIN: Pixels = px(280.);
 pub const DOCK_MAX: Pixels = px(640.);
 /// In a narrower window the conversation is only shown in its tab.
-const DOCK_WINDOW: Pixels = px(1100.);
+pub const DOCK_WINDOW: Pixels = px(1100.);
 
 /// What the side bar shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -144,6 +144,10 @@ pub struct Frame {
     pub side_width: Pixels,
     /// Whether the conversation is shown beside a document, if the window is wide enough.
     pub chat_beside: bool,
+    /// Whether the window is at least [`DOCK_WINDOW`] wide.
+    wide: bool,
+    /// Whether the shell should move focus to the conversation on the next refresh.
+    focus_chat: bool,
     /// The width the user gave it there; less is shown in a narrow window.
     pub dock_width: Pixels,
     /// A message to scroll to, once the window shows its conversation: the conversation's key and the item's id.
@@ -216,6 +220,8 @@ impl Frame {
             last_side: saved.last_side,
             side_width: saved.side_width.unwrap_or(SIDE_WIDTH),
             chat_beside: saved.chat_beside,
+            wide: false,
+            focus_chat: false,
             dock_width: saved.dock_width.unwrap_or(DOCK_WIDTH),
             reveal: None,
             asking: false,
@@ -247,6 +253,9 @@ impl Frame {
             self.folder = folder.clone();
             recent_folders::record(&workspaces, folder.as_deref(), cx);
             self.code.update(cx, |code, cx| code.set_folder(folder, cx));
+            if self.is_split() {
+                self.code.update(cx, Code::show_doc);
+            }
             self.fill_panel(cx);
         } else if before.ended(&self.working) {
             self.disk_changed(cx);
@@ -261,9 +270,19 @@ impl Frame {
         }
     }
 
-    /// Shows the conversation instead of a document.
+    /// Shows the conversation instead of a document, or focuses it in the right card when split.
     pub fn show_chat(&mut self, cx: &mut Context<Self>) {
-        self.code.update(cx, Code::show_chat);
+        self.focus_chat = true;
+        if self.is_split() {
+            cx.notify();
+        } else {
+            self.code.update(cx, Code::show_chat);
+        }
+    }
+
+    /// Returns whether the conversation should receive keyboard focus and clears the request.
+    pub fn take_focus_chat(&mut self) -> bool {
+        std::mem::take(&mut self.focus_chat)
     }
 
     /// After a change here: redraw and save what differs.
@@ -280,17 +299,10 @@ impl Frame {
         self.sync(cx);
     }
 
-    /// Opens the conversation and scrolls to one of its messages, if given. With `beside`, a document
-    /// in front stays there.
-    pub fn open_at(&mut self, key: &str, item: Option<String>, beside: bool, cx: &mut Context<Self>) {
+    /// Opens the conversation and scrolls to one of its messages, if given.
+    pub fn open_at(&mut self, key: &str, item: Option<String>, cx: &mut Context<Self>) {
         self.reveal = item.map(|item| (key.to_owned(), item));
-        if beside {
-            self.tabs.open(key, &self.store.read(cx).state);
-            self.store.update(cx, |store, cx| store.activate(key.to_owned(), cx));
-            self.sync(cx);
-        } else {
-            self.open(key, cx);
-        }
+        self.open(key, cx);
     }
 
     /// The message to scroll to, for the window that has just followed this.
@@ -298,24 +310,50 @@ impl Frame {
         self.reveal.take()
     }
 
-    /// Whether a conversation is shown beside the document in front, if there is one.
-    pub fn is_chat_beside(&self, window: &Window) -> bool {
-        self.chat_beside && window.viewport_size().width >= DOCK_WINDOW
+    /// Whether conversations live in the right card and documents in the middle card.
+    pub fn is_split(&self) -> bool {
+        self.chat_beside && self.wide && self.folder.is_some()
+    }
+
+    /// Updates whether the window is wide enough for split mode.
+    pub fn set_wide(&mut self, wide: bool, cx: &mut Context<Self>) {
+        if wide != self.wide {
+            self.wide = wide;
+            if self.is_split() {
+                self.code.update(cx, Code::show_doc);
+            }
+            cx.notify();
+        }
     }
 
     /// Closes the tab only; the conversation stays and its agent keeps working.
     pub fn close(&mut self, key: &str, cx: &mut Context<Self>) {
-        if let Some(next) = self.tabs.close(key, &self.store.read(cx).state) {
+        self.close_tabs(key, Close::One, cx);
+    }
+
+    /// Closes the tabs `what` selects around `key` in one step so the window changes once.
+    pub fn close_tabs(&mut self, key: &str, what: Close, cx: &mut Context<Self>) {
+        let key = self.store.read(cx).current_key(key).to_owned();
+        let Some(next) = self.tabs.close_many(&key, what, &self.store.read(cx).state) else { return };
+        if let Some(next) = next {
             self.store.update(cx, |store, cx| store.activate(next, cx));
         }
         self.changed(cx);
     }
 
-    /// Closes the document or the conversation on screen.
-    pub fn close_shown(&mut self, cx: &mut Context<Self>) {
+    /// Closes the conversation when `in_dock`, else the document in front (or the conversation when not split).
+    pub fn close_shown(&mut self, in_dock: bool, cx: &mut Context<Self>) {
+        if in_dock {
+            if let Some(key) = self.tabs.shown(&self.store.read(cx).state).map(str::to_owned) {
+                self.close(&key, cx);
+            }
+            return;
+        }
         if let Some(doc) = self.code.read(cx).front().cloned() {
             self.code.update(cx, |code, cx| code.close(&doc, cx));
-        } else if let Some(key) = self.tabs.shown(&self.store.read(cx).state).map(str::to_owned) {
+        } else if !self.is_split()
+            && let Some(key) = self.tabs.shown(&self.store.read(cx).state).map(str::to_owned)
+        {
             self.close(&key, cx);
         }
     }
@@ -409,6 +447,9 @@ impl Frame {
 
     pub fn toggle_chat_beside(&mut self, cx: &mut Context<Self>) {
         self.chat_beside = !self.chat_beside;
+        if self.is_split() {
+            self.code.update(cx, Code::show_doc);
+        }
         self.changed(cx);
     }
 

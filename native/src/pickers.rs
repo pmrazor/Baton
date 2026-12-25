@@ -14,7 +14,7 @@ use crate::{
     shell_menu::Trigger,
     store::{Store, StoreEvent},
     team_picker::TeamPicker,
-    theme::tokens,
+    theme::{text, tokens},
     usage_ring::usage_ring,
 };
 
@@ -230,7 +230,7 @@ fn segmented(opt: &ConfigOption, pick: &Pick, cx: &App) -> AnyElement {
             .rounded(px(7.))
             .text_center()
             .whitespace_nowrap()
-            .text_size(px(12.5))
+            .text_size(text(12.5))
             .text_color(if active { t.text } else { t.muted })
             .when(active, |d| d.bg(t.surface).shadow(vec![shadow]))
             .focus_visible(|d| d.text_color(t.text))

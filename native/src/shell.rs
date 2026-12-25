@@ -29,16 +29,16 @@ use crate::{
     panel_views::{HEAD_HEIGHT, PanelHead, PanelPage},
     search_panel::SearchPanel,
     shell_demo,
-    shell_frame::{DOCK_WIDTH, FocusSide, Frame, PanelTab, Problem, SIDE_MAX, SIDE_MIN, SIDE_WIDTH, SideView},
+    shell_frame::{DOCK_WIDTH, DOCK_WINDOW, FocusSide, Frame, PanelTab, Problem, SIDE_MAX, SIDE_MIN, SIDE_WIDTH, SideView},
     shell_menu::{self, ShellAssets},
     shell_rail::{self, Rail},
     shell_saved::{self, Writer},
-    shell_strip::{self, TabStrip},
+    shell_strip::{self, StripKind, TabStrip},
     shell_title::{TRAFFIC_LIGHTS, Title},
     store::Store,
     terminal_panel::{CONTENT_MIN, DEFAULT_HEIGHT, GAP, MIN_HEIGHT, TABS_HEIGHT, TerminalPanel, clamp_height},
     terminals::TerminalsEvent,
-    theme::{self, tokens},
+    theme::{self, text, tokens},
     themes,
     update,
 };
@@ -80,7 +80,33 @@ enum Content {
     Chat(String),
     /// The document in front, in the one [`CodeView`].
     Doc(Doc),
+    /// Split mode with no open file in the middle card.
+    NoDoc,
     NoChat,
+}
+
+/// Empty state for no open conversation, shared by the content card and the right dock.
+pub(super) fn no_chat_view(frame: Entity<Frame>, cx: &App) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap(px(12.))
+        .p(px(24.))
+        .text_center()
+        .line_height(relative(1.6))
+        .child(div().text_color(tokens(cx).muted).child("열린 대화가 없어요."))
+        .child(
+            Button::new("first-chat")
+                .debug_selector(|| "first-chat".into())
+                .primary()
+                .icon(IconName::Plus)
+                .label("새 대화")
+                .on_click(move |_, _, cx| frame.update(cx, |frame, cx| frame.new_chat(None, cx))),
+        )
+        .into_any_element()
 }
 
 struct Shell {
@@ -88,6 +114,7 @@ struct Shell {
     title: Entity<Title>,
     rail: Entity<Rail>,
     strip: Entity<TabStrip>,
+    dock_strip: Entity<TabStrip>,
     panel_head: Entity<PanelHead>,
     /// The body of the panel's 터미널 tab and that of the others.
     panel: Entity<TerminalPanel>,
@@ -124,6 +151,8 @@ impl Shell {
     }
 
     fn new_with(frame: Entity<Frame>, show_menu_bar: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let wide = window.viewport_size().width >= DOCK_WINDOW;
+        frame.update(cx, |frame, cx| frame.set_wide(wide, cx));
         let terminals = frame.read(cx).terminals.clone();
         let code = frame.read(cx).code.clone();
         let updates = frame.read(cx).updates.clone();
@@ -156,16 +185,18 @@ impl Shell {
             cx.subscribe_in(&updates, window, |this, _, event, window, cx| update::on_event(&this.frame, event, window, cx)),
             cx.observe_window_bounds(window, |this, window, cx| {
                 let bounds = window.window_bounds();
-                this.frame.update(cx, |frame, cx| frame.window_moved(bounds, cx));
-                if this.dock != this.wanted_dock(&this.content, window, cx) {
-                    this.refresh(window, cx);
-                }
+                let wide = window.viewport_size().width >= DOCK_WINDOW;
+                this.frame.update(cx, |frame, cx| {
+                    frame.window_moved(bounds, cx);
+                    frame.set_wide(wide, cx);
+                });
             }),
         ];
         let mut this = Self {
             title: cx.new(|cx| Title::new_with(frame.clone(), show_menu_bar, cx)),
             rail: cx.new(|cx| Rail::new(frame.clone(), cx)),
-            strip: cx.new(|cx| TabStrip::new(frame.clone(), cx)),
+            strip: cx.new(|cx| TabStrip::new(frame.clone(), StripKind::Main, cx)),
+            dock_strip: cx.new(|cx| TabStrip::new(frame.clone(), StripKind::Chats, cx)),
             panel_head: cx.new(|cx| PanelHead::new(frame.clone(), cx)),
             panel: cx.new(|cx| TerminalPanel::new(frame.clone(), cx)),
             page: cx.new(|cx| PanelPage::new(frame.clone(), cx)),
@@ -207,20 +238,36 @@ impl Shell {
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dock_had_focus = self.dock_has_focus(window, cx);
+        let content_chat_had_focus = matches!(&self.content, Content::Chat(key) if self.panes.get(key).is_some_and(|p| p.focus_handle(cx).contains_focused(window, cx)));
+        let chat_had_focus = dock_had_focus || content_chat_had_focus;
+        let want_chat_focus = self.frame.update(cx, |frame, _| frame.take_focus_chat());
+        let want_doc_focus = self.frame.read(cx).code.clone().update(cx, |code, _| code.take_focus());
         let frame = self.frame.read(cx);
         let store = frame.store.read(cx);
         let state = &store.state;
         let agent_name = |id: &str| state.agents.iter().find(|a| a.id == id).map_or(id, |a| &a.name).to_owned();
-        let content = if !state.agents.is_empty() && installed_agents(&state.agents).is_empty() {
-            Content::NoAgent
+        let (content, dock) = if !state.agents.is_empty() && installed_agents(&state.agents).is_empty() {
+            (Content::NoAgent, None)
         } else if state.workspace.is_none() {
-            if state.agents.is_empty() { Content::Starting } else { Content::NoFolder { can_import: store.can_import } }
+            let content = if state.agents.is_empty() { Content::Starting } else { Content::NoFolder { can_import: store.can_import } };
+            (content, None)
+        } else if frame.is_split() {
+            let content = frame.code.read(cx).front().cloned().map_or(Content::NoDoc, Content::Doc);
+            let dock = if store.connecting.is_some() {
+                Dock::Connecting
+            } else if let Some(key) = frame.tabs.shown(state) {
+                Dock::Chat(key.to_owned())
+            } else {
+                Dock::NoChat
+            };
+            (content, Some(dock))
         } else if let Some(doc) = frame.code.read(cx).front() {
-            Content::Doc(doc.clone())
+            (Content::Doc(doc.clone()), None)
         } else if let Some(agent) = &store.connecting {
-            Content::Connecting(agent_name(agent).into())
+            (Content::Connecting(agent_name(agent).into()), None)
         } else {
-            frame.tabs.shown(state).map_or(Content::NoChat, |key| Content::Chat(key.to_owned()))
+            let content = frame.tabs.shown(state).map_or(Content::NoChat, |key| Content::Chat(key.to_owned()));
+            (content, None)
         };
         let auth = state.auth_prompt.clone().map(|prompt| {
             let agent = state.agents.iter().find(|a| a.id == prompt.agent_id).cloned();
@@ -233,7 +280,6 @@ impl Shell {
         });
         let store = frame.store.clone();
         let (panel_open, panel_tab, side) = (frame.panel_open, frame.panel_tab, frame.side);
-        let dock = self.wanted_dock(&content, window, cx);
 
         // A conversation that got a new key keeps its pane, and with it the text being typed.
         for old in self.panes.keys().cloned().collect::<Vec<_>>() {
@@ -265,16 +311,17 @@ impl Shell {
             }
         }
         let moved = content != self.content;
+        let entered_split = self.dock.is_none() && dock.is_some();
+        let docked = dock != self.dock;
         if (panel_open, panel_tab) != (self.panel_open, self.panel_tab) {
             if panel_open != self.panel_open {
                 self.resizing = None;
             }
-            // A conversation that opens at the same time keeps the keys.
-            if !moved {
+            if !moved && !want_chat_focus && !want_doc_focus {
                 if panel_open && panel_tab == PanelTab::Terminal {
                     self.focus_panel(window, cx);
                 } else if (!panel_open && panel_tab == PanelTab::Terminal) || self.panel_has_focus(window, cx) {
-                    self.focus_content(window, cx);
+                    self.focus_main(window, cx);
                 }
             }
             (self.panel_open, self.panel_tab) = (panel_open, panel_tab);
@@ -283,15 +330,14 @@ impl Shell {
         if side != self.side {
             self.side = side;
             self.resizing = None;
-            if !moved {
+            if !moved && !want_chat_focus && !want_doc_focus {
                 match side {
                     Some(view) => self.focus_side(view, window, cx),
-                    None => self.focus_content(window, cx),
+                    None => self.focus_main(window, cx),
                 }
             }
             cx.notify();
         }
-        let docked = dock != self.dock;
         if docked {
             self.dock = dock;
             self.resizing = None;
@@ -299,24 +345,57 @@ impl Shell {
         }
         if moved {
             self.content = content;
-            // Typing goes to the conversation or document that was just opened.
-            self.focus_content(window, cx);
             cx.notify();
-        } else if docked && dock_had_focus {
+        }
+        if want_doc_focus && matches!(self.content, Content::Doc(_)) {
+            self.focus_content(window, cx);
+        } else if want_chat_focus {
+            if self.dock.is_some() {
+                self.focus_dock(window, cx);
+            } else {
+                self.focus_content(window, cx);
+            }
+        } else if moved && (!chat_had_focus || self.dock.is_none()) {
+            if entered_split && window.focused(cx).is_some() {
+                // Toggling split mode or widening the window leaves focus where it was.
+            } else if matches!(self.content, Content::NoDoc) && self.dock.is_some() {
+                if window.focused(cx).is_none() {
+                    self.focus_dock(window, cx);
+                }
+            } else {
+                self.focus_content(window, cx);
+            }
+        } else if docked && chat_had_focus {
             self.focus_dock(window, cx);
         }
         self.show_auth(auth, store, window, cx);
     }
 
+    fn focus_main(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.content, Content::NoDoc) && self.dock.is_some() {
+            self.focus_dock(window, cx);
+        } else {
+            self.focus_content(window, cx);
+        }
+    }
+
     fn focus_content(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Content::Doc(_) = &self.content {
             let code = self.code.clone();
-            window.defer(cx, move |window, cx| code.update(cx, |code, cx| code.focus(window, cx)));
+            window.defer(cx, move |window, cx| {
+                if !window.has_active_dialog(cx) {
+                    code.update(cx, |code, cx| code.focus(window, cx));
+                }
+            });
         } else if let Content::Chat(key) = &self.content
             && let Some(pane) = self.panes.get(key)
         {
             let focus = pane.focus_handle(cx);
-            window.defer(cx, move |window, cx| focus.focus(window, cx));
+            window.defer(cx, move |window, cx| {
+                if !window.has_active_dialog(cx) {
+                    focus.focus(window, cx);
+                }
+            });
         }
     }
 
@@ -514,7 +593,7 @@ impl Shell {
             .border_b_1()
             .border_color(t.border)
             .bg(t.sidebar)
-            .text_size(px(12.5))
+            .text_size(text(12.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.text_2)
             .child(match view {
@@ -579,7 +658,7 @@ impl Shell {
         };
         let welcome = |title: &'static str, text: &'static str| {
             middle()
-                .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().text_size(crate::theme::text(24.)).font_weight(FontWeight::SEMIBOLD).child(title))
                 .child(div().text_color(muted).child(text))
         };
         match &self.content {
@@ -626,17 +705,11 @@ impl Shell {
                 None => div().into_any_element(),
             },
             Content::Doc(_) => self.code.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
-            Content::NoChat => middle()
-                .gap(px(12.))
-                .child(div().text_color(muted).child("열린 대화가 없어요."))
-                .child(
-                    Button::new("first-chat")
-                        .primary()
-                        .icon(IconName::Plus)
-                        .label("새 대화")
-                        .on_click(move |_, _, cx| frame.update(cx, |frame, cx| frame.new_chat(None, cx))),
-                )
+            Content::NoDoc => middle()
+                .debug_selector(|| "no-doc".into())
+                .child(div().text_color(muted).child("연 파일이 없어요."))
                 .into_any_element(),
+            Content::NoChat => no_chat_view(frame, cx),
         }
     }
 }
@@ -762,7 +835,7 @@ impl Render for Shell {
             .size_full()
             .bg(t.bg)
             .text_color(t.text)
-            .text_size(px(14.))
+            .text_size(text(14.))
             .child(self.title.clone().cached(part(full, px(38.).into())))
             .child(
                 div()
@@ -840,7 +913,10 @@ pub fn run() {
         exit(1)
     };
     let (backend, writer, prefs) = if demo.is_some() {
-        (None, None, None)
+        let prefs = std::env::var_os(baton_bridge::HOME_ENV)
+            .and_then(|_| Backend::default_dirs().ok())
+            .map(|dirs| dirs.config.join("prefs.json"));
+        (None, None, prefs)
     } else {
         let dirs = Backend::default_dirs().unwrap_or_else(|error| fail(error));
         let writer = Writer::new(dirs.config.join("shell.json"));
@@ -859,6 +935,7 @@ pub fn run() {
         if let Some(path) = prefs {
             Prefs::load(path, cx);
         }
+        theme::apply_font_size(cx);
         let store = cx.new(|cx| match backend {
             Some((backend, events)) => Store::new(backend, events, cx),
             None => shell_demo::store(demo.flatten().as_deref()),
@@ -978,9 +1055,14 @@ mod tests {
             })
         }
 
-        pub(super) fn renders(&self, cx: &mut VisualTestContext) -> [usize; 3] {
+        pub(super) fn renders(&self, cx: &mut VisualTestContext) -> [usize; 4] {
             self.shell.read_with(cx, |shell, cx| {
-                [shell.title.read(cx).renders, shell.rail.read(cx).renders, shell.strip.read(cx).renders]
+                [
+                    shell.title.read(cx).renders,
+                    shell.rail.read(cx).renders,
+                    shell.strip.read(cx).renders,
+                    shell.dock_strip.read(cx).renders,
+                ]
             })
         }
 
@@ -1614,7 +1696,7 @@ mod tests {
             let to = point(from.x, from.y - px(by));
             cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
             cx.run_until_parked();
-            let [title, rail, _] = app.renders(cx);
+            let [title, rail, ..] = app.renders(cx);
             cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
             cx.run_until_parked();
             assert_eq!(app.renders(cx)[..2], [title, rail], "moving redraws only what changes size");
@@ -1978,5 +2060,291 @@ mod tests {
         assert!(forward.right() <= search.left(), "forward {forward:?} overlaps search {search:?}");
         assert!(search.right() <= side.left(), "search {search:?} overlaps side {side:?}");
         assert!(chat.right() <= px(860.), "chat button overflows 860: {chat:?}");
+    }
+
+    #[gpui::test]
+    fn rail_new_chat_button_starts_a_chat_and_stays_visible(cx: &mut TestAppContext) {
+        let api = backend::fake();
+        let (app, _, cx) = open_with_backend(&api, Saved::default(), cx);
+        cx.simulate_resize(size(px(1000.), px(500.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("new-tab").is_none(), "strip '+' was removed");
+        assert!(cx.debug_bounds("new-chat").is_some(), "rail '+' is present with empty list");
+
+        app.click("new-chat", MouseButton::Left, cx);
+        api.opens.borrow()[0].give(backend::opened("1"));
+        cx.run_until_parked();
+        assert_eq!(app.tabs(cx).len(), 1);
+        assert!(cx.debug_bounds("new-tab").is_none());
+        assert!(cx.debug_bounds("new-chat").is_some(), "rail '+' stays present after a chat opens");
+
+        // Long conversation list: the list scrolls while '+' stays visible right below it above settings.
+        let folder = app.folder(cx);
+        for i in 2..=40 {
+            let session = shell_demo::session(&format!("claude:{i}"), &folder, i);
+            app.store.update(cx, |store, _| store.state.sessions.push(session));
+        }
+        app.apply(Action::Busy { key: "claude:1".into(), busy: false }, cx);
+        let chats = cx.debug_bounds("chat-claude:40").expect("first chat row");
+        let add = cx.debug_bounds("new-chat").expect("rail '+' with long list");
+        let gear = cx.debug_bounds("app-menu").expect("settings gear");
+        assert!(add.top() > chats.top(), "add {add:?} below rows starting at {chats:?}");
+        assert!(add.bottom() <= gear.top(), "add {add:?} above gear {gear:?}");
+
+        // Without a folder, the rail '+' is hidden.
+        app.frame.update(cx, |frame, cx| frame.remove_folder(folder, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("new-chat").is_none());
+    }
+
+    #[gpui::test]
+    fn tab_divider_appears_only_when_both_groups_share_the_strip(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("shell-divider", &[("a.rs", "fn a() {}\n")]);
+        let (app, cx) = open(sample_in(&folder), cx);
+        cx.simulate_resize(size(px(1280.), px(800.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("new-tab").is_none());
+        assert!(cx.debug_bounds("tab-divider").is_none(), "only chat tab");
+
+        app.open_file("a.rs", cx);
+        let chat = cx.debug_bounds("tab-codex:2").expect("chat tab");
+        let divider = cx.debug_bounds("tab-divider").expect("divider between groups");
+        let doc = cx.debug_bounds("doc-a.rs").expect("doc tab");
+        assert!(chat.right() < divider.left() && divider.right() < doc.left());
+        assert_eq!((divider.size.width, divider.size.height), (px(1.), px(14.)));
+
+        // Closing the only chat leaves only docs: no divider.
+        app.click("tab-codex:2", MouseButton::Middle, cx);
+        assert!(cx.debug_bounds("tab-divider").is_none(), "only doc tab");
+
+        // Reopening chat and turning split mode on separates the strips: no divider.
+        app.click("chat-codex:2", MouseButton::Left, cx);
+        assert!(cx.debug_bounds("tab-divider").is_some());
+        app.click("toggle-chat-beside", MouseButton::Left, cx);
+        assert!(cx.debug_bounds("tab-divider").is_none(), "split mode has separate strips");
+    }
+
+    fn tab_menu_pick(app: &Opened, selector: &'static str, keys: &str, cx: &mut VisualTestContext) {
+        app.click(selector, MouseButton::Right, cx);
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn single_strip_tab_menu_closes_within_its_own_group(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("shell-tab-menu", &[("a.rs", "fn a() {}\n"), ("b.rs", "fn b() {}\n"), ("c.rs", "fn c() {}\n")]);
+        let (app, cx) = open(sample_in(&folder), cx);
+        cx.simulate_resize(size(px(1400.), px(800.)));
+        cx.run_until_parked();
+        let strip = app.shell.read_with(cx, |shell, _| shell.strip.clone());
+        let ids = |cx: &mut VisualTestContext| strip.read_with(cx, |strip, _| strip.ids());
+        let active = |cx: &mut VisualTestContext| strip.read_with(cx, |strip, _| strip.active());
+        let open_all_chats = |cx: &mut VisualTestContext| {
+            app.click("chat-codex:2", MouseButton::Left, cx);
+            app.click("chat-antigravity:3", MouseButton::Left, cx);
+            app.click("chat-claude:4", MouseButton::Left, cx);
+        };
+        let open_all_docs = |cx: &mut VisualTestContext| {
+            app.open_file("a.rs", cx);
+            app.open_file("b.rs", cx);
+            app.code(cx).update(cx, |code, cx| code.open(Doc::diff("c.rs", false), None, cx));
+            cx.run_until_parked();
+        };
+
+        open_all_chats(cx);
+        open_all_docs(cx);
+        assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4", "doc-a.rs", "doc-b.rs", "diff-c.rs"]);
+        assert_eq!(active(cx), ["diff-c.rs"]);
+
+        // Right-clicking an inactive tab does not activate it.
+        tab_menu_pick(&app, "tab-antigravity:3", "escape", cx);
+        assert_eq!(app.content(cx), Content::Doc(Doc::diff("c.rs", false)));
+        assert_eq!(active(cx), ["diff-c.rs"]);
+        tab_menu_pick(&app, "doc-a.rs", "escape", cx);
+        assert_eq!(app.content(cx), Content::Doc(Doc::diff("c.rs", false)));
+        assert_eq!(active(cx), ["diff-c.rs"]);
+
+        // File tabs: "왼쪽 닫기" is disabled on doc-a.rs even with chats to its left,
+        // so down down down hits "오른쪽 닫기".
+        tab_menu_pick(&app, "doc-a.rs", "down down down enter", cx);
+        assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4", "doc-a.rs"]);
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
+
+        // Reopen docs: test "닫기", "다른 탭 모두 닫기", "왼쪽 닫기", and "모두 닫기".
+        open_all_docs(cx);
+        tab_menu_pick(&app, "doc-b.rs", "down enter", cx);
+        assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4", "doc-a.rs", "diff-c.rs"]);
+        open_all_docs(cx);
+        // "다른 탭 모두 닫기" on doc-a.rs while diff-c.rs is in front keeps and shows doc-a.rs.
+        tab_menu_pick(&app, "doc-a.rs", "down down enter", cx);
+        assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4", "doc-a.rs"]);
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
+        open_all_docs(cx);
+        // "오른쪽 닫기" is disabled on diff-c.rs, so up up hits "왼쪽 닫기".
+        tab_menu_pick(&app, "diff-c.rs", "up up enter", cx);
+        assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4", "diff-c.rs"]);
+        // Single file tab: only "닫기" and "모두 닫기" are enabled, so down down hits "모두 닫기".
+        tab_menu_pick(&app, "diff-c.rs", "down down enter", cx);
+        assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4"]);
+        assert_eq!(app.content(cx), Content::Chat("claude:4".into()));
+
+        // Conversation tabs while files stay open beside them.
+        open_all_docs(cx);
+        // "오른쪽 닫기" is disabled on tab-claude:4 even with docs to its right, so up up hits "왼쪽 닫기".
+        tab_menu_pick(&app, "tab-claude:4", "up up enter", cx);
+        assert_eq!(ids(cx), ["tab-claude:4", "doc-a.rs", "doc-b.rs", "diff-c.rs"]);
+        assert_eq!(app.content(cx), Content::Doc(Doc::diff("c.rs", false)));
+
+        app.click("tab-claude:4", MouseButton::Middle, cx);
+        open_all_chats(cx);
+        assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4", "doc-a.rs", "doc-b.rs", "diff-c.rs"]);
+        app.click("tab-codex:2", MouseButton::Left, cx);
+        // "오른쪽 닫기" on tab-codex:2 keeps all docs.
+        tab_menu_pick(&app, "tab-codex:2", "down down down enter", cx);
+        assert_eq!(ids(cx), ["tab-codex:2", "doc-a.rs", "doc-b.rs", "diff-c.rs"]);
+        assert_eq!(app.content(cx), Content::Chat("codex:2".into()));
+
+        open_all_chats(cx);
+        // "닫기" on middle chat.
+        tab_menu_pick(&app, "tab-antigravity:3", "down enter", cx);
+        assert_eq!(ids(cx), ["tab-codex:2", "tab-claude:4", "doc-a.rs", "doc-b.rs", "diff-c.rs"]);
+        // "다른 탭 모두 닫기" on tab-claude:4 while tab-codex:2 is shown switches active chat to claude:4.
+        tab_menu_pick(&app, "tab-claude:4", "down down enter", cx);
+        assert_eq!(ids(cx), ["tab-claude:4", "doc-a.rs", "doc-b.rs", "diff-c.rs"]);
+        assert_eq!(app.content(cx), Content::Chat("claude:4".into()));
+        // Single chat tab with docs open: down down hits "모두 닫기", leaving docs untouched.
+        tab_menu_pick(&app, "tab-claude:4", "down down enter", cx);
+        assert_eq!(ids(cx), ["doc-a.rs", "doc-b.rs", "diff-c.rs"]);
+        assert!(app.tabs(cx).is_empty());
+        for key in ["codex:2", "antigravity:3", "claude:4"] {
+            assert!(app.store.read_with(cx, |store, _| store.state.session(key).is_some()), "{key} stayed");
+        }
+
+        // Stale identities are safe no-ops.
+        let before = ids(cx);
+        app.frame.update(cx, |frame, cx| frame.close_tabs("missing:1", crate::terminal_panel::Close::All, cx));
+        cx.update(|window, cx| shell_menu::close_docs(&app.frame, &Doc::file("missing.rs"), crate::terminal_panel::Close::All, window, cx));
+        cx.run_until_parked();
+        assert_eq!(ids(cx), before);
+    }
+
+    #[gpui::test]
+    fn batch_closing_chat_tabs_connects_only_the_final_tab(cx: &mut TestAppContext) {
+        let api = backend::fake();
+        let keys: Vec<String> = ["1", "2", "3", "4"].into_iter().map(|id| backend::put(&api, id, serde_json::json!({}))).collect();
+        let saved = Saved {
+            tabs: BTreeMap::from([(api.folder(), keys.clone())]),
+            last_shown: BTreeMap::from([(api.folder(), keys[0].clone())]),
+            ..Saved::default()
+        };
+        let (app, _, cx) = open_with_backend(&api, saved, cx);
+        api.opens.borrow()[0].give(backend::opened("1"));
+        cx.run_until_parked();
+        assert_eq!(app.tabs(cx), keys);
+        assert_eq!(app.content(cx), Content::Chat(keys[0].clone()));
+
+        api.calls.borrow_mut().clear();
+        // Close tabs 1..=3 in one step by choosing "왼쪽 닫기" on tab 4 (up up skips disabled "오른쪽 닫기").
+        tab_menu_pick(&app, "tab-claude:4", "up up enter", cx);
+        assert_eq!(app.tabs(cx), [keys[3].clone()]);
+        assert_eq!(app.content(cx), Content::Chat(keys[3].clone()));
+        assert_eq!(*api.calls.borrow(), ["resume 4"]);
+    }
+
+    #[gpui::test]
+    fn unsaved_files_ask_once_and_respect_cancel_and_agree(cx: &mut TestAppContext) {
+        let folder = TempFolder::new(
+            "shell-tab-unsaved",
+            &[("a.rs", "a\n"), ("b.rs", "b\n"), ("c.rs", "c\n"), ("d.rs", "d\n")],
+        );
+        let (app, cx) = open(sample_in(&folder), cx);
+        cx.simulate_resize(size(px(1400.), px(800.)));
+        cx.run_until_parked();
+        let paths = |cx: &mut VisualTestContext| {
+            app.code(cx).read_with(cx, |code, _| code.docs().iter().map(|o| o.doc.path.clone()).collect::<Vec<_>>())
+        };
+        let settle = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.executor().advance_clock(std::time::Duration::from_secs(1));
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        };
+
+        // Single edited dirty file via context menu "닫기" uses CodeEvent::AskClose.
+        app.open_file("a.rs", cx);
+        cx.simulate_input("x");
+        cx.run_until_parked();
+        assert!(app.code(cx).read_with(cx, |code, _| code.docs()[0].dirty));
+        tab_menu_pick(&app, "doc-a.rs", "down enter", cx);
+        assert!(cx.debug_bounds("close-cancel").is_some() && cx.debug_bounds("close-discard").is_some());
+        app.click("close-cancel", MouseButton::Left, cx);
+        settle(cx);
+        assert_eq!(paths(cx), ["a.rs"]);
+        tab_menu_pick(&app, "doc-a.rs", "down enter", cx);
+        app.click("close-discard", MouseButton::Left, cx);
+        settle(cx);
+        assert!(paths(cx).is_empty());
+
+        // Several files: [dirty_a, clean_b, dirty_c, clean_d], front = dirty_a, "왼쪽 닫기" on clean_d.
+        for name in ["a.rs", "b.rs", "c.rs", "d.rs"] {
+            app.open_file(name, cx);
+        }
+        app.code(cx).update(cx, |code, cx| {
+            code.set_dirty(folder.path(), &Doc::file("a.rs"), true, cx);
+            code.set_dirty(folder.path(), &Doc::file("c.rs"), true, cx);
+        });
+        app.click("doc-a.rs", MouseButton::Left, cx);
+        tab_menu_pick(&app, "doc-d.rs", "up up enter", cx);
+        // Clean b.rs closes immediately; dirty a.rs and c.rs wait on one dialog.
+        assert_eq!(paths(cx), ["a.rs", "c.rs", "d.rs"]);
+        assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(app.frame.read_with(cx, |frame, _| frame.asking));
+
+        // Second request while asking does nothing.
+        cx.update(|window, cx| shell_menu::close_docs(&app.frame, &Doc::file("d.rs"), crate::terminal_panel::Close::All, window, cx));
+        cx.run_until_parked();
+        assert_eq!(paths(cx), ["a.rs", "c.rs", "d.rs"]);
+
+        // Cancelling keeps all unsaved files and clears asking.
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        assert!(!app.frame.read_with(cx, |frame, _| frame.asking));
+        assert_eq!(paths(cx), ["a.rs", "c.rs", "d.rs"]);
+
+        // Repeating and agreeing closes both dirty files in one step and shows d.rs.
+        tab_menu_pick(&app, "doc-d.rs", "up up enter", cx);
+        assert!(app.frame.read_with(cx, |frame, _| frame.asking));
+        cx.simulate_keystrokes("tab");
+        crate::dialog_keys::press_enter(cx);
+        settle(cx);
+        assert!(!app.frame.read_with(cx, |frame, _| frame.asking));
+        assert_eq!(paths(cx), ["d.rs"]);
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("d.rs")));
+
+        // [dirty_a, clean_b] + "모두 닫기" closes clean_b at once and asks once for dirty_a.
+        app.open_file("a.rs", cx);
+        app.open_file("b.rs", cx);
+        app.code(cx).update(cx, |code, cx| {
+            code.close_now(folder.path(), &Doc::file("d.rs"), cx);
+            code.set_dirty(folder.path(), &Doc::file("a.rs"), true, cx);
+        });
+        cx.run_until_parked();
+        tab_menu_pick(&app, "doc-b.rs", "up enter", cx);
+        assert_eq!(paths(cx), ["a.rs"]);
+        assert!(app.frame.read_with(cx, |frame, _| frame.asking));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(!app.frame.read_with(cx, |frame, _| frame.asking));
+        assert_eq!(paths(cx), ["a.rs"]);
+        app.open_file("b.rs", cx);
+        tab_menu_pick(&app, "doc-b.rs", "up enter", cx);
+        assert!(app.frame.read_with(cx, |frame, _| frame.asking));
+        assert_eq!(paths(cx), ["a.rs"]);
+        cx.simulate_keystrokes("tab");
+        crate::dialog_keys::press_enter(cx);
+        settle(cx);
+        assert!(!app.frame.read_with(cx, |frame, _| frame.asking));
+        assert!(paths(cx).is_empty());
     }
 }

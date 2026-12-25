@@ -13,7 +13,7 @@ use crate::{
     chat_banners::{banner, banner_button, banner_row, banner_text, should_redraw},
     shell_menu::Trigger,
     store::{Store, StoreEvent},
-    theme::tokens,
+    theme::{text, tokens},
 };
 
 /// How long the note stays after 만들기.
@@ -306,7 +306,7 @@ impl FolderBanners {
             banners.push(frame.child(banner_text(title, found, cx)).child(actions));
         }
         if let Some(result) = result {
-            let text = v_flex().flex_1().min_w_0().text_size(px(12.)).text_color(tokens(cx).muted).child(result);
+            let text = v_flex().flex_1().min_w_0().text_size(text(12.)).text_color(tokens(cx).muted).child(result);
             let close = banner_button("move-result-close")
                 .debug_selector(|| "folder-move-result-close".into())
                 .label("닫기")
@@ -323,7 +323,7 @@ impl FolderBanners {
         let agent_mode = self.agent_mode(cx);
         let guide = self.folders.read(cx).guides.get(&folder)?;
         if guide.note.is_some() {
-            let text = div().text_size(px(12.)).text_color(tokens(cx).muted);
+            let text = div().text_size(text(12.)).text_color(tokens(cx).muted);
             let text = text.child("다음에 총괄에게 보내는 메시지와 함께 만들어요");
             return Some(banner(cx).debug_selector(|| "guide-note".into()).child(text));
         }

@@ -151,7 +151,7 @@ fn all(frame: &Frame, cx: &App) -> Vec<Command> {
         Command::new("import.open", "설정", "기존 Baton에서 가져오기…", import_dialog::open)
             .words("import chats accounts teams 대화 계정 팀"),
         on_frame("tab.chat", "탭", "대화 탭으로 이동", Frame::show_chat).words("chat tab").when(has_folder),
-        on_frame("tab.code", "탭", "코드 탭으로 이동", |frame, cx| frame.code.update(cx, |code, cx| code.show_doc(cx)))
+        on_frame("tab.code", "탭", "코드 탭으로 이동", |frame, cx| frame.code.update(cx, |code, cx| code.focus_doc(cx)))
             .words("code editor tab")
             .when(|frame, cx| !frame.code.read(cx).docs().is_empty()),
         on_frame("tab.terminal", "탭", "터미널 탭으로 이동", |frame, cx| frame.open_panel(PanelTab::Terminal, cx))

@@ -17,7 +17,7 @@ use gpui_component::{
 use crate::{
     shell_menu::{Trigger, tip},
     store::{Store, StoreEvent},
-    theme::tokens,
+    theme::{text, tokens},
 };
 
 const MAX_OTHER_WORK_CHIPS: usize = 3;
@@ -543,7 +543,7 @@ pub(crate) fn banner(cx: &App) -> Div {
 }
 
 pub(crate) fn banner_text(title: impl Into<SharedString>, text: impl Into<SharedString>, cx: &App) -> Div {
-    let small = div().text_size(px(12.)).text_color(tokens(cx).muted).child(text.into());
+    let small = div().text_size(crate::theme::text(12.)).text_color(tokens(cx).muted).child(text.into());
     v_flex().flex_1().min_w_0().child(div().font_weight(FontWeight::BOLD).child(title.into())).child(small)
 }
 
@@ -554,7 +554,7 @@ pub(crate) fn banner_row(banner: Div) -> Div {
 
 /// `.btn`
 pub(crate) fn banner_button(id: impl Into<ElementId>) -> Button {
-    Button::new(id).h(px(36.)).px(px(14.)).rounded(px(9.)).text_size(px(14.))
+    Button::new(id).h(px(36.)).px(px(14.)).rounded(px(9.)).text_size(text(14.))
 }
 
 impl Render for ChatBanners {
@@ -635,7 +635,7 @@ impl Render for OtherWork {
                 .rounded(px(8.))
                 .border_1()
                 .border_color(t.border)
-                .text_size(px(11.))
+                .text_size(text(11.))
                 .hover(|d| d.bg(t.surface))
                 .tooltip(tip(label.clone()))
                 .child(label)
@@ -673,7 +673,7 @@ impl Render for OtherWork {
             .border_1()
             .border_color(t.border)
             .bg(t.surface_2)
-            .text_size(px(12.))
+            .text_size(text(12.))
             .line_height(relative(1.45))
             .text_color(t.text_2)
             .child(Icon::new(IconName::TriangleAlert).size(px(14.)).flex_none().mt(px(2.)).text_color(t.warn))

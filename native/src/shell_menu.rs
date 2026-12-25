@@ -14,6 +14,7 @@ use gpui_kit_assets::{Assets, IconName, icon_assets};
 
 use crate::{
     about::OpenAbout,
+    code::Doc,
     dialog_keys,
     import_dialog::{self, OpenImport},
     quick_open,
@@ -21,6 +22,7 @@ use crate::{
     settings::{self, OpenSettings, SettingsTab},
     shell_frame::{Frame, PanelTab, SideView},
     shell_tabs::{base_name, home, parent_key, waiting_keys},
+    terminal_panel::Close,
     theme::tokens,
 };
 
@@ -165,7 +167,7 @@ pub fn install_with(frame: &Entity<Frame>, in_window_menu_bar: bool, cx: &mut Ap
     on::<NewChat>(frame, cx, |frame, cx| frame.new_chat(None, cx));
     on::<OpenFolder>(frame, cx, Frame::pick_folder);
     on::<ClearRecentFolders>(frame, cx, Frame::clear_recent_folders);
-    on::<CloseTab>(frame, cx, Frame::close_shown);
+    on::<CloseTab>(frame, cx, |frame, cx| frame.close_shown(false, cx));
     on::<GoBack>(frame, cx, |frame, cx| frame.step(true, cx));
     on::<TogglePanel>(frame, cx, Frame::toggle_panel);
     on::<GoForward>(frame, cx, |frame, cx| frame.step(false, cx));
@@ -360,9 +362,7 @@ fn unsaved(frame: &Entity<Frame>, folder: Option<&str>, cx: &App) -> Vec<String>
     lost.map(|(_, open)| base_name(&open.doc.path).to_owned()).collect()
 }
 
-/// What closing would lose, if anything.
-pub fn unsaved_note(frame: &Entity<Frame>, folder: Option<&str>, cx: &App) -> Option<String> {
-    let names = unsaved(frame, folder, cx);
+fn unsaved_message(names: &[String]) -> Option<String> {
     let more = names.len().saturating_sub(3);
     let mut note = names[..names.len() - more].join(", ");
     if more > 0 {
@@ -371,16 +371,20 @@ pub fn unsaved_note(frame: &Entity<Frame>, folder: Option<&str>, cx: &App) -> Op
     (!names.is_empty()).then(|| note + " 파일에서 고친 내용이 사라져요.")
 }
 
-/// Whether nothing unsaved would be lost, in one folder or in all. Otherwise asks, and runs `then`
-/// if the user agrees.
-pub fn may_discard(
+/// What closing would lose, if anything.
+pub fn unsaved_note(frame: &Entity<Frame>, folder: Option<&str>, cx: &App) -> Option<String> {
+    unsaved_message(&unsaved(frame, folder, cx))
+}
+
+/// Asks before discarding `names`, unless none are unsaved or another dialog is already open.
+pub fn confirm_discard(
     frame: &Entity<Frame>,
-    folder: Option<&str>,
+    names: &[String],
     window: &mut Window,
     cx: &mut App,
     then: impl Fn(&mut App) + 'static,
 ) -> bool {
-    let Some(message) = unsaved_note(frame, folder, cx) else { return true };
+    let Some(message) = unsaved_message(names) else { return true };
     if frame.read(cx).asking {
         return false;
     }
@@ -405,6 +409,54 @@ pub fn may_discard(
         });
     });
     false
+}
+
+/// Whether nothing unsaved would be lost, in one folder or in all. Otherwise asks, and runs `then`
+/// if the user agrees.
+pub fn may_discard(
+    frame: &Entity<Frame>,
+    folder: Option<&str>,
+    window: &mut Window,
+    cx: &mut App,
+    then: impl Fn(&mut App) + 'static,
+) -> bool {
+    confirm_discard(frame, &unsaved(frame, folder, cx), window, cx, then)
+}
+
+/// Closes the documents `what` selects around `doc`. One dirty file uses `CodeEvent::AskClose`;
+/// several close the clean ones at once and ask once for the unsaved ones.
+pub fn close_docs(frame: &Entity<Frame>, doc: &Doc, what: Close, window: &mut Window, cx: &mut App) {
+    let code = frame.read(cx).code.clone();
+    let Some((folder, targets)) = code.read(cx).closing_docs(doc, what) else { return };
+    if targets.is_empty() {
+        return;
+    }
+    if targets.len() == 1 {
+        if targets[0].dirty && frame.read(cx).asking {
+            return;
+        }
+        let target = targets[0].doc.clone();
+        code.update(cx, |code, cx| code.close(&target, cx));
+        return;
+    }
+    let (mut clean, mut dirty) = (Vec::new(), Vec::new());
+    for open in targets {
+        if open.dirty { dirty.push(open.doc) } else { clean.push(open.doc) }
+    }
+    if !dirty.is_empty() && frame.read(cx).asking {
+        return;
+    }
+    let prefer = (!matches!(what, Close::One | Close::All)).then(|| doc.clone());
+    if !clean.is_empty() {
+        code.update(cx, |code, cx| code.close_now_many(&folder, &clean, prefer.as_ref(), cx));
+    }
+    if dirty.is_empty() {
+        return;
+    }
+    let names: Vec<String> = dirty.iter().map(|doc| base_name(&doc.path).to_owned()).collect();
+    confirm_discard(frame, &names, window, cx, move |cx| {
+        code.update(cx, |code, cx| code.close_now_many(&folder, &dirty, prefer.as_ref(), cx));
+    });
 }
 
 /// Asks before deleting a conversation.
@@ -545,6 +597,22 @@ mod tests {
     use super::*;
     use crate::shell_demo::sample;
     use std::prelude::v1::test;
+
+    #[test]
+    fn unsaved_message_summarises_names() {
+        let names = |list: &[&str]| list.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(unsaved_message(&names(&[])), None);
+        assert_eq!(unsaved_message(&names(&["a.rs"])).as_deref(), Some("a.rs 파일에서 고친 내용이 사라져요."));
+        assert_eq!(unsaved_message(&names(&["a.rs", "b.rs"])).as_deref(), Some("a.rs, b.rs 파일에서 고친 내용이 사라져요."));
+        assert_eq!(
+            unsaved_message(&names(&["a.rs", "b.rs", "c.rs"])).as_deref(),
+            Some("a.rs, b.rs, c.rs 파일에서 고친 내용이 사라져요.")
+        );
+        assert_eq!(
+            unsaved_message(&names(&["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"])).as_deref(),
+            Some("a.rs, b.rs, c.rs 외 2개 파일에서 고친 내용이 사라져요.")
+        );
+    }
 
     #[test]
     fn folders_with_the_same_name_show_their_parent() {

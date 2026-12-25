@@ -10,7 +10,7 @@ use crate::{
     shell_menu::{Trigger, back_label, forward_label, icon_button, panel_label, quick_open_label, side_toggle_label},
     shell_menus::MenuBar,
     shell_tabs::base_name,
-    theme::tokens,
+    theme::{text, tokens},
 };
 
 const HEIGHT: Pixels = px(38.);
@@ -142,7 +142,7 @@ impl Render for Title {
             .border_color(t.border)
             .rounded(px(8.))
             .bg(t.surface_2)
-            .text_size(px(12.5))
+            .text_size(text(12.5))
             .text_color(t.text_2)
             .cursor_pointer()
             .named(if self.shown.folder.is_some() { quick_open_label() } else { "폴더 열기" });

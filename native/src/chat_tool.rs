@@ -13,7 +13,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use crate::{chat_pane::OpenDiff, code::Doc, shell_menu::tip, theme::tokens};
+use crate::{chat_pane::OpenDiff, code::Doc, shell_menu::tip, theme::{text, tokens}};
 
 /// `(lines, bytes)` shown at first and after each "더 보기". One row isn't virtualised, so there is an end.
 const LIMITS: [(usize, usize); 3] = [(60, 6_000), (600, 60_000), (2_000, 200_000)];
@@ -224,7 +224,7 @@ pub fn tool_row<V: ToolHost>(
             "pending" => t.warn,
             _ => t.muted,
         };
-        div().flex_none().text_size(px(12.)).text_color(color).child(status_label(status).to_owned()).into_any_element()
+        div().flex_none().text_size(text(12.)).text_color(color).child(status_label(status).to_owned()).into_any_element()
     };
     let head = h_flex()
         .id(("step", ix))
@@ -235,7 +235,7 @@ pub fn tool_row<V: ToolHost>(
         .py(px(2.))
         .text_color(t.muted)
         .child(Icon::new(tool_icon(tool_kind, title)).size(px(15.)).flex_none())
-        .child(div().flex_1().min_w_0().truncate().font_family(mono).text_size(px(13.)).child(first_line(title)))
+        .child(div().flex_1().min_w_0().truncate().font_family(mono).text_size(text(13.)).child(first_line(title)))
         .child(status_el);
     if !has_details(item) {
         return head.into_any_element();
@@ -268,7 +268,7 @@ fn render_details<V: ToolHost>(row: usize, ix: usize, level: usize, shown: &Deta
                 Some(rel) => div()
                     .id(("tool-loc", id_base))
                     .font_family(mono.clone())
-                    .text_size(px(12.))
+                    .text_size(text(12.))
                     .text_color(t.muted)
                     .cursor_pointer()
                     .hover(|s| s.text_color(t.accent).underline())
@@ -278,7 +278,7 @@ fn render_details<V: ToolHost>(row: usize, ix: usize, level: usize, shown: &Deta
                     .into_any_element(),
                 None => div()
                     .font_family(mono.clone())
-                    .text_size(px(12.))
+                    .text_size(text(12.))
                     .text_color(t.muted)
                     .child(loc.label.clone())
                     .into_any_element(),
@@ -291,7 +291,7 @@ fn render_details<V: ToolHost>(row: usize, ix: usize, level: usize, shown: &Deta
                     .border_1()
                     .border_color(t.border)
                     .rounded(px(4.))
-                    .text_size(px(11.))
+                    .text_size(text(11.))
                     .text_color(t.muted)
                     .cursor_pointer()
                     .hover(|s| s.text_color(t.accent).border_color(t.accent))
@@ -307,11 +307,11 @@ fn render_details<V: ToolHost>(row: usize, ix: usize, level: usize, shown: &Deta
     while i < shown.blocks.len() {
         match &shown.blocks[i] {
             Block::Path(path) => {
-                body = body.child(div().mt(px(4.)).font_family(mono.clone()).text_size(px(12.)).text_color(t.muted).child(path.clone()));
+                body = body.child(div().mt(px(4.)).font_family(mono.clone()).text_size(text(12.)).text_color(t.muted).child(path.clone()));
                 i += 1;
             }
             Block::Note(note) => {
-                body = body.child(div().text_size(px(12.)).text_color(t.muted).child(note.clone()));
+                body = body.child(div().text_size(text(12.)).text_color(t.muted).child(note.clone()));
                 i += 1;
             }
             Block::Text(text) => {
@@ -326,7 +326,7 @@ fn render_details<V: ToolHost>(row: usize, ix: usize, level: usize, shown: &Deta
                         .border_color(t.border)
                         .bg(t.code_bg)
                         .font_family(mono.clone())
-                        .text_size(px(12.5))
+                        .text_size(crate::theme::text(12.5))
                         .line_height(relative(1.55))
                         .text_color(t.muted)
                         .child(text.clone()),
@@ -344,7 +344,7 @@ fn render_details<V: ToolHost>(row: usize, ix: usize, level: usize, shown: &Deta
                     .border_color(t.border)
                     .bg(t.code_bg)
                     .font_family(mono.clone())
-                    .text_size(px(12.5))
+                    .text_size(text(12.5))
                     .line_height(relative(1.55))
                     .text_color(t.muted);
                 while let Some(Block::Lines(mark, text)) = shown.blocks.get(i) {
@@ -364,7 +364,7 @@ fn render_details<V: ToolHost>(row: usize, ix: usize, level: usize, shown: &Deta
 
     match (shown.cut, is_last_level(level)) {
         (false, _) => body,
-        (true, true) => body.child(div().pt_1().text_size(px(12.)).text_color(t.muted).child("너무 길어서 여기까지만 보여 줘요")),
+        (true, true) => body.child(div().pt_1().text_size(text(12.)).text_color(t.muted).child("너무 길어서 여기까지만 보여 줘요")),
         (true, false) => body.child(
             h_flex().pt_1().child(
                 Button::new(("more", ix))

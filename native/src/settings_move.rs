@@ -18,7 +18,7 @@ use crate::{
     shell_frame::Frame,
     shell_menu::tip,
     store_api::Reply,
-    theme::{Tokens, tokens},
+    theme::{Tokens, text, tokens},
 };
 
 /// What the panel needs from the backend; faked in its tests.
@@ -288,7 +288,7 @@ impl MovePanel {
             .flex_col()
             .items_start()
             .gap(px(8.))
-            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(tokens(cx).muted).child("기존 Baton에서 가져오기"))
+            .child(div().text_size(text(13.)).font_weight(FontWeight::MEDIUM).text_color(tokens(cx).muted).child("기존 Baton에서 가져오기"))
             .child(settings::note("기존 Baton 앱의 대화, 계정, 팀을 이 앱으로 복사해 올 수 있어요.", cx))
             .child(
                 Button::new("move-open-import")
@@ -312,7 +312,7 @@ impl MovePanel {
             .bg(t.surface_2);
         let busy = self.is_busy();
         let error = self.apply_error.clone().map(|msg| {
-            div().debug_selector(|| "move-error".into()).text_size(px(12.5)).text_color(t.danger).child(msg)
+            div().debug_selector(|| "move-error".into()).text_size(text(12.5)).text_color(t.danger).child(msg)
         });
         match pending {
             PendingMove::Orphan { old_path, new_path, claude_sessions, candidate } => {
@@ -324,7 +324,7 @@ impl MovePanel {
                     None => format!("Claude 기록 {claude_sessions}개"),
                 };
                 let (old_for_apply, new_for_apply) = (old_path.clone(), new_path.clone());
-                card.child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(format!("‘{old_path}’ → ‘{new_path}’")))
+                card.child(div().text_size(text(13.)).font_weight(FontWeight::MEDIUM).child(format!("‘{old_path}’ → ‘{new_path}’")))
                     .child(settings::note(detail, cx))
                     .child(settings::note("옮기기 전에 백업을 만들어 둬요.", cx))
                     .children(error)
@@ -365,7 +365,7 @@ impl MovePanel {
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
-                    .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).truncate().child(format!("검사한 폴더: {new_path}")))
+                    .child(div().text_size(text(13.)).font_weight(FontWeight::MEDIUM).truncate().child(format!("검사한 폴더: {new_path}")))
                     .child(
                         Button::new("move-cancel")
                             .debug_selector(|| "move-cancel".into())
@@ -432,7 +432,7 @@ impl Render for MovePanel {
             .gap(px(8.))
             .when(self.can_import, |d| d.mt(px(18.)))
             .mb(px(8.))
-            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child("대화 이전하기"))
+            .child(div().text_size(text(13.)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child("대화 이전하기"))
             .child(
                 Button::new("move-scan-folder")
                     .debug_selector(|| "move-scan-folder".into())
@@ -451,7 +451,7 @@ impl Render for MovePanel {
                 .items_center()
                 .gap(px(8.))
                 .py(px(6.))
-                .text_size(px(12.5))
+                .text_size(text(12.5))
                 .text_color(t.muted)
                 .child(Spinner::new().small())
                 .child("기록을 찾는 중이에요…")
@@ -510,11 +510,11 @@ impl Render for MovePanel {
                 cx,
             ))
             .children(self.load_error.clone().map(|msg| settings::note(msg, cx)))
-            .children(self.error.clone().map(|msg| div().text_size(px(12.5)).text_color(t.danger).child(msg)))
+            .children(self.error.clone().map(|msg| div().text_size(text(12.5)).text_color(t.danger).child(msg)))
             .children(self.last_summary.clone().map(|msg| {
                 div()
                     .debug_selector(|| "move-summary".into())
-                    .text_size(px(12.5))
+                    .text_size(text(12.5))
                     .text_color(t.text_2)
                     .child(msg)
             }))

@@ -19,7 +19,7 @@ use crate::{
     shell_menu::{Trigger, tip},
     store::{Store, StoreEvent},
     team_picker::mode_switch,
-    theme::{Tokens, tokens},
+    theme::{Tokens, text, tokens},
 };
 
 /// The width of the text column with the space beside it, and that space; less in a narrow window.
@@ -405,7 +405,7 @@ impl Composer {
                     .flex_none()
                     .items_center()
                     .gap(px(2.))
-                    .text_size(px(11.5))
+                    .text_size(crate::theme::text(11.5))
                     .text_color(t.muted)
                     .tooltip(tip(names.clone()))
                     .child(icon(IconName::Paperclip, 11.))
@@ -436,7 +436,7 @@ impl Composer {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(13.))
+                        .text_size(crate::theme::text(13.))
                         .text_color(t.text_2)
                         .tooltip(tip(full))
                         .child(if text.is_empty() { names } else { text }),
@@ -449,7 +449,7 @@ impl Composer {
                         .py(px(1.))
                         .rounded(px(10.))
                         .bg(t.surface_2)
-                        .text_size(px(11.))
+                        .text_size(crate::theme::text(11.))
                         .line_height(relative(1.5))
                         .text_color(t.muted)
                         .child("대기 중"),
@@ -473,7 +473,7 @@ impl Composer {
             .border_color(t.border)
             .bg(t.surface_2)
             .line_height(relative(1.4))
-            .child(div().px(px(2.)).pb(px(2.)).text_size(px(12.)).text_color(t.muted).child(title))
+            .child(div().px(px(2.)).pb(px(2.)).text_size(text(12.)).text_color(t.muted).child(title))
             .children(session.queued.iter().enumerate().map(row))
     }
 
@@ -539,7 +539,7 @@ impl Composer {
             .border_1()
             .border_color(t.border)
             .bg(t.surface_2)
-            .text_size(px(12.5))
+            .text_size(text(12.5))
             .text_color(t.text_2)
             .child(icon(kind, 13.))
             .child(div().min_w_0().truncate().child(a.name.clone()))
@@ -583,7 +583,7 @@ impl Composer {
         let selected = self.command.min(commands.len().checked_sub(1)?);
         let rows = commands.into_iter().enumerate().map(|(i, command)| {
             let name = command.name.clone();
-            let small = |text: String| div().text_size(px(12.5)).text_color(t.muted).child(text);
+            let small = |text: String| div().text_size(crate::theme::text(12.5)).text_color(t.muted).child(text);
             div()
                 .id(("command", i))
                 .debug_selector(move || format!("command-{i}"))
@@ -594,8 +594,8 @@ impl Composer {
                 .py(px(7.))
                 .rounded(px(8.))
                 .when(i == selected, |d| d.bg(t.hover))
-                .child(div().flex_none().font_family(crate::theme::MONO_FONT).text_size(px(13.)).child(format!("/{name}")))
-                .children(command.hint.map(|hint| small(hint).flex_none().text_size(px(12.)).text_color(t.accent)))
+                .child(div().flex_none().font_family(crate::theme::MONO_FONT).text_size(text(13.)).child(format!("/{name}")))
+                .children(command.hint.map(|hint| small(hint).flex_none().text_size(text(12.)).text_color(t.accent)))
                 .child(small(command.description).flex_1().min_w_0().truncate())
                 .on_hover(cx.listener(move |this, over, _, cx| {
                     if *over && this.command != i {
@@ -640,15 +640,15 @@ impl Composer {
         let text = Textarea::new(&self.input)
             .appearance(false)
             .bordered(false)
-            .text_size(px(15.))
-            .line_height(px(LINE))
+            .text_size(text(15.))
+            .line_height(text(LINE))
             .on_paste(move |item, _, cx| this.update(cx, |this, cx| this.paste(item, cx)).unwrap_or(false));
         // The field itself has 10 and 8 px of the 12 and 9.
         let text = div().flex_1().min_w_0().px(px(2.)).py(px(1.)).child(text);
         let row = div().flex().items_end().child(add).child(text).child(div().w(px(8.))).child(self.render_buttons(session, cx));
 
         let files = self.attachments.iter().enumerate().map(|(n, a)| self.render_attachment(n, a, cx));
-        let error = self.attach_error.clone().map(|text| div().text_size(px(12.)).text_color(t.danger).child(text));
+        let error = self.attach_error.clone().map(|text| div().text_size(crate::theme::text(12.)).text_color(t.danger).child(text));
         let shown = !self.attachments.is_empty() || error.is_some();
         let list = div().flex().flex_wrap().items_end().gap(px(6.)).pt(px(8.)).pr(px(4.)).pl(px(6.)).mb(px(8.));
         let shadow = BoxShadow {
@@ -716,7 +716,7 @@ impl Render for Composer {
             .mx_auto()
             .px(px(side))
             .pb(px(if self.docked { 10. } else { 12. }))
-            .text_size(px(14.))
+            .text_size(text(14.))
             .line_height(relative(1.6))
             .children(mode_switch(&self.store, &self.key, cx))
             .child(self.other_work.clone())

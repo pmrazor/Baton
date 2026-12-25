@@ -12,7 +12,7 @@ use baton_model::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme as _, ElementExt as _, Icon, Sizable as _,
+    ActiveTheme as _, ElementExt as _, Icon, Sizable as _, Theme,
     clipboard::Clipboard,
     h_flex,
     input::Escape,
@@ -35,7 +35,7 @@ use crate::{
     pending::PendingCards,
     store::{Store, StoreEvent},
     task_card::{CardEvent, TaskCard},
-    theme::tokens,
+    theme::{self, text, tokens},
 };
 
 /// Width of the text column, matching Pro mode's `820px - 2 * 28px` padding.
@@ -160,7 +160,8 @@ pub struct ChatPane {
     running_head: Option<Entity<RunningHead>>,
     /// The item the search went to, while it is highlighted.
     flash: Option<(usize, Task<()>)>,
-    _subscriptions: [Subscription; 2],
+    font_sizes: (Pixels, Pixels),
+    _subscriptions: [Subscription; 3],
 }
 
 impl ChatPane {
@@ -184,6 +185,14 @@ impl ChatPane {
                 this.update_pending(cx);
             }
             cx.notify();
+        });
+        let fonts = cx.observe_global::<Theme>(|this, cx| {
+            let now = (cx.theme().font_size, cx.theme().mono_font_size);
+            if now != this.font_sizes {
+                this.font_sizes = now;
+                this.scroller.update(cx, |scroller, cx| scroller.remeasure(cx));
+                cx.notify();
+            }
         });
         let pending = cx.new(|cx| PendingCards::new(store.clone(), key.clone(), window, cx));
         let pending_sub = Self::observe_pending(&pending, cx);
@@ -215,7 +224,8 @@ impl ChatPane {
             escape_composing: false,
             running_head: None,
             flash: None,
-            _subscriptions: [sent, changed],
+            font_sizes: (cx.theme().font_size, cx.theme().mono_font_size),
+            _subscriptions: [sent, changed, fonts],
         };
         this.update_items(ItemChange::None, cx);
         this.update_pending(cx);
@@ -646,7 +656,7 @@ impl ChatPane {
                     let live = self.is_running(t) && self.turns[t].answer.is_none() && self.turns[t].process.last() == Some(&ix);
                     let cwd = session.cwd.clone();
                     let step = match text {
-                        Some(text) => markdown(TextView::new(&text), px(13.5), cx).text_color(t_tok.text_2).into_any_element(),
+                        Some(text) => markdown(&text, 13.5, cx).text_color(t_tok.text_2).into_any_element(),
                         None => self.render_step(row_ix, ix, item, live, &cwd, cx),
                     };
                     let prev_is_step = row_ix > 0 && matches!(self.rows.get(row_ix - 1), Some(Row::Step(pt, _)) if *pt == t);
@@ -665,7 +675,7 @@ impl ChatPane {
                 Row::Tasks(t) => self.cards.get(&self.turns[t].key).map(|(card, _)| card.clone().into_any_element()),
                 Row::Answer(t) => text.map(|text| self.render_answer(t, &text, cx)),
                 Row::Notice(_, ix) => session.items.get(ix).map(|item| self.render_notice(ix, item, cx)),
-                Row::Typing(_) => Some(div().text_size(px(13.)).text_color(t_tok.muted).child("응답 중…").into_any_element()),
+                Row::Typing(_) => Some(div().text_size(crate::theme::text(13.)).text_color(t_tok.muted).child("응답 중…").into_any_element()),
                 Row::Pending => Some(self.pending.clone().into_any_element()),
             }
         };
@@ -727,7 +737,7 @@ impl ChatPane {
                 .border_color(t.border)
                 .rounded(px(8.))
                 .bg(t.surface_2)
-                .text_size(px(12.5))
+                .text_size(text(12.5))
                 .text_color(t.text_2)
                 .child(Icon::new(icon).size(px(13.)).flex_none())
                 .child(div().min_w_0().truncate().child(a.name.clone()))
@@ -746,13 +756,13 @@ impl ChatPane {
                         .items_center()
                         .gap(px(6.))
                         .mb(px(4.))
-                        .text_size(px(12.5))
+                        .text_size(text(12.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(t.brand)
                         .child(Icon::new(IconName::Workflow).size(px(14.)))
                         .child(label.clone()),
                 )
-                .children(brief_text.map(|md| markdown(TextView::new(&md), px(14.5), cx)))
+                .children(brief_text.map(|md| markdown(&md, 14.5, cx)))
                 .when(!attachments.is_empty(), |d| {
                     d.child(h_flex().flex_wrap().justify_start().gap(px(6.)).mt(px(8.)).children(attachments.iter().map(file)))
                 })
@@ -765,7 +775,7 @@ impl ChatPane {
                     .py(px(10.))
                     .rounded(px(20.))
                     .bg(t.surface_2)
-                    .text_size(px(15.))
+                    .text_size(crate::theme::text(15.))
                     .line_height(relative(1.6))
                     .text_color(t.text)
                     .child(text.clone());
@@ -774,7 +784,7 @@ impl ChatPane {
                     .items_end()
                     .gap(px(4.))
                     .group(group.clone())
-                    .children(tag.as_ref().map(|tag| div().text_size(px(12.)).text_color(t.muted).child(tag.clone())))
+                    .children(tag.as_ref().map(|tag| div().text_size(crate::theme::text(12.)).text_color(t.muted).child(tag.clone())))
                     .when(!text.is_empty(), |d| d.child(bubble))
                     .when(!attachments.is_empty(), |d| {
                         d.child(h_flex().flex_wrap().justify_end().gap(px(6.)).children(attachments.iter().map(file)))
@@ -821,7 +831,7 @@ impl ChatPane {
             .flex_none()
             .items_center()
             .gap(px(6.))
-            .text_size(px(12.5))
+            .text_size(text(12.5))
             .text_color(if failed { t.danger } else { t.muted })
             .child(if running {
                 Spinner::new().xsmall().color(t.accent.into()).into_any_element()
@@ -861,7 +871,7 @@ impl ChatPane {
                         .border_color(t.border)
                         .bg(t.surface_2)
                         .text_color(t.text_2)
-                        .child(markdown(TextView::new(&md), px(13.5), cx))
+                        .child(markdown(&md, 13.5, cx))
                 }))
             })
             .into_any_element()
@@ -880,7 +890,7 @@ impl ChatPane {
             .items_center()
             .gap(px(8.))
             .py(px(3.))
-            .text_size(px(14.))
+            .text_size(text(14.))
             .text_color(t.muted)
             .hover(|s| s.text_color(t.text_2))
             .cursor_pointer()
@@ -925,7 +935,7 @@ impl ChatPane {
                     .items_center()
                     .gap(px(8.))
                     .py(px(2.))
-                    .text_size(px(14.))
+                    .text_size(crate::theme::text(14.))
                     .text_color(t.muted)
                     .hover(|s| s.text_color(t.text_2))
                     .cursor_pointer()
@@ -941,7 +951,7 @@ impl ChatPane {
                         .pl(px(16.))
                         .border_l_2()
                         .border_color(t.border)
-                        .text_size(px(13.5))
+                        .text_size(crate::theme::text(13.5))
                         .text_color(if live { t.text_2 } else { t.muted })
                         .child(text.to_owned());
                     if live {
@@ -966,7 +976,7 @@ impl ChatPane {
                         .min_w_0()
                         .when(e.status == "completed", |d| d.line_through())
                         .child(e.content.clone());
-                    h_flex().items_center().gap(px(8.)).py(px(2.)).text_size(px(14.)).text_color(t.muted).child(checkbox).child(label)
+                    h_flex().items_center().gap(px(8.)).py(px(2.)).text_size(text(14.)).text_color(t.muted).child(checkbox).child(label)
                 };
                 v_flex()
                     .w_full()
@@ -979,7 +989,7 @@ impl ChatPane {
                         h_flex()
                             .items_center()
                             .gap(px(6.))
-                            .text_size(px(13.))
+                            .text_size(text(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.muted)
                             .child(Icon::new(IconName::ListChecks).size(px(15.)))
@@ -1021,7 +1031,7 @@ impl ChatPane {
         v_flex()
             .w_full()
             .group(group)
-            .child(markdown(TextView::new(text), px(15.), cx).font_weight(FontWeight::NORMAL))
+            .child(markdown(text, 15., cx).font_weight(FontWeight::NORMAL))
             .child(footer)
             .into_any_element()
     }
@@ -1049,7 +1059,7 @@ impl ChatPane {
             .max_w_full()
             .px(px(12.))
             .py(px(3.))
-            .text_size(px(12.))
+            .text_size(crate::theme::text(12.))
             .map(|d| match tone {
                 NoticeTone::Error => d.rounded(px(10.)).bg(t.danger_soft).text_color(t.danger),
                 NoticeTone::Info => d.rounded(px(999.)).bg(t.surface_2).text_color(t.muted),
@@ -1072,8 +1082,8 @@ impl ChatPane {
             .gap(px(18.))
             .text_center()
             .line_height(relative(1.6))
-            .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child("무엇을 도와드릴까요?"))
-            .child(div().text_size(px(14.)).text_color(cx.theme().muted_foreground).child(session.cwd.clone()))
+            .child(div().text_size(text(24.)).font_weight(FontWeight::SEMIBOLD).child("무엇을 도와드릴까요?"))
+            .child(div().text_size(text(14.)).text_color(cx.theme().muted_foreground).child(session.cwd.clone()))
     }
 }
 
@@ -1179,9 +1189,241 @@ impl Render for ChatPane {
     }
 }
 
+/// Code block padding, font and line height (base px at 14 px rem). Keep in step with `chat_heights.rs`.
+const CODE_PT: f32 = 12.;
+const CODE_PB: f32 = 22.;
+const CODE_PL: f32 = 14.;
+const CODE_PR: f32 = 44.;
+const CODE_FONT: f32 = 11.;
+const CODE_LINE: f32 = 19.375;
+const CODE_LANG_FONT: f32 = 11.;
+
+/// First whitespace-separated word of a code fence's info string, lowercased.
+fn code_lang(lang: Option<&str>) -> Option<SharedString> {
+    let word = lang?.split_whitespace().next()?;
+    (!word.is_empty()).then(|| SharedString::from(word.to_lowercase()))
+}
+
+/// Horizontal space before a code block nested in blockquotes or list items.
+fn code_block_indent(source: &str, span_start: Option<usize>, body: Pixels) -> Pixels {
+    let Some(start) = span_start.filter(|&start| start <= source.len()) else { return px(0.) };
+    let line_start = source[..start].rfind('\n').map_or(0, |at| at + 1);
+    let prefix = &source[line_start..start];
+    let bq_levels = prefix.bytes().filter(|&b| b == b'>').count();
+    let after_bq = prefix.rsplit('>').next().unwrap_or(prefix);
+    let indent_spaces = after_bq.len() - after_bq.trim_start_matches(' ').len();
+    let mut list_levels = 0usize;
+    let is_list_marker = |line: &str| {
+        let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+        match line.len() - rest.len() {
+            0 => ["- ", "* ", "+ "].iter().any(|mark| line.starts_with(mark)),
+            digits => digits < 10 && (rest.starts_with(". ") || rest.starts_with(") ")),
+        }
+    };
+    let trimmed = after_bq.trim_start_matches(' ');
+    if is_list_marker(trimmed) {
+        return px(bq_levels as f32 * 15. + 36.);
+    }
+    let mut needed = indent_spaces;
+    if needed > 0 {
+        for raw in source[..line_start].lines().rev() {
+            let line = raw.rsplit('>').next().unwrap_or(raw);
+            let stripped = line.trim_start_matches(' ');
+            if stripped.is_empty() {
+                continue;
+            }
+            let line_indent = line.len() - stripped.len();
+            if line_indent < needed && is_list_marker(stripped) {
+                list_levels += 1;
+                needed = line_indent;
+                if needed == 0 {
+                    break;
+                }
+            } else if line_indent == 0 {
+                break;
+            }
+        }
+    }
+    px(bq_levels as f32 * 15.) + body * (1.4 * list_levels as f32)
+}
+
+struct CodeMeasureCache {
+    code: SharedString,
+    font: Font,
+    font_size: u32,
+    line_height: u32,
+    wrap_width: u32,
+    scale_factor: u32,
+    height: Pixels,
+}
+
+#[cfg(test)]
+type PaintedCodeLang = (SharedString, Bounds<Pixels>, Bounds<Pixels>);
+
+#[cfg(test)]
+thread_local! {
+    static PAINTED_CODE_LANGS: std::cell::RefCell<Vec<PaintedCodeLang>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Paints a code block's language at the block's bottom-right corner from inside `code_block_actions`.
+struct CodeLangLabel {
+    lang: SharedString,
+    code: SharedString,
+    span_start: Option<usize>,
+    state: Entity<TextViewState>,
+    body: f32,
+}
+
+impl CodeLangLabel {
+    fn new(lang: SharedString, code: SharedString, span_start: Option<usize>, state: Entity<TextViewState>, body: f32) -> Self {
+        Self { lang, code, span_start, state, body }
+    }
+}
+
+impl Element for CodeLangLabel {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        Some(ElementId::Name("code-lang".into()))
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let style = Style {
+            position: Position::Absolute,
+            inset: Edges::all(px(0.).into()),
+            ..Default::default()
+        };
+        (window.request_layout(style, None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        global_id: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let rem = window.rem_size();
+        let code_style = window.text_style();
+        let code_font = code_style.font();
+        let code_font_size = code_style.font_size.to_pixels(rem);
+        let code_line_height = window.pixel_snap(code_style.line_height.to_pixels(code_font_size.into(), rem));
+        let (view_bounds, indent) = {
+            let state = self.state.read(cx);
+            let indent = code_block_indent(state.rendered_text().source(), self.span_start, text(self.body).to_pixels(rem));
+            (state.bounds(), indent)
+        };
+        if view_bounds.size.width <= px(0.) {
+            return;
+        }
+        let block_outer_width = (view_bounds.size.width - indent).max(px(1.));
+        let wrap_width = (block_outer_width - px(2. + CODE_PL + CODE_PR)).max(px(1.));
+        let key = (
+            code_font_size.as_f32().to_bits(),
+            code_line_height.as_f32().to_bits(),
+            wrap_width.as_f32().to_bits(),
+            window.scale_factor().to_bits(),
+        );
+        let inline_height = window.with_element_state::<Option<CodeMeasureCache>, _>(
+            global_id.expect("CodeLangLabel has an element id"),
+            |cached, window| {
+                let cached = cached.flatten();
+                if let Some(cache) = cached.as_ref().filter(|cache| {
+                    cache.code == self.code
+                        && cache.font == code_font
+                        && (cache.font_size, cache.line_height, cache.wrap_width, cache.scale_factor) == key
+                }) {
+                    let height = cache.height;
+                    return (height, cached);
+                }
+                let height = if self.code.is_empty() {
+                    px(0.)
+                } else {
+                    let run = TextRun { len: self.code.len(), font: code_font.clone(), ..TextRun::default() };
+                    window
+                        .text_system()
+                        .shape_text(self.code.clone(), code_font_size, &[run], Some(wrap_width), None)
+                        .map(|lines| lines.iter().fold(px(0.), |sum, line| sum + line.size(code_line_height).height))
+                        .unwrap_or(code_line_height)
+                };
+                (
+                    height,
+                    Some(CodeMeasureCache {
+                        code: self.code.clone(),
+                        font: code_font,
+                        font_size: key.0,
+                        line_height: key.1,
+                        wrap_width: key.2,
+                        scale_factor: key.3,
+                        height,
+                    }),
+                )
+            },
+        );
+        // `actions` sits `top_2()`/`right_2()` inside the code block's padding box.
+        let inset = rems(0.5).to_pixels(rem);
+        let block_inner_top = bounds.top() - inset;
+        let block_inner_right = bounds.right() + inset;
+        let pb = text(CODE_PB).to_pixels(rem);
+        let block_inner_bottom = block_inner_top + px(CODE_PT) + inline_height + pb;
+
+        let label_size = text(CODE_LANG_FONT).to_pixels(rem);
+        let label_line_h = window.pixel_snap(label_size * 1.25);
+        let label_run = TextRun {
+            len: self.lang.len(),
+            font: font(cx.theme().font_family.clone()),
+            color: tokens(cx).muted.into(),
+            ..TextRun::default()
+        };
+        let shaped = window.text_system().shape_line(self.lang.clone(), label_size, &[label_run], None);
+        let margin_bottom = text(5.).to_pixels(rem);
+        let label_right = bounds.right() - px(2.);
+        let min_x = block_inner_right - block_outer_width + px(CODE_PL);
+        let mut origin = point((label_right - shaped.width).max(min_x), block_inner_bottom - margin_bottom - label_line_h);
+        // Empty streaming blocks have no code line yet: keep the label clear of the copy button.
+        if origin.y < bounds.bottom() + px(2.) {
+            origin = point(bounds.left() - shaped.width - px(6.), bounds.top() + (bounds.size.height - label_line_h) / 2.);
+        }
+        #[cfg(test)]
+        PAINTED_CODE_LANGS.with(|painted| {
+            painted.borrow_mut().push((self.lang.clone(), Bounds::new(origin, size(shaped.width, label_line_h)), bounds));
+        });
+        let _ = shaped.paint(origin, label_line_h, TextAlign::Left, None, window, cx);
+    }
+}
+
 /// Selectable markdown whose links open in the system browser; other schemes are ignored.
-fn markdown(view: TextView, body: Pixels, cx: &App) -> TextView {
+fn markdown(state: &Entity<TextViewState>, body: f32, cx: &App) -> TextView {
+    let view = TextView::new(state);
     let t = tokens(cx);
+    let body_rems = text(body);
+    let body_px = px(body * theme::font_scale(cx));
     let mut style = TextViewStyle::default()
         .paragraph_gap(rems(9. / 14.))
         .heading_font_size(|level, base| {
@@ -1196,20 +1438,20 @@ fn markdown(view: TextView, body: Pixels, cx: &App) -> TextView {
         })
         .code_block(
             StyleRefinement::default()
-                .pt(px(12.))
-                .pb(px(12.))
-                .pl(px(14.))
-                .pr(px(44.))
+                .pt(px(CODE_PT))
+                .pb(text(CODE_PB))
+                .pl(px(CODE_PL))
+                .pr(px(CODE_PR))
                 .rounded(px(10.))
                 // `.md code` is 0.88em of the block's 12.5 px, on lines of 1.55 of the block's own size.
-                .text_size(px(11.))
-                .line_height(px(19.375)),
+                .text_size(text(CODE_FONT))
+                .line_height(text(CODE_LINE)),
         )
         .table(
             StyleRefinement::default()
                 .bg(transparent_black())
                 .rounded(px(0.))
-                .text_size(body),
+                .text_size(body_rems),
         )
         .table_head(
             StyleRefinement::default()
@@ -1218,12 +1460,13 @@ fn markdown(view: TextView, body: Pixels, cx: &App) -> TextView {
                 .font_weight(FontWeight::BOLD),
         )
         .table_cell(StyleRefinement::default().px(px(10.)).py(px(5.)));
-    style.heading_base_font_size = body;
+    style.heading_base_font_size = body_px;
     // Leave `style.highlight_theme` at its default (`HighlightTheme::default_light()`): `compat.rs`
     // checks `Arc::ptr_eq` against that static Arc and keeps `TextViewDefaults`'s active theme highlighter.
 
+    let md_state = state.clone();
     view.style(style)
-        .text_size(body)
+        .text_size(body_rems)
         .line_height(relative(1.75))
         .font_weight(FontWeight::NORMAL)
         .inline_code_style(
@@ -1247,13 +1490,20 @@ fn markdown(view: TextView, body: Pixels, cx: &App) -> TextView {
                 .pr(px(8.)),
         )
         // Setting `code_block_actions` also suppresses TextView's built-in language label.
-        .code_block_actions(|block, _, cx| {
+        .code_block_actions(move |block, _, cx| {
             let code = block.code();
+            let lang = code_lang(block.lang().as_deref());
+            let span_start = block.span.map(|span| span.start);
             let t = tokens(cx);
             div()
-                .opacity(0.6)
-                .text_color(t.muted)
-                .child(Clipboard::new("copy").small().tooltip("복사").value(code))
+                .relative()
+                .child(
+                    div()
+                        .opacity(0.6)
+                        .text_color(t.muted)
+                        .child(Clipboard::new("copy").small().tooltip("복사").value(code.clone())),
+                )
+                .children(lang.map(|lang| CodeLangLabel::new(lang, code, span_start, md_state.clone(), body)))
         })
         .selectable(true)
         .on_link_click(|url, _, _, cx| {

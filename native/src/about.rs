@@ -10,7 +10,7 @@ use gpui_component::{
 };
 use serde::Deserialize;
 
-use crate::{shell_menu::CheckUpdate, theme::tokens};
+use crate::{shell_menu::CheckUpdate, theme::{text, tokens}};
 
 actions!(baton_about, [OpenAbout]);
 
@@ -165,7 +165,7 @@ impl About {
             true => body.px(px(8.)).text_color(tokens(cx).muted).child("찾는 항목이 없어요."),
             false => body.child(list),
         });
-        div().flex().flex_col().gap(px(6.)).child(Input::new(&self.search)).child(body)
+        div().flex().flex_col().gap(px(6.)).child(Input::new(&self.search).focus_bordered(false)).child(body)
     }
 
     /// One licence text with the way back to the list; as tall as the list and its search.
@@ -197,7 +197,7 @@ impl About {
             .border_color(t.border)
             .rounded(px(8.))
             .bg(t.code_bg)
-            .text_size(px(12.))
+            .text_size(crate::theme::text(12.))
             .line_height(relative(1.5))
             .child(text);
         div().flex().flex_col().gap(px(6.)).child(head).child(body)
@@ -218,7 +218,7 @@ impl Render for About {
             .flex_col()
             .w_full()
             .gap(px(10.))
-            .text_size(px(13.))
+            .text_size(text(13.))
             .text_color(t.text)
             .child(
                 div()

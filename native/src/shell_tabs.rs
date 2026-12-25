@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use baton_model::{AppState, Session, session_key};
 
+use crate::terminal_panel::{Close, closing};
+
 const MAX_HISTORY: usize = 50;
 
 /// The lead conversation a task conversation belongs to.
@@ -115,14 +117,39 @@ impl Tabs {
     }
 
     /// Closes a tab, keeping the conversation. Returns the neighbour to show if it was the shown one.
+    #[cfg(test)]
     pub fn close(&mut self, key: &str, state: &AppState) -> Option<String> {
+        self.close_many(key, Close::One, state).flatten()
+    }
+
+    /// Closes the tabs `what` selects around `key` in its folder, keeping the conversations.
+    /// Returns `None` if nothing closed, else the conversation to activate (if the shown tab closed).
+    pub fn close_many(&mut self, key: &str, what: Close, state: &AppState) -> Option<Option<String>> {
         let folder = home(state.session(key)?, state).to_owned();
-        let was_shown = self.shown(state) == Some(key);
-        let at = self.present(&folder, state).iter().position(|s| s.key == key)?;
-        self.open.get_mut(&folder)?.retain(|k| k != key);
-        let rest = self.present(&folder, state);
-        let next = rest.get(at).or(rest.last()).map(|s| s.key.clone())?;
-        was_shown.then_some(next)
+        let present = self.present(&folder, state);
+        let at = present.iter().position(|s| s.key == key)?;
+        let indices = closing(present.len(), at, what);
+        if indices.is_empty() {
+            return None;
+        }
+        let doomed: HashSet<String> = indices.into_iter().map(|i| present[i].key.clone()).collect();
+        let shown = self.shown(state);
+        let shown_at = shown.and_then(|s| present.iter().position(|t| t.key == s));
+        let closed_shown = shown.is_some_and(|s| doomed.contains(s));
+        let removed_before = shown_at.map_or(0, |i| present[..i].iter().filter(|s| doomed.contains(&s.key)).count());
+        self.open.get_mut(&folder)?.retain(|k| !doomed.contains(k));
+        let next = if !closed_shown {
+            None
+        } else {
+            let rest = self.present(&folder, state);
+            if rest.iter().any(|s| s.key == key) {
+                Some(key.to_owned())
+            } else {
+                let next_at = shown_at.unwrap_or(at) - removed_before;
+                rest.get(next_at).or(rest.last()).map(|s| s.key.clone())
+            }
+        };
+        Some(next)
     }
 
     /// The selected folder's tabs.
@@ -323,6 +350,58 @@ mod tests {
 
         open(&mut tabs, &mut state, "c:3");
         assert_eq!(tabs.shown(&state), Some("c:3"));
+    }
+
+    #[test]
+    fn closing_many_picks_the_right_next_tab_and_keeps_conversations() {
+        let setup = |shown: &str| {
+            let mut state = state((1..=4).map(|i| session(&format!("c:{i}"), "/a", i)).collect());
+            let mut tabs = Tabs::default();
+            for key in ["c:1", "c:2", "c:3", "c:4"] {
+                open(&mut tabs, &mut state, key);
+            }
+            open(&mut tabs, &mut state, shown);
+            (state, tabs)
+        };
+
+        // Close::One on non-shown and shown tabs.
+        let (state, mut tabs) = setup("c:2");
+        assert_eq!(tabs.close_many("c:1", Close::One, &state), Some(None));
+        assert_eq!(keys(&tabs, &state), ["c:2", "c:3", "c:4"]);
+        assert_eq!(tabs.close_many("c:2", Close::One, &state), Some(Some("c:3".into())));
+        assert_eq!(keys(&tabs, &state), ["c:3", "c:4"]);
+
+        // Close::Others keeps right-clicked tab and switches to it if shown was closed.
+        let (state, mut tabs) = setup("c:1");
+        assert_eq!(tabs.close_many("c:3", Close::Others, &state), Some(Some("c:3".into())));
+        assert_eq!(keys(&tabs, &state), ["c:3"]);
+        let (state, mut tabs) = setup("c:3");
+        assert_eq!(tabs.close_many("c:3", Close::Others, &state), Some(None));
+        assert_eq!(keys(&tabs, &state), ["c:3"]);
+
+        // Close::Left closes tabs before target and activates target when shown was closed.
+        let (state, mut tabs) = setup("c:1");
+        assert_eq!(tabs.close_many("c:3", Close::Left, &state), Some(Some("c:3".into())));
+        assert_eq!(keys(&tabs, &state), ["c:3", "c:4"]);
+        assert_eq!(tabs.close_many("c:3", Close::Left, &state), None);
+        let (state, mut tabs) = setup("c:4");
+        assert_eq!(tabs.close_many("c:3", Close::Left, &state), Some(None));
+        assert_eq!(keys(&tabs, &state), ["c:3", "c:4"]);
+
+        // Close::Right closes tabs after target.
+        let (state, mut tabs) = setup("c:4");
+        assert_eq!(tabs.close_many("c:2", Close::Right, &state), Some(Some("c:2".into())));
+        assert_eq!(keys(&tabs, &state), ["c:1", "c:2"]);
+        assert_eq!(tabs.close_many("c:2", Close::Right, &state), None);
+
+        // Close::All empties tabs while keeping every session.
+        let (state, mut tabs) = setup("c:2");
+        assert_eq!(tabs.close_many("c:2", Close::All, &state), Some(None));
+        assert!(keys(&tabs, &state).is_empty());
+        assert_eq!(state.sessions.len(), 4);
+
+        // Unknown / stale key returns None.
+        assert_eq!(tabs.close_many("c:missing", Close::One, &state), None);
     }
 
     #[test]

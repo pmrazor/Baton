@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 use baton_bridge::Work;
 use gpui::{Context, EventEmitter};
 
+use crate::terminal_panel::{Close, closing};
+
 /// What a tab next to the conversations shows. `path` is relative to the folder, `/` separated.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Doc {
@@ -89,6 +91,8 @@ pub struct Code {
     pub work: Work,
     folder: Option<String>,
     folders: BTreeMap<String, Folder>,
+    /// Set by user actions that open or focus a document so the shell moves focus to the editor.
+    focus_doc: bool,
 }
 
 impl EventEmitter<CodeEvent> for Code {}
@@ -140,10 +144,16 @@ impl Code {
             folder.open.insert(at.map_or(folder.open.len(), |at| at + 1), OpenDoc { doc: doc.clone(), dirty: false });
         }
         folder.front = Some(doc.clone());
+        self.focus_doc = true;
         cx.notify();
         if let Some(place) = place {
             cx.emit(CodeEvent::Goto { folder: path, doc, place });
         }
+    }
+
+    /// Returns whether a document should receive keyboard focus and clears the request.
+    pub fn take_focus(&mut self) -> bool {
+        std::mem::take(&mut self.focus_doc)
     }
 
     /// Shows the conversation again; the tabs stay.
@@ -162,6 +172,17 @@ impl Code {
         if folder.front.is_none() {
             let behind = folder.behind.take().filter(|doc| folder.open.iter().any(|open| open.doc == *doc));
             folder.front = behind.or_else(|| Some(folder.open.last()?.doc.clone()));
+            if folder.front.is_some() {
+                cx.notify();
+            }
+        }
+    }
+
+    /// Shows the last document if needed and asks the shell to focus the editor.
+    pub fn focus_doc(&mut self, cx: &mut Context<Self>) {
+        self.show_doc(cx);
+        if self.front().is_some() {
+            self.focus_doc = true;
             cx.notify();
         }
     }
@@ -176,13 +197,40 @@ impl Code {
         }
     }
 
+    /// The folder and open documents that `what` closes around `doc`, in tab order.
+    pub(crate) fn closing_docs(&self, doc: &Doc, what: Close) -> Option<(String, Vec<OpenDoc>)> {
+        let folder = self.folder.clone()?;
+        let open = &self.folders.get(&folder)?.open;
+        let at = open.iter().position(|entry| entry.doc == *doc)?;
+        let docs = closing(open.len(), at, what).into_iter().map(|i| open[i].clone()).collect();
+        Some((folder, docs))
+    }
+
     /// Closes the tab whatever its state and shows a neighbour if it was on screen.
     pub fn close_now(&mut self, folder: &str, doc: &Doc, cx: &mut Context<Self>) {
+        self.close_now_many(folder, std::slice::from_ref(doc), None, cx);
+    }
+
+    /// Closes `docs` in one step. When the front document closes, `prefer` wins if it stayed.
+    pub fn close_now_many(&mut self, folder: &str, docs: &[Doc], prefer: Option<&Doc>, cx: &mut Context<Self>) {
+        if docs.is_empty() {
+            return;
+        }
         let Some(folder) = self.folders.get_mut(folder) else { return };
-        let Some(at) = folder.open.iter().position(|open| open.doc == *doc) else { return };
-        folder.open.remove(at);
-        if folder.front.as_ref() == Some(doc) {
-            folder.front = folder.open.get(at).or(folder.open.last()).map(|open| open.doc.clone());
+        let front_at = folder.front.as_ref().and_then(|front| folder.open.iter().position(|open| open.doc == *front));
+        let closed_front = folder.front.as_ref().is_some_and(|front| docs.contains(front));
+        let removed_before = front_at.map_or(0, |at| folder.open[..at].iter().filter(|open| docs.contains(&open.doc)).count());
+        let before = folder.open.len();
+        folder.open.retain(|open| !docs.contains(&open.doc));
+        if folder.open.len() == before {
+            return;
+        }
+        if closed_front {
+            let preferred = prefer.filter(|doc| folder.open.iter().any(|open| open.doc == **doc)).cloned();
+            folder.front = preferred.or_else(|| {
+                let next_at = front_at.unwrap_or(0) - removed_before;
+                folder.open.get(next_at).or(folder.open.last()).map(|open| open.doc.clone())
+            });
         }
         cx.notify();
     }
@@ -321,6 +369,49 @@ pub mod tests {
 
             code.show_chat(cx);
             assert_eq!((code.front(), code.docs().len()), (None, 2));
+        });
+    }
+
+    #[gpui::test]
+    fn closing_many_docs_picks_prefer_or_neighbour(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("tabs-many", &[]);
+        let code = code_on(&folder, cx);
+        let docs = [Doc::file("a"), Doc::diff("b", false), Doc::file("c"), Doc::file("d")];
+        let remaining = |code: &Code| code.docs().iter().map(|open| open.doc.clone()).collect::<Vec<_>>();
+        code.update(cx, |code, cx| {
+            for doc in &docs {
+                code.open(doc.clone(), None, cx);
+            }
+            let picked = |doc: &Doc, what| code.closing_docs(doc, what).unwrap().1.into_iter().map(|o| o.doc).collect::<Vec<_>>();
+            assert_eq!(picked(&docs[1], Close::One), [docs[1].clone()]);
+            assert_eq!(picked(&docs[1], Close::Left), [docs[0].clone()]);
+            assert_eq!(picked(&docs[1], Close::Right), [docs[2].clone(), docs[3].clone()]);
+            assert_eq!(picked(&docs[1], Close::Others), [docs[0].clone(), docs[2].clone(), docs[3].clone()]);
+            assert_eq!(picked(&docs[1], Close::All), docs);
+            assert!(code.closing_docs(&Doc::file("missing"), Close::One).is_none());
+
+            // Prefer wins when front closes and preferred tab stayed.
+            code.open(docs[0].clone(), None, cx);
+            code.close_now_many(folder.path(), &[docs[0].clone(), docs[2].clone()], Some(&docs[3]), cx);
+            assert_eq!(remaining(code), [docs[1].clone(), docs[3].clone()]);
+            assert_eq!(code.front(), Some(&docs[3]));
+
+            // Closing a non-front doc keeps front untouched.
+            code.close_now_many(folder.path(), &[docs[1].clone()], None, cx);
+            assert_eq!(remaining(code), [docs[3].clone()]);
+            assert_eq!(code.front(), Some(&docs[3]));
+
+            // Neighbour fallback after accounting for removed_before.
+            code.open(docs[0].clone(), None, cx);
+            code.open(docs[1].clone(), None, cx);
+            code.open(docs[2].clone(), None, cx);
+            code.close_now_many(folder.path(), &[docs[0].clone(), docs[2].clone()], Some(&docs[0]), cx);
+            assert_eq!(remaining(code), [docs[3].clone(), docs[1].clone()]);
+            assert_eq!(code.front(), Some(&docs[1]));
+
+            // Stale doc list is a no-op.
+            code.close_now_many(folder.path(), &[Doc::file("missing")], None, cx);
+            assert_eq!(remaining(code), [docs[3].clone(), docs[1].clone()]);
         });
     }
 }

@@ -24,7 +24,7 @@ use crate::{
     settings_mcp_form::{Form, Importer},
     shell_frame::Frame,
     store_api::Reply,
-    theme::{MONO_FONT, tokens},
+    theme::{MONO_FONT, text, tokens},
 };
 
 /// Each check may start a program, so only a few run side by side.
@@ -374,7 +374,7 @@ impl McpPanel {
                 .rounded(px(6.))
                 .bg(t.warn.opacity(0.14))
                 .text_color(t.warn)
-                .text_size(px(12.5))
+                .text_size(text(12.5))
                 .child(Icon::new(IconName::TriangleAlert).size(px(12.)).flex_none())
                 .child(div().min_w_0().child(warning))
         });
@@ -414,7 +414,7 @@ impl McpPanel {
                 .debug_selector(move || selector.clone())
                 .child(
                     Checkbox::new(SharedString::from(toggle))
-                        .text_size(px(12.5))
+                        .text_size(text(12.5))
                         .checked(server.enabled)
                         .disabled(self.locked())
                         .label(if server.enabled { "사용" } else { "사용 안 함" })
@@ -452,7 +452,7 @@ impl McpPanel {
     fn delete_question(&self, name: &str, cx: &Context<Self>) -> Vec<AnyElement> {
         let name = name.to_owned();
         vec![
-            div().flex_none().text_size(px(12.5)).child("이 서버를 삭제할까요?").into_any_element(),
+            div().flex_none().text_size(text(12.5)).child("이 서버를 삭제할까요?").into_any_element(),
             button("mcp-delete-no".into())
                 .label("취소")
                 .disabled(self.saving)
@@ -522,7 +522,7 @@ impl McpPanel {
         let groups = mcp_edit::own_groups(&self.own, &self.support).into_iter().enumerate().map(|(at, group)| {
             let sources = group.sources.into_iter().map(|source| {
                 let source = div().px(px(6.)).rounded(px(5.)).bg(t.surface).child(source.to_owned());
-                source.font_family(MONO_FONT).text_size(px(11.5)).text_color(t.muted)
+                source.font_family(MONO_FONT).text_size(text(11.5)).text_color(t.muted)
             });
             let last = group.servers.len() - 1;
             let servers = group.servers.into_iter().enumerate().map(|(at, server)| {
@@ -598,7 +598,7 @@ pub(crate) fn button(id: String) -> Button {
 }
 
 pub(crate) fn failure(text: &str, cx: &App) -> Div {
-    div().py(px(4.)).text_size(px(12.5)).text_color(tokens(cx).danger).child(text.to_owned())
+    div().py(px(4.)).text_size(crate::theme::text(12.5)).text_color(tokens(cx).danger).child(text.to_owned())
 }
 
 /// A server's name, type, and command line or address.
@@ -615,7 +615,7 @@ pub(crate) fn title(name: &str, kind: &str, summary: &str, cx: &App) -> Div {
                 .items_center()
                 .gap(px(6.))
                 .child(div().font_weight(FontWeight::MEDIUM).child(name.to_owned()))
-                .child(kind.font_family(MONO_FONT).text_size(px(11.))),
+                .child(kind.font_family(MONO_FONT).text_size(text(11.))),
         )
         .when(!summary.is_empty(), |text| {
             text.child(settings::note(summary.to_owned(), cx).font_family(MONO_FONT).truncate())
@@ -644,7 +644,7 @@ pub(crate) fn check_banner(
         .border_color(t.border)
         .rounded(px(8.))
         .bg(t.surface_2)
-        .text_size(px(12.5));
+        .text_size(text(12.5));
     if !result.ok {
         let error = result.error.as_deref().filter(|error| !error.is_empty()).unwrap_or("연결을 확인하지 못했어요.");
         return banner.text_color(t.danger).child(error.to_owned());
@@ -663,7 +663,7 @@ pub(crate) fn check_banner(
             .flex_wrap()
             .items_baseline()
             .gap(px(6.))
-            .child(div().font_family(MONO_FONT).text_size(px(12.)).child(tool.name.clone()))
+            .child(div().font_family(MONO_FONT).text_size(text(12.)).child(tool.name.clone()))
             .children(tool.description.clone().map(|text| settings::note(text, cx).min_w_0()))
     });
     let selector = format!("mcp-tool-list-{name}");
@@ -696,7 +696,7 @@ fn support_row(agent: &McpAgentSupport, cx: &App) -> Div {
     };
     let selector = format!("mcp-support-{}", agent.agent_id);
     settings::list_row(cx).debug_selector(move || selector.clone()).child(div().flex_1().child(agent.agent_name.clone())).child(
-        div().flex().gap(px(12.)).text_size(px(12.5)).child(cell("stdio", Some(true))).child(cell("http", agent.http)),
+        div().flex().gap(px(12.)).text_size(text(12.5)).child(cell("stdio", Some(true))).child(cell("http", agent.http)),
     )
 }
 
@@ -722,7 +722,7 @@ pub(crate) fn segments<T: Copy + PartialEq + 'static>(
             .px(px(12.))
             .py(px(4.))
             .rounded(px(7.))
-            .text_size(px(12.5))
+            .text_size(text(12.5))
             .text_color(if active { t.text } else { t.muted })
             .when(active, |choice| choice.bg(t.surface).shadow_xs())
             .focus_visible(|choice| choice.text_color(t.accent))

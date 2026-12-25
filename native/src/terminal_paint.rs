@@ -8,7 +8,9 @@ use gpui::*;
 
 use crate::theme::TerminalColours;
 
-pub const FONT_SIZE: Pixels = px(13.);
+pub fn font_size(scale: f32) -> Pixels {
+    px(13. * scale)
+}
 /// Times the font's own height, like xterm's `lineHeight`.
 const LINE_HEIGHT: f32 = 1.2;
 /// Shaped characters kept before starting over (only CJK text or emoji get anywhere near).
@@ -17,6 +19,7 @@ const MAX_CLUSTERS: usize = 20_000;
 /// Sizes of the grid. Everything is a whole number of device pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Metrics {
+    pub font_size: Pixels,
     pub cell: Size<Pixels>,
     /// From the top of a cell.
     baseline: Pixels,
@@ -25,18 +28,19 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    pub fn new(font: &Font, window: &Window) -> Self {
+    pub fn new(font: &Font, font_size: Pixels, window: &Window) -> Self {
         let text = window.text_system();
         let (id, scale) = (text.resolve_font(font), window.scale_factor());
         let snap = |value: Pixels| px((f32::from(value) * scale).round().max(1.) / scale);
-        let width = text.ch_advance(id, FONT_SIZE).ok().filter(|width| *width > px(1.)).unwrap_or(px(8.));
+        let width = text.ch_advance(id, font_size).ok().filter(|width| *width > px(1.)).unwrap_or(px(8.));
         // `descent` is negative in some font backends.
-        let natural = text.ascent(id, FONT_SIZE) + text.descent(id, FONT_SIZE).abs();
-        let height = snap((natural * LINE_HEIGHT).max(FONT_SIZE));
+        let natural = text.ascent(id, font_size) + text.descent(id, font_size).abs();
+        let height = snap((natural * LINE_HEIGHT).max(font_size));
         Self {
+            font_size,
             cell: size(snap(width), height),
-            baseline: snap((height - natural) / 2. + text.ascent(id, FONT_SIZE)),
-            x_height: text.x_height(id, FONT_SIZE),
+            baseline: snap((height - natural) / 2. + text.ascent(id, font_size)),
+            x_height: text.x_height(id, font_size),
             scale,
         }
     }
@@ -162,7 +166,7 @@ impl Painter {
             font = font.italic();
         }
         let run = TextRun { len: cluster.len(), font, ..TextRun::default() };
-        let line = window.text_system().layout_line(cluster, FONT_SIZE, &[run], None);
+        let line = window.text_system().layout_line(cluster, self.metrics.font_size, &[run], None);
         // Characters of a fallback font are rarely as wide as the cells they are given.
         let space = self.metrics.cell.width * if wide { 2. } else { 1. } - line.width;
         let shift = if wide || space > px(1.) { space / 2. } else { px(0.) };
@@ -272,9 +276,9 @@ impl Painter {
                     let at = area.origin + point(px(0.), self.metrics.baseline) + glyph.offset;
                     // An unpaintable glyph is left out, as in GPUI's own text.
                     let _ = if glyph.emoji {
-                        window.paint_emoji(at, glyph.font, glyph.id, FONT_SIZE)
+                        window.paint_emoji(at, glyph.font, glyph.id, self.metrics.font_size)
                     } else {
-                        window.paint_glyph(at, glyph.font, glyph.id, FONT_SIZE, colour)
+                        window.paint_glyph(at, glyph.font, glyph.id, self.metrics.font_size, colour)
                     };
                 }
             }

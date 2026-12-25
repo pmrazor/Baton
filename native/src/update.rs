@@ -18,7 +18,7 @@ use crate::{
     shell_menu::unsaved_note,
     shell_tabs::parent_key,
     store_api::Reply,
-    theme::tokens,
+    theme::{text, tokens},
 };
 
 const FIRST_CHECK: Duration = Duration::from_secs(5);
@@ -330,7 +330,7 @@ pub fn card(frame: &Entity<Frame>, cx: &App) -> Option<impl IntoElement + use<>>
         .border_1()
         .border_color(t.accent)
         .bg(t.accent_soft)
-        .text_size(px(13.));
+        .text_size(text(13.));
     let Some((release, step)) = found else {
         let asked = updates.checking == Some(true);
         return asked.then(|| shell.child(Spinner::new().small()).child("업데이트를 확인하고 있어요…"));
@@ -343,7 +343,7 @@ pub fn card(frame: &Entity<Frame>, cx: &App) -> Option<impl IntoElement + use<>>
         Step::Ready => format!("새 버전 {version} 설치 준비가 끝났어요"),
         Step::Installing => format!("새 버전 {version} 설치 중…"),
     };
-    let note = |text: String| div().text_size(px(12.)).text_color(t.muted).line_clamp(2).child(text);
+    let note = |text: String| div().text_size(crate::theme::text(12.)).text_color(t.muted).line_clamp(2).child(text);
     let texts = div()
         .flex()
         .flex_col()
@@ -356,7 +356,7 @@ pub fn card(frame: &Entity<Frame>, cx: &App) -> Option<impl IntoElement + use<>>
             }
             Step::Available => texts.children(release.notes.clone().map(note)),
             Step::Ready => texts.child(note("설치하면 Baton Preview가 다시 시작돼요.".into())),
-            Step::Failed(error) => texts.child(div().text_size(px(12.)).text_color(t.danger).child(error.clone())),
+            Step::Failed(error) => texts.child(div().text_size(text(12.)).text_color(t.danger).child(error.clone())),
             Step::Downloading(_) | Step::Installing => texts,
         });
 

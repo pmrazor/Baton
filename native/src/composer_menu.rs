@@ -7,7 +7,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 
-use crate::{shell_menu::Trigger, theme::tokens};
+use crate::{shell_menu::Trigger, theme::{text, tokens}};
 
 pub type Card<'a> = Context<'a, PopoverState>;
 
@@ -23,7 +23,7 @@ pub fn chip(id: impl Into<ElementId>, enabled: bool, cx: &App) -> Trigger {
         .px(px(8.))
         .gap(px(6.))
         .rounded(px(8.))
-        .text_size(px(13.))
+        .text_size(text(13.))
         .line_height(relative(1.6))
         .whitespace_nowrap()
         .text_color(t.muted);
@@ -62,7 +62,7 @@ pub fn popover(
                 .bg(t.surface)
                 .shadow(shadow(cx))
                 .text_color(t.text)
-                .text_size(px(14.))
+                .text_size(text(14.))
                 .line_height(relative(1.6))
                 .children(content(window, cx))
         })
@@ -86,7 +86,7 @@ pub fn section(first: bool, title: &str, cx: &App) -> Div {
     let t = tokens(cx);
     div().flex().flex_col().when(!first, |d| d.mt(px(4.)).pt(px(4.)).border_t_1().border_color(t.border)).when(
         !title.is_empty(),
-        |d| d.child(div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(px(11.5)).text_color(t.muted).child(title.to_owned())),
+        |d| d.child(div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(text(11.5)).text_color(t.muted).child(title.to_owned())),
     )
 }
 
@@ -140,7 +140,7 @@ impl Item {
                     .flex_1()
                     .min_w_0()
                     .child(self.label)
-                    .children(self.description.map(|text| div().text_size(px(12.)).text_color(t.muted).child(text))),
+                    .children(self.description.map(|text| div().text_size(crate::theme::text(12.)).text_color(t.muted).child(text))),
             )
             .child(
                 div()

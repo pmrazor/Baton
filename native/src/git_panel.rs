@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use baton_bridge::{Branch, Commit, GitStatus, Work};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Icon, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Icon, Sizable as _, Theme, WindowExt as _,
     button::ButtonVariant,
     input::{self, Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -32,7 +32,7 @@ use crate::{
         remote_prefixes_from_branches, split_path, stage_paths, unstage_paths,
     },
     shell_menu::{Trigger, icon_button, tip},
-    theme::{MONO_FONT, Tokens, tokens},
+    theme::{MONO_FONT, Tokens, text, tokens},
 };
 
 const LOG_PAGE_SIZE: usize = 200;
@@ -133,8 +133,8 @@ fn count_pill(count: impl Into<SharedString>, t: Tokens) -> Div {
         .rounded(px(9.))
         .bg(t.hover)
         .text_center()
-        .text_size(px(11.))
-        .line_height(px(16.))
+        .text_size(text(11.))
+        .line_height(text(16.))
         .font_weight(FontWeight::NORMAL)
         .text_color(t.text_2)
         .child(count.into())
@@ -150,7 +150,7 @@ fn section_title(label: &'static str, open: bool, t: Tokens) -> Div {
         .items_center()
         .gap(px(3.))
         .pl(px(4.))
-        .text_size(px(11.5))
+        .text_size(text(11.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(t.text_2)
         .child(
@@ -160,7 +160,7 @@ fn section_title(label: &'static str, open: bool, t: Tokens) -> Div {
 }
 
 fn status_line(text: impl Into<SharedString>, color: Rgba) -> Div {
-    div().flex_none().px(px(12.)).py(px(8.)).text_size(px(12.)).text_color(color).child(text.into())
+    div().flex_none().px(px(12.)).py(px(8.)).text_size(crate::theme::text(12.)).text_color(color).child(text.into())
 }
 
 /// A file's name, folder and letter, as in the changes and below a commit.
@@ -174,7 +174,7 @@ fn file_name(path: &str, letter: GitLetter, t: Tokens) -> [Div; 2] {
             .text_color(letter_color(letter, t))
             .when(letter == GitLetter::Deleted, |d| d.line_through())
             .child(name.to_owned()),
-        div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(t.muted).child(dir.to_owned()),
+        div().flex_1().min_w_0().truncate().text_size(text(11.5)).text_color(t.muted).child(dir.to_owned()),
     ]
 }
 
@@ -184,7 +184,7 @@ fn file_letter(letter: GitLetter, t: Tokens) -> Div {
         .w(px(12.))
         .text_center()
         .font_family(MONO_FONT)
-        .text_size(px(11.5))
+        .text_size(text(11.5))
         .font_weight(FontWeight::BOLD)
         .text_color(letter_color(letter, t))
         .child(letter.as_str())
@@ -203,7 +203,7 @@ fn name_field(input: &Entity<InputState>, height: f32, busy: bool, t: Tokens) ->
         .border_1()
         .border_color(t.accent)
         .bg(t.surface)
-        .child(Input::new(input).xsmall().appearance(false).bordered(false).disabled(busy).text_size(px(12.5)))
+        .child(Input::new(input).xsmall().appearance(false).bordered(false).disabled(busy).text_size(text(12.5)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -482,6 +482,7 @@ pub struct GitPanel {
     more_task: Option<Task<()>>,
     commit_file_tasks: HashMap<(String, String), Task<()>>,
     pending_self_disk_events: Vec<String>,
+    font_sizes: (Pixels, Pixels),
     _subscriptions: Vec<Subscription>,
 }
 
@@ -521,6 +522,16 @@ impl GitPanel {
         let events = cx.subscribe_in(&code, window, |this, _, event: &CodeEvent, _, cx| {
             this.on_code_event(event, cx);
         });
+        let fonts = cx.observe_global::<Theme>(|this, cx| {
+            let now = (cx.theme().font_size, cx.theme().mono_font_size);
+            if now != this.font_sizes {
+                this.font_sizes = now;
+                for data in this.folders.values() {
+                    data.commit_list.remeasure();
+                }
+                cx.notify();
+            }
+        });
         let mut this = Self {
             code,
             folder: None,
@@ -540,7 +551,8 @@ impl GitPanel {
             more_task: None,
             commit_file_tasks: HashMap::new(),
             pending_self_disk_events: Vec::new(),
-            _subscriptions: vec![typed, observed, events],
+            font_sizes: (cx.theme().font_size, cx.theme().mono_font_size),
+            _subscriptions: vec![typed, observed, events, fonts],
         };
         this.on_code_changed(window, cx);
         this
@@ -1286,7 +1298,7 @@ impl GitPanel {
                             .items_center()
                             .justify_between()
                             .child(mode.label())
-                            .child(div().text_size(px(11.5)).text_color(tokens(cx).muted).child(shortcut))
+                            .child(div().text_size(text(11.5)).text_color(tokens(cx).muted).child(shortcut))
                     })
                     .accessibility_label(mode.label()),
                     _ => PopupMenuItem::new(mode.label()),
@@ -1397,7 +1409,7 @@ impl GitPanel {
             .px(px(5.))
             .gap(px(4.))
             .rounded(px(5.))
-            .text_size(px(12.))
+            .text_size(text(12.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.text_2)
             .named(title)
@@ -1420,7 +1432,7 @@ impl GitPanel {
             div()
                 .id("git-ahead-behind")
                 .flex_none()
-                .text_size(px(11.5))
+                .text_size(text(11.5))
                 .text_color(t.muted)
                 .tooltip(tip(ahead_behind_title(status.ahead, status.behind, status.upstream.as_deref())))
                 .child(ab)
@@ -1487,7 +1499,7 @@ impl GitPanel {
                 .hover(move |s| s.bg(t.hover))
         };
         let title = |text: &'static str| {
-            div().flex_none().px(px(6.)).pt(px(6.)).pb(px(2.)).text_size(px(11.)).text_color(t.muted).child(text)
+            div().flex_none().px(px(6.)).pt(px(6.)).pb(px(2.)).text_size(crate::theme::text(11.)).text_color(t.muted).child(text)
         };
         let check = |shown: bool| {
             div().flex().flex_none().w(px(13.)).when(shown, |d| d.child(Icon::new(IconName::Check).size(px(13.))))
@@ -1554,7 +1566,7 @@ impl GitPanel {
             let row = row.on_click(cx.listener(move |this, _, window, cx| this.pick_branch(&branch, window, cx)));
             rows.push(row.into_any_element());
         }
-        let note = |text: String, color| div().flex_none().p(px(6.)).text_size(px(12.)).text_color(color).child(text);
+        let note = |text: String, color| div().flex_none().p(px(6.)).text_size(crate::theme::text(12.)).text_color(color).child(text);
         if let Some(error) = &menu.error {
             rows.push(note(error.clone(), t.danger).into_any_element());
         } else if menu.loading && !locals && !remotes {
@@ -1591,7 +1603,7 @@ impl GitPanel {
             .border_color(t.border)
             .bg(t.surface)
             .shadow(shadow(cx))
-            .text_size(px(12.5))
+            .text_size(text(12.5))
             .children(rows)
     }
 
@@ -1611,7 +1623,7 @@ impl GitPanel {
             .border_color(t.border)
             .bg(t.danger_soft)
             .text_color(t.danger)
-            .text_size(px(11.5))
+            .text_size(text(11.5))
             .line_height(relative(1.4))
             .child(div().flex_1().min_w_0().child(error))
             .child(
@@ -1656,7 +1668,7 @@ impl GitPanel {
             .min_w_0()
             .rounded_l(px(6.))
             .gap(px(4.))
-            .text_size(px(12.))
+            .text_size(text(12.))
             .when(can_commit, |d| {
                 d.on_click(cx.listener(|this, _, window, cx| this.commit(CommitMode::Commit, window, cx)))
             })
@@ -1706,7 +1718,7 @@ impl GitPanel {
                             .appearance(false)
                             .bordered(false)
                             .aria_label("커밋 메시지")
-                            .text_size(px(12.5))
+                            .text_size(text(12.5))
                             .line_height(relative(1.45)),
                     ),
             )
@@ -1800,7 +1812,7 @@ impl GitPanel {
             .pl(px(24.))
             .pr(px(8.))
             .gap(px(5.))
-            .text_size(px(12.5))
+            .text_size(text(12.5))
             .when(in_folder, |d| d.cursor_pointer())
             .hover(move |s| s.bg(t.hover))
             .tooltip(tip(file_title(&row.file.path, row.file.orig_path.as_deref(), row.letter)))
@@ -1873,7 +1885,7 @@ impl GitPanel {
                         .pr(px(8.))
                         .pb(px(6.))
                         .pl(px(6.))
-                        .text_size(px(11.5))
+                        .text_size(crate::theme::text(11.5))
                         .text_color(if *is_error { t.danger } else { t.muted })
                         .child(text.clone()),
                 )
@@ -1901,7 +1913,7 @@ impl GitPanel {
                     .pl(px(6.))
                     .pr(px(8.))
                     .gap(px(5.))
-                    .text_size(px(12.))
+                    .text_size(text(12.))
                     .cursor_pointer()
                     .hover(move |s| s.bg(t.hover))
                     .tooltip(tip(title))
@@ -1931,7 +1943,7 @@ impl GitPanel {
                     .rounded(px(5.))
                     .border_1()
                     .border_color(t.border)
-                    .text_size(px(11.5))
+                    .text_size(text(11.5))
                     .text_color(t.text_2);
                 let button = if loading {
                     button.opacity(0.6).child(spinner(12., t.text_2)).child("불러오는 중...")
@@ -1973,7 +1985,7 @@ impl GitPanel {
             .pl(px(4.))
             .pr(px(8.))
             .gap(px(5.))
-            .text_size(px(12.))
+            .text_size(text(12.))
             .cursor_pointer()
             .when(expanded, |d| d.bg(t.hover))
             .hover(move |s| s.bg(t.hover))
@@ -2002,9 +2014,9 @@ impl GitPanel {
                     .min_w_0()
                     .items_center()
                     .gap(px(5.))
-                    .text_size(px(11.))
+                    .text_size(text(11.))
                     .text_color(t.muted)
-                    .child(div().flex_none().font_family(MONO_FONT).text_size(px(10.5)).child(commit.short))
+                    .child(div().flex_none().font_family(MONO_FONT).text_size(text(10.5)).child(commit.short))
                     .child(div().max_w(px(68.)).truncate().child(commit.author))
                     .child(div().flex_none().child(rel)),
             )
@@ -2220,8 +2232,8 @@ fn ref_badge(badge: CommitRefBadge, t: Tokens) -> Div {
         .border_1()
         .border_color(border)
         .bg(background)
-        .text_size(px(10.5))
-        .line_height(px(15.))
+        .text_size(crate::theme::text(10.5))
+        .line_height(crate::theme::text(15.))
         .font_weight(if badge.current { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
         .text_color(text)
         .truncate()
@@ -2230,7 +2242,7 @@ fn ref_badge(badge: CommitRefBadge, t: Tokens) -> Div {
 
 /// `.btn-primary` in the size of `.git-empty-btn`.
 fn text_button(id: &'static str, label: &'static str, enabled: bool, t: Tokens) -> Trigger {
-    let button = Trigger::new(id).px(px(12.)).py(px(4.)).rounded(px(6.)).text_size(px(12.)).bg(t.accent).text_color(t.on_accent);
+    let button = Trigger::new(id).px(px(12.)).py(px(4.)).rounded(px(6.)).text_size(text(12.)).bg(t.accent).text_color(t.on_accent);
     let mut button = button.child(label);
     if enabled {
         button.hovered = Some((t.accent_hover.into(), t.on_accent.into()));
@@ -2253,7 +2265,7 @@ impl Render for GitPanel {
             .overflow_hidden()
             .bg(t.sidebar)
             .text_color(t.text)
-            .text_size(px(12.5));
+            .text_size(text(12.5));
 
         if self.folder.is_none() {
             return root;
@@ -2289,7 +2301,7 @@ impl Render for GitPanel {
                 .py(px(5.))
                 .border_b_1()
                 .border_color(t.border)
-                .text_size(px(11.5))
+                .text_size(crate::theme::text(11.5))
                 .text_color(t.muted)
                 .child(text.clone())
         });

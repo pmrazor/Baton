@@ -28,7 +28,7 @@ use crate::{
     pending::PendingCards,
     shell_menu::tip,
     store::{Store, StoreEvent},
-    theme::{Tokens, tokens},
+    theme::{Tokens, text, tokens},
 };
 
 /// Left edge of what hangs under a task row, in line with its title.
@@ -271,7 +271,7 @@ impl TaskCard {
         let agent = state.agents.iter().find(|a| a.id == task.agent_id).map_or(task.agent_id.as_str(), |a| &a.name);
         let letter: String = agent.chars().take(1).collect();
 
-        let sub = |text: String| div().truncate().text_size(px(12.5)).text_color(t.muted).child(text);
+        let sub = |text: String| div().truncate().text_size(crate::theme::text(12.5)).text_color(t.muted).child(text);
         // A sub line that is cut off, so it tells the whole text on hover.
         let hinted = |name: &str, text: String, hint: String| {
             sub(text).id(SharedString::from(format!("{name}-{id}"))).tooltip(tip(hint))
@@ -285,7 +285,7 @@ impl TaskCard {
             .child(
                 div()
                     .truncate()
-                    .text_size(px(14.))
+                    .text_size(text(14.))
                     .line_height(relative(1.6))
                     .font_weight(FontWeight::MEDIUM)
                     .child(task.title.clone()),
@@ -296,7 +296,7 @@ impl TaskCard {
             })
             .children(task.continued_from.is_some().then(|| sub("이전 작업에 이어서 진행".into())))
             .children(reassigned.map(|line| hinted("moved", line.clone(), line).text_color(t.warn)))
-            .children(usage.map(|(line, exact)| hinted("usage", line, exact).text_size(px(11.5))));
+            .children(usage.map(|(line, exact)| hinted("usage", line, exact).text_size(text(11.5))));
 
         let (back, front) = tone_colours(tone, &t);
         let badge = h_flex()
@@ -307,7 +307,7 @@ impl TaskCard {
             .rounded(px(999.))
             .bg(back)
             .text_color(front)
-            .text_size(px(12.))
+            .text_size(text(12.))
             .font_weight(FontWeight::MEDIUM)
             .whitespace_nowrap()
             .when(task.status == TaskStatus::Running && !blocked, |d| d.child(Spinner::new().xsmall().color(front)))
@@ -327,7 +327,7 @@ impl TaskCard {
             .rounded(px(9.))
             .bg(avatar_bg)
             .text_color(avatar_fg)
-            .text_size(px(13.))
+            .text_size(text(13.))
             .font_weight(FontWeight::BOLD)
             .child(letter);
         let row = h_flex()
@@ -559,7 +559,7 @@ impl TaskCard {
             .rounded(px(10.))
             .border_1()
             .border_color(t.border)
-            .text_size(px(12.))
+            .text_size(text(12.))
             .when(review.loading && list.is_none(), |d| d.child(spinning("변경 목록을 불러오는 중…")))
             .children(review.error.clone().map(|error| note().text_color(t.danger).child(error)))
             .when(list.is_some_and(|l| l.files.is_empty()) && !review.loading, |d| {
@@ -588,7 +588,7 @@ impl Render for TaskCard {
             .py(px(10.))
             .border_b_1()
             .border_color(t.border)
-            .text_size(px(13.))
+            .text_size(text(13.))
             .text_color(t.text_2)
             .child(div().font_weight(FontWeight::BOLD).text_color(t.text).child("작업 분배"))
             .child(format!("총괄이 {}개 작업을 맡겼어요", tasks.len()))
@@ -648,11 +648,11 @@ fn merge_box(t: &Tokens) -> Div {
         .border_1()
         .border_color(t.border)
         .bg(t.surface_2)
-        .text_size(px(12.))
+        .text_size(text(12.))
 }
 
 fn warn_box(t: &Tokens) -> Div {
-    merge_box(t).py_2().border_color(t.warn).bg(Hsla::from(t.warn).opacity(0.12)).text_size(px(12.5))
+    merge_box(t).py_2().border_color(t.warn).bg(Hsla::from(t.warn).opacity(0.12)).text_size(text(12.5))
 }
 
 /// Background and text of a status badge.

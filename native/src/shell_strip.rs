@@ -1,17 +1,29 @@
-//! The strip on top of the content card: the conversations' tabs, then the open files and diffs.
+//! A strip of tabs on top of a card: conversations and documents together, or one group in split mode.
 
 use gpui::{prelude::*, *};
-use gpui_component::{Icon, menu::ContextMenuExt as _};
+use gpui_component::{
+    Icon,
+    menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
+};
 use gpui_kit_assets::IconName;
 
 use crate::{
     code::{Doc, DocKind, OpenDoc},
     file_tree_rows::{FileIconKind, file_icon_kind},
     shell_frame::Frame,
-    shell_menu::{agent_menu, icon_button, tip},
+    shell_menu::{close_docs, icon_button, tip},
     shell_tabs::{base_name, waiting_keys},
-    theme::tokens,
+    terminal_panel::{Close, closing},
+    theme::{text, tokens},
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StripKind {
+    /// Conversations and documents together, or documents alone in split mode.
+    Main,
+    /// Conversations in the right card during split mode, with the close button.
+    Chats,
+}
 
 pub const HEIGHT: Pixels = px(30.);
 /// The card's inner radius, so the first tab follows the card's corner.
@@ -88,7 +100,10 @@ fn doc_icon(doc: &Doc) -> IconName {
 
 pub struct TabStrip {
     frame: Entity<Frame>,
+    kind: StripKind,
     tabs: Vec<Tab>,
+    /// Index of the first document tab when both groups share this strip.
+    divider_at: Option<usize>,
     scroll: ScrollHandle,
     #[cfg(test)]
     pub renders: usize,
@@ -96,11 +111,13 @@ pub struct TabStrip {
 }
 
 impl TabStrip {
-    pub fn new(frame: Entity<Frame>, cx: &mut Context<Self>) -> Self {
+    pub fn new(frame: Entity<Frame>, kind: StripKind, cx: &mut Context<Self>) -> Self {
         let subscription = cx.observe(&frame, |this, _, cx| this.refresh(cx));
         let mut this = Self {
             frame,
+            kind,
             tabs: Vec::new(),
+            divider_at: None,
             scroll: ScrollHandle::new(),
             #[cfg(test)]
             renders: 0,
@@ -115,39 +132,69 @@ impl TabStrip {
         self.tabs.iter().filter(|tab| tab.active).map(|tab| tab.id.to_string()).collect()
     }
 
+    #[cfg(test)]
+    pub fn ids(&self) -> Vec<String> {
+        self.tabs.iter().map(|tab| tab.id.to_string()).collect()
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let frame = self.frame.read(cx);
-        let state = &frame.store.read(cx).state;
-        let waiting = waiting_keys(state);
-        let shown = frame.tabs.shown(state);
-        let code = frame.code.read(cx);
-        let front = code.front();
-        let chats = frame.tabs.list(state).into_iter().map(|session| {
-            let lead = session.lead.is_some();
-            Tab {
-                target: Target::Chat(session.key.clone()),
-                id: format!("tab-{}", session.key).into(),
-                title: session.title.clone().into(),
-                note: None,
-                tip: if lead { format!("{} · 총괄", session.title).into() } else { session.title.clone().into() },
-                lead,
-                mark: match (waiting.contains(&session.key), session.busy) {
-                    (true, _) => Mark::Waiting,
-                    (_, true) => Mark::Busy,
-                    _ => Mark::None,
-                },
-                active: front.is_none() && shown == Some(&session.key),
+        let split = frame.is_split();
+        let (tabs, divider_at) = if self.kind == StripKind::Chats && !split {
+            (Vec::new(), None)
+        } else {
+            let state = &frame.store.read(cx).state;
+            let code = frame.code.read(cx);
+            let front = code.front();
+            let chat_tabs = || {
+                let waiting = waiting_keys(state);
+                let shown = frame.tabs.shown(state);
+                frame
+                    .tabs
+                    .list(state)
+                    .into_iter()
+                    .map(|session| {
+                        let lead = session.lead.is_some();
+                        Tab {
+                            target: Target::Chat(session.key.clone()),
+                            id: format!("tab-{}", session.key).into(),
+                            title: session.title.clone().into(),
+                            note: None,
+                            tip: if lead { format!("{} · 총괄", session.title).into() } else { session.title.clone().into() },
+                            lead,
+                            mark: match (waiting.contains(&session.key), session.busy) {
+                                (true, _) => Mark::Waiting,
+                                (_, true) => Mark::Busy,
+                                _ => Mark::None,
+                            },
+                            active: (split || front.is_none()) && shown == Some(&session.key),
+                        }
+                    })
+                    .collect::<Vec<_>>()
+            };
+            match (self.kind, split) {
+                (StripKind::Chats, true) => (chat_tabs(), None),
+                (StripKind::Main, true) => (doc_tabs(code.docs(), front), None),
+                (StripKind::Main, false) => {
+                    let mut tabs = chat_tabs();
+                    let docs = doc_tabs(code.docs(), front);
+                    let divider_at = (!tabs.is_empty() && !docs.is_empty()).then_some(tabs.len());
+                    tabs.extend(docs);
+                    (tabs, divider_at)
+                }
+                (StripKind::Chats, false) => unreachable!(),
             }
-        });
-        let tabs: Vec<Tab> = chats.chain(doc_tabs(code.docs(), front)).collect();
-        if tabs == self.tabs {
+        };
+        if tabs == self.tabs && divider_at == self.divider_at {
             return;
         }
         let place = |tabs: &[Tab]| tabs.iter().position(|tab| tab.active).map(|at| (at, tabs.len()));
         if let Some((at, _)) = place(&tabs).filter(|place_now| Some(*place_now) != place(&self.tabs)) {
-            self.scroll.scroll_to_item(at);
+            let item = at + usize::from(divider_at.is_some_and(|div| at >= div));
+            self.scroll.scroll_to_item(item);
         }
         self.tabs = tabs;
+        self.divider_at = divider_at;
         cx.notify();
     }
 
@@ -169,6 +216,7 @@ impl TabStrip {
             });
         };
         let middle = close.clone();
+        let (menu_frame, menu_target) = (self.frame.clone(), tab.target.clone());
         let icon = Icon::new(match &tab.target {
             Target::Doc(doc) => doc_icon(doc),
             Target::Chat(_) if tab.lead => IconName::Workflow,
@@ -197,7 +245,7 @@ impl TabStrip {
             .pl(px(10.))
             .pr(px(4.))
             .cursor_pointer()
-            .text_size(px(12.))
+            .text_size(text(12.))
             .text_color(t.muted)
             .map(|d| match tab.active {
                 true => d.rounded_t(RADIUS).bg(t.bg).text_color(t.text),
@@ -212,7 +260,7 @@ impl TabStrip {
             })
             .child(icon.size(px(13.)).flex_none().text_color(icon_color))
             .child(div().min_w_0().truncate().child(tab.title.clone()))
-            .children(tab.note.clone().map(|note| div().min_w_0().truncate().text_size(px(11.)).text_color(t.muted).child(note)))
+            .children(tab.note.clone().map(|note| div().min_w_0().truncate().text_size(text(11.)).text_color(t.muted).child(note)))
             .when(tab.mark == Mark::Waiting, |d| d.child(Icon::new(IconName::Lock).size(px(11.)).flex_none().text_color(t.warn)))
             .when(tab.mark == Mark::Busy, |d| d.child(dot(t.accent)))
             .child(
@@ -245,7 +293,46 @@ impl TabStrip {
                             .child(Icon::new(IconName::Close).size(px(12.))),
                     ),
             )
+            .context_menu(move |menu, _, cx| tab_menu(menu, &menu_frame, &menu_target, cx))
+            .occlude(true)
     }
+}
+
+fn menu_entries(len: usize, at: Option<usize>) -> [(&'static str, Close, bool); 5] {
+    [
+        ("닫기", Close::One),
+        ("다른 탭 모두 닫기", Close::Others),
+        ("왼쪽 닫기", Close::Left),
+        ("오른쪽 닫기", Close::Right),
+        ("모두 닫기", Close::All),
+    ]
+    .map(|(label, what)| (label, what, at.is_none_or(|at| closing(len, at, what).is_empty())))
+}
+
+fn tab_menu(menu: PopupMenu, frame: &Entity<Frame>, target: &Target, cx: &App) -> PopupMenu {
+    let (len, at) = {
+        let frame = frame.read(cx);
+        match target {
+            Target::Chat(key) => {
+                let store = frame.store.read(cx);
+                let key = store.current_key(key);
+                let list = frame.tabs.list(&store.state);
+                (list.len(), list.iter().position(|s| s.key == key))
+            }
+            Target::Doc(doc) => {
+                let docs = frame.code.read(cx).docs();
+                (docs.len(), docs.iter().position(|open| open.doc == *doc))
+            }
+        }
+    };
+    menu_entries(len, at).into_iter().fold(menu, |menu, (label, what, disabled)| {
+        let (frame, target) = (frame.clone(), target.clone());
+        let item = PopupMenuItem::new(label).disabled(disabled);
+        menu.item(item.on_click(move |_, window, cx| match &target {
+            Target::Chat(key) => frame.update(cx, |frame, cx| frame.close_tabs(key, what, cx)),
+            Target::Doc(doc) => close_docs(&frame, doc, what, window, cx),
+        }))
+    })
 }
 
 impl Render for TabStrip {
@@ -254,30 +341,54 @@ impl Render for TabStrip {
         {
             self.renders += 1;
         }
-        let (frame, menu_frame) = (self.frame.clone(), self.frame.clone());
-        let add = icon_button("new-tab", IconName::Plus, 14., 30., cx)
-            .rounded_none()
-            .cursor_pointer()
-            .named("새 대화 (오른쪽 클릭: 에이전트 고르기)")
-            .on_click(move |_, _, cx| frame.update(cx, |frame, cx| frame.new_chat(None, cx)))
-            .context_menu(move |menu, _, cx| agent_menu(&menu_frame, menu, cx))
-            .occlude(true);
+        let t = tokens(cx);
+        let mut children: Vec<AnyElement> = Vec::with_capacity(self.tabs.len() + usize::from(self.divider_at.is_some()));
+        for (i, tab) in self.tabs.iter().enumerate() {
+            if self.divider_at == Some(i) {
+                children.push(
+                    div()
+                        .debug_selector(|| "tab-divider".into())
+                        .flex_none()
+                        .self_center()
+                        .w(px(1.))
+                        .h(px(14.))
+                        .mx(px(8.))
+                        .bg(t.border)
+                        .into_any_element(),
+                );
+            }
+            children.push(self.tab(tab, cx).into_any_element());
+        }
+        let close = (self.kind == StripKind::Chats).then(|| {
+            let frame = self.frame.clone();
+            div().flex().flex_none().items_center().px(px(4.)).child(
+                icon_button("close-chat-beside", IconName::Close, 14., 26., cx)
+                    .cursor_pointer()
+                    .named("대화 옆에 보기 닫기")
+                    .on_click(move |_, _, cx| frame.update(cx, Frame::toggle_chat_beside)),
+            )
+        });
+        let id = match self.kind {
+            StripKind::Main => "tabs",
+            StripKind::Chats => "dock-tabs",
+        };
         div()
             .flex()
             .size_full()
             .rounded_t(RADIUS)
-            .bg(tokens(cx).sidebar)
+            .bg(t.sidebar)
             .child(
                 div()
-                    .id("tabs")
+                    .id(id)
                     .flex()
+                    .flex_1()
                     .h_full()
                     .min_w_0()
                     .overflow_x_scroll()
                     .track_scroll(&self.scroll)
-                    .children(self.tabs.iter().map(|tab| self.tab(tab, cx))),
+                    .children(children),
             )
-            .child(add)
+            .children(close)
     }
 }
 
@@ -304,5 +415,15 @@ mod tests {
         assert_eq!(shown(4), ("lib.rs", None, "src/lib.rs · 0123456"));
         assert!(tabs[3].mark == Mark::Dirty && tabs[2].mark == Mark::None);
         assert_eq!(tabs.iter().map(|tab| tab.active).collect::<Vec<_>>(), [false, true, false, false, false]);
+    }
+
+    #[test]
+    fn menu_entries_disable_actions_that_close_nothing() {
+        let disabled = |len, at| menu_entries(len, at).map(|(_, _, off)| off);
+        assert_eq!(disabled(1, Some(0)), [false, true, true, true, false]);
+        assert_eq!(disabled(3, Some(0)), [false, false, true, false, false]);
+        assert_eq!(disabled(3, Some(1)), [false, false, false, false, false]);
+        assert_eq!(disabled(3, Some(2)), [false, false, false, true, false]);
+        assert_eq!(disabled(3, None), [true, true, true, true, true]);
     }
 }

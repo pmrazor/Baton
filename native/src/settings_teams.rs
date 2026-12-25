@@ -24,7 +24,7 @@ use crate::{
     store_api::Reply,
     team_edit::{self, Choice, ImportChoice, ImportItem, Known, Options},
     team_picker::usable_teams,
-    theme::tokens,
+    theme::{text, tokens},
 };
 
 /// Key context of the panel.
@@ -521,7 +521,7 @@ impl TeamsPanel {
 
     fn error_line(&self, cx: &App) -> Option<Div> {
         let t = tokens(cx);
-        let line = div().debug_selector(|| "team-error".into()).text_size(px(12.5)).text_color(t.danger);
+        let line = div().debug_selector(|| "team-error".into()).text_size(text(12.5)).text_color(t.danger);
         self.error.clone().map(|error| line.child(error))
     }
 
@@ -532,8 +532,8 @@ impl TeamsPanel {
             .items_center()
             .gap(px(8.))
             .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(name.to_owned()))
-            .when(builtin, |line| line.child(div().flex_none().text_size(px(12.)).text_color(t.muted).child("기본 제공")))
-            .child(div().flex_none().text_size(px(12.5)).text_color(t.muted).child(extra))
+            .when(builtin, |line| line.child(div().flex_none().text_size(text(12.)).text_color(t.muted).child("기본 제공")))
+            .child(div().flex_none().text_size(text(12.5)).text_color(t.muted).child(extra))
     }
 
     fn list(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -576,7 +576,7 @@ impl TeamsPanel {
                 .flex_1()
                 .min_w_0()
                 .child(Self::name_line(&team.name, team.builtin, team_edit::summary(&team), cx))
-                .child(div().truncate().text_size(px(12.5)).text_color(t.muted).child(team_edit::member_names(&team)));
+                .child(div().truncate().text_size(text(12.5)).text_color(t.muted).child(team_edit::member_names(&team)));
             let row = settings::list_row(cx).py(px(10.)).gap(px(6.)).child(text);
             if team.builtin {
                 let copy = self.button(format!("team-copy-{i}"), cx, copy);
@@ -746,7 +746,7 @@ impl TeamsPanel {
         let t = tokens(cx);
         let team = &editor.team;
         let field = |label: &'static str| {
-            div().flex().flex_col().gap(px(4.)).child(div().text_size(px(12.5)).text_color(t.muted).child(label))
+            div().flex().flex_col().gap(px(4.)).child(div().text_size(text(12.5)).text_color(t.muted).child(label))
         };
         let isolation = Select {
             id: "team-isolation".into(),
@@ -822,7 +822,7 @@ impl TeamsPanel {
 
     fn import_view(&self, file: &str, items: &[ImportItem], choices: &[ImportChoice], cx: &mut Context<Self>) -> Vec<AnyElement> {
         let t = tokens(cx);
-        let small = |text: String| div().text_size(px(12.5)).text_color(t.muted).child(text);
+        let small = |text: String| div().text_size(crate::theme::text(12.5)).text_color(t.muted).child(text);
         let rows: Vec<_> = items
             .iter()
             .zip(choices)
@@ -906,7 +906,7 @@ impl Render for TeamsPanel {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .text_size(px(13.5))
+            .text_size(text(13.5))
             .children(parts)
     }
 }

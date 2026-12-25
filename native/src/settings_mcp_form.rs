@@ -15,7 +15,7 @@ use crate::{
     mcp_edit::{self, Draft, Errors, Format, Import},
     settings,
     settings_mcp::{McpPanel, View, button, check_banner, failed_check, failure, segments, title},
-    theme::{MONO_FONT, tokens},
+    theme::{MONO_FONT, text, tokens},
 };
 
 const JSON_EXAMPLE: &str = r#"{
@@ -376,7 +376,7 @@ impl McpPanel {
         page.child(self.render_pairs(form, cx))
             .child(
                 div().my(px(10.)).flex().debug_selector(|| "mcp-form-enabled".into()).child(
-                    Checkbox::new("mcp-form-enabled").text_size(px(12.5)).checked(form.enabled).label("이 서버 사용").on_change(
+                    Checkbox::new("mcp-form-enabled").text_size(text(12.5)).checked(form.enabled).label("이 서버 사용").on_change(
                         cx.listener(|this, on: &bool, _, cx| {
                             if let Some(form) = this.form() {
                                 form.enabled = *on;
@@ -455,7 +455,7 @@ impl McpPanel {
         let intro = "Claude·Cursor 형식의 JSON, VS Code의 servers JSON, Codex의 TOML([mcp_servers.이름])을 붙여 넣어 주세요. 형식은 자동으로 알아봐요.";
         let found = import.preview.as_ref().and_then(|preview| preview.as_ref().ok()).map_or(0, |found| found.servers.len());
         let example = |name: &'static str, text: &'static str| {
-            let code = div().px(px(10.)).py(px(8.)).rounded(px(8.)).bg(t.code_bg).font_family(MONO_FONT).text_size(px(12.));
+            let code = div().px(px(10.)).py(px(8.)).rounded(px(8.)).bg(t.code_bg).font_family(MONO_FONT).text_size(crate::theme::text(12.));
             div().mt(px(6.)).child(settings::note(name, cx).mb(px(4.))).child(code.child(text))
         };
         let examples = button("mcp-examples".into())

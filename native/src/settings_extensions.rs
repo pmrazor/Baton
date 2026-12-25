@@ -19,7 +19,7 @@ use crate::{
     prefs::Prefs,
     settings,
     store_api::Reply,
-    theme::{MONO_FONT, tokens},
+    theme::{MONO_FONT, text, tokens},
     themes::{self, Themes},
 };
 
@@ -249,7 +249,7 @@ impl ExtensionsPanel {
             .child(div().font_weight(FontWeight::MEDIUM).child(shown.name.to_owned()))
             .child(settings::note(format!("v{}", shown.version), cx).font_family(MONO_FONT))
             .children(shown.publisher.map(|publisher| settings::note(format!("· {publisher}"), cx)))
-            .child(div().px(px(6.)).rounded_full().bg(t.surface_3).text_size(px(12.)).text_color(t.text_2).child("테마"));
+            .child(div().px(px(6.)).rounded_full().bg(t.surface_3).text_size(text(12.)).text_color(t.text_2).child("테마"));
         let selector = format!("{list}-{}", shown.id);
         let text = div()
             .flex_1()
@@ -305,7 +305,7 @@ impl ExtensionsPanel {
             .child(
                 div().flex_none().debug_selector(move || selector.clone()).child(
                     Checkbox::new(toggle)
-                        .text_size(px(12.5))
+                        .text_size(text(12.5))
                         .checked(extension.enabled)
                         .disabled(busy.is_some())
                         .label(if extension.enabled { "사용" } else { "사용 안 함" })
@@ -340,7 +340,7 @@ impl ExtensionsPanel {
         let fresh = there.is_some() && self.fresh.as_ref() == Some(&entry.id);
         let row = self.row(LIST, shown, false, cx).child(action);
         div().child(row).when(fresh, |row| {
-            let hint = div().py(px(6.)).text_size(px(12.5)).child("설정 → 화면에서 고를 수 있어요");
+            let hint = div().py(px(6.)).text_size(text(12.5)).child("설정 → 화면에서 고를 수 있어요");
             row.child(hint.debug_selector(|| "theme-installed".into()))
         })
     }
@@ -375,7 +375,7 @@ impl ExtensionsPanel {
 }
 
 fn failure(text: &str, cx: &App) -> Div {
-    div().py(px(4.)).text_size(px(12.5)).text_color(tokens(cx).danger).child(text.to_owned())
+    div().py(px(4.)).text_size(crate::theme::text(12.5)).text_color(tokens(cx).danger).child(text.to_owned())
 }
 
 impl Render for ExtensionsPanel {
@@ -405,11 +405,11 @@ impl Render for ExtensionsPanel {
             // Room for the button's focus ring, which the scrolling body would cut off.
             .child(div().pt(px(3.)).pr(px(3.)).flex().items_center().justify_between().child(settings::heading("확장", cx).mt_0().mb_0()).child(refresh))
             .child(settings::note("언어별 코드 색은 기본으로 들어 있어서 테마 확장만 보여요.", cx).mt(px(4.)))
-            .child(settings::note("레지스트리 URL", cx).mt(px(10.)).mb(px(4.)).text_size(px(12.)))
+            .child(settings::note("레지스트리 URL", cx).mt(px(10.)).mb(px(4.)).text_size(text(12.)))
             .child(Input::new(&self.address).small())
             .child(
                 div().mt(px(10.)).child(
-                    Input::new(&self.search).prefix(Icon::new(IconName::Search).size(px(14.)).text_color(t.muted)),
+                    Input::new(&self.search).focus_bordered(false).prefix(Icon::new(IconName::Search).size(px(14.)).text_color(t.muted)),
                 ),
             )
             .children(self.action_error.as_ref().map(|error| failure(error, cx).debug_selector(|| "action-error".into())))

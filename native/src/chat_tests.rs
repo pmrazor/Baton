@@ -30,6 +30,7 @@ fn chat(cx: &mut TestAppContext) -> (Chat, &mut VisualTestContext) {
 fn window<'a>(store: &Entity<Store>, key: &str, cx: &'a mut TestAppContext) -> (Entity<ChatPane>, &'a mut VisualTestContext) {
     let mut pane = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
+        theme::apply(window, cx);
         let view = cx.new(|cx| ChatPane::new(store.clone(), key.into(), window, cx));
         window.focus(&view.focus_handle(cx), cx);
         pane = Some(view.clone());
@@ -559,6 +560,22 @@ fn the_scrollbar_hardly_changes_while_scrolling_up_for_the_first_time(cx: &mut T
 }
 
 #[gpui::test]
+fn heights_match_drawn_rows_at_large_font_size(cx: &mut TestAppContext) {
+    let (pane, cx) = show(long_chat(60), cx);
+    cx.update(|window, cx| {
+        theme::apply(window, cx);
+        theme::set_font_size(theme::FontSize::Large, cx);
+    });
+    settle(cx);
+    let total = |heights: Vec<f32>| heights.iter().sum::<f32>();
+    let estimated = total(pane.read_with(cx, |pane, _| pane.heights.heights()));
+    let drift = scroll_through(&pane, cx);
+    let real = total(pane.read_with(cx, |pane, _| pane.heights.drawn_heights().0));
+    assert!((estimated / real - 1.).abs() < 0.05, "{estimated} for {real}");
+    assert!(drift.most < 0.05 && drift.place < 0.03, "{drift:?}");
+}
+
+#[gpui::test]
 fn scrolling_up_keeps_the_rows_in_view_where_they_are(cx: &mut TestAppContext) {
     let (pane, cx) = show(long_chat(60), cx);
     let place = |cx: &mut VisualTestContext, item: usize| {
@@ -708,4 +725,87 @@ fn measure_a_very_long_chat(cx: &mut TestAppContext) {
     let started = std::time::Instant::now();
     pane.read_with(cx, |pane, _| pane.heights.set_width(500., (28., 20.)));
     println!("another width: {:?}", started.elapsed());
+}
+
+// ---- code block language labels ----
+
+#[test]
+fn code_lang_extracts_lowercased_first_word() {
+    assert_eq!(code_lang(Some("java")).as_deref(), Some("java"));
+    assert_eq!(code_lang(Some("Java title=\"Main.java\"")).as_deref(), Some("java"));
+    assert_eq!(code_lang(Some("PYTHON")).as_deref(), Some("python"));
+    assert_eq!(code_lang(Some("  zsh -x  ")).as_deref(), Some("zsh"));
+    assert_eq!(code_lang(Some("")), None);
+    assert_eq!(code_lang(Some("   ")), None);
+    assert_eq!(code_lang(None), None);
+}
+
+#[gpui::test]
+fn code_block_language_label_sits_at_bottom_right(cx: &mut TestAppContext) {
+    cx.update(gpui_component::init);
+    struct BlockHost {
+        state: Entity<TextViewState>,
+        width: Pixels,
+    }
+    impl Render for BlockHost {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().w(self.width).child(markdown(&self.state, 15., cx))
+        }
+    }
+    let check = |source: &str, width: f32, font: theme::FontSize, cx: &mut TestAppContext| {
+        let mut host_ent = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            theme::apply(window, cx);
+            theme::set_font_size(font, cx);
+            let state = cx.new(|cx| TextViewState::markdown(source, cx));
+            let host = cx.new(|_| BlockHost { state, width: px(width) });
+            host_ent = Some(host.clone());
+            Root::new(host, window, cx)
+        });
+        cx.run_until_parked();
+        PAINTED_CODE_LANGS.with(|painted| painted.borrow_mut().clear());
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        let host = host_ent.unwrap();
+        let bounds = host.read_with(cx, |host, cx| host.state.read(cx).bounds());
+        let painted = PAINTED_CODE_LANGS.with(|painted| painted.borrow().clone());
+        (bounds, painted)
+    };
+
+    let long_py = format!("```python\nvalue = {}\nprint(value)\n```", "x + ".repeat(50));
+    let short_java = "```java\nSystem.out.println(\"hi\");\n```";
+    let unlabelled = "```\nplain output line\n```";
+    let mixed = "```Java title=\"Main.java\"\nint x = 1;\n```";
+
+    for (font, width) in [(theme::FontSize::Medium, 764.), (theme::FontSize::Large, 764.), (theme::FontSize::Medium, 380.)] {
+        let (short_bounds, short_labels) = check(short_java, width, font, cx);
+        assert_eq!(short_labels.len(), 1, "{font:?} w={width}");
+        let (lang, label, copy) = &short_labels[0];
+        assert_eq!(lang.as_ref(), "java");
+        let gap_bottom = short_bounds.bottom() - label.bottom();
+        let gap_right = short_bounds.right() - label.right();
+        assert!(gap_bottom >= px(2.) && gap_bottom <= px(14.), "{font:?} w={width}: bottom gap {gap_bottom:?} ({short_bounds:?} vs {label:?})");
+        assert!(gap_right >= px(2.) && gap_right <= px(18.), "{font:?} w={width}: right gap {gap_right:?} ({short_bounds:?} vs {label:?})");
+        assert!(label.top() >= copy.bottom(), "{font:?} w={width}: label {label:?} overlaps copy {copy:?}");
+
+        let (long_bounds, long_labels) = check(&long_py, width, font, cx);
+        assert!(long_bounds.size.height > short_bounds.size.height + px(30.), "{font:?} w={width}: {short_bounds:?} vs {long_bounds:?}");
+        assert_eq!(long_labels.len(), 1);
+        let (lang, label, copy) = &long_labels[0];
+        assert_eq!(lang.as_ref(), "python");
+        let gap_bottom = long_bounds.bottom() - label.bottom();
+        let gap_right = long_bounds.right() - label.right();
+        assert!(gap_bottom >= px(2.) && gap_bottom <= px(14.), "{font:?} w={width}: wrapped bottom gap {gap_bottom:?} ({long_bounds:?} vs {label:?})");
+        assert!(gap_right >= px(2.) && gap_right <= px(18.), "{font:?} w={width}: wrapped right gap {gap_right:?}");
+        assert!(label.top() >= copy.bottom(), "{font:?} w={width}: wrapped label {label:?} overlaps copy {copy:?}");
+    }
+
+    let (_, none_labels) = check(unlabelled, 764., theme::FontSize::Medium, cx);
+    assert!(none_labels.is_empty(), "unlabelled block drew {none_labels:?}");
+
+    let (_, mixed_labels) = check(mixed, 764., theme::FontSize::Medium, cx);
+    assert_eq!(mixed_labels.len(), 1);
+    assert_eq!(mixed_labels[0].0.as_ref(), "java");
 }

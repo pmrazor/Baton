@@ -8,7 +8,7 @@ use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
 use baton_model::{ChatItem, ItemChange, Session};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme as _, h_flex, input,
+    ActiveTheme as _, Theme, h_flex, input,
     scroll::{AutoScroll, ScrollableElement as _},
 };
 use gpui_kit_assets::IconName;
@@ -20,7 +20,7 @@ use crate::{
     shell_menu::icon_button,
     shell_strip::RADIUS,
     store::{Store, StoreEvent},
-    theme::tokens,
+    theme::{text, tokens},
 };
 
 pub const HEAD_HEIGHT: Pixels = px(30.);
@@ -91,7 +91,7 @@ impl Render for PanelHead {
                 .items_center()
                 .h_full()
                 .px(px(14.))
-                .text_size(px(12.))
+                .text_size(text(12.))
                 .text_color(if active { t.text } else { t.muted })
                 .when(active, |d| d.rounded_t(RADIUS).bg(t.bg))
                 .when(!active && !disabled, |d| d.hover(|style| style.text_color(t.text_2)))
@@ -199,7 +199,7 @@ impl Render for PanelPage {
                 .items_center()
                 .justify_center()
                 .p(px(24.))
-                .text_size(px(13.))
+                .text_size(text(13.))
                 .text_color(t.muted)
                 .child("표시할 대화가 없어요."),
             Shown::Activity { view, .. } => page.child(view.clone()),
@@ -223,16 +223,17 @@ struct ActivityView {
     /// How often "더 보기" was pressed in the expanded calls, and what they show; by item.
     open: HashMap<usize, (usize, Option<Rc<Details>>)>,
     list: ListState,
+    font_sizes: (Pixels, Pixels),
     #[cfg(test)]
     renders: usize,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl EventEmitter<OpenDiff> for ActivityView {}
 
 impl ActivityView {
     fn new(store: Entity<Store>, key: String, cx: &mut Context<Self>) -> Self {
-        let _subscription = cx.subscribe(&store, |this, store, event: &StoreEvent, cx| {
+        let sub = cx.subscribe(&store, |this, store, event: &StoreEvent, cx| {
             let StoreEvent::Changed(changes) = event;
             let key = store.read(cx).current_key(&this.key);
             if key != this.key {
@@ -242,6 +243,14 @@ impl ActivityView {
                 this.update_items(change.items, cx);
             }
         });
+        let fonts = cx.observe_global::<Theme>(|this, cx| {
+            let now = (cx.theme().font_size, cx.theme().mono_font_size);
+            if now != this.font_sizes {
+                this.font_sizes = now;
+                this.list.remeasure();
+                cx.notify();
+            }
+        });
         let mut this = Self {
             store,
             key,
@@ -249,9 +258,10 @@ impl ActivityView {
             items: 0,
             open: HashMap::new(),
             list: ListState::new(0, ListAlignment::Top, OVERDRAW),
+            font_sizes: (cx.theme().font_size, cx.theme().mono_font_size),
             #[cfg(test)]
             renders: 0,
-            _subscription,
+            _subscriptions: [sub, fonts],
         };
         this.update_items(ItemChange::From(0), cx);
         this
@@ -309,7 +319,7 @@ impl ActivityView {
             (*level, shown.get_or_insert_with(|| Rc::new(details(item, *level, &session.cwd))).clone())
         });
         // The height of a line in the React app, where the row is a button.
-        in_column(div().line_height(px(20.)).child(tool_row(row, ix, item, opened, cx)))
+        in_column(div().line_height(text(20.)).child(tool_row(row, ix, item, opened, cx)))
             .debug_selector(|| format!("activity-{row}"))
             .pt(px(if row == 0 { 28. } else { 14. }))
             .when(row + 1 == self.tools.len(), |d| d.pb(px(20.)))
@@ -372,15 +382,24 @@ struct LogsView {
     autoscroll: AutoScroll,
     /// The lines drawn last, to find what is under the pointer.
     layouts: Rc<RefCell<HashMap<usize, TextLayout>>>,
-    _subscription: Subscription,
+    font_sizes: (Pixels, Pixels),
+    _subscriptions: [Subscription; 2],
 }
 
 impl LogsView {
     fn new(store: Entity<Store>, agent: String, focus: FocusHandle, cx: &mut Context<Self>) -> Self {
-        let _subscription = cx.subscribe(&store, |this, _, event: &StoreEvent, cx| {
+        let sub = cx.subscribe(&store, |this, _, event: &StoreEvent, cx| {
             let StoreEvent::Changed(changes) = event;
             if let Some(added) = changes.logs.get(&this.agent) {
                 this.add(*added, cx);
+            }
+        });
+        let fonts = cx.observe_global::<Theme>(|this, cx| {
+            let now = (cx.theme().font_size, cx.theme().mono_font_size);
+            if now != this.font_sizes {
+                this.font_sizes = now;
+                this.list.remeasure();
+                cx.notify();
             }
         });
         let mut this = Self {
@@ -394,7 +413,8 @@ impl LogsView {
             dragging: None,
             autoscroll: AutoScroll::default(),
             layouts: Rc::default(),
-            _subscription,
+            font_sizes: (cx.theme().font_size, cx.theme().mono_font_size),
+            _subscriptions: [sub, fonts],
         };
         this.lines = this.log(cx).len();
         this.list.reset(this.lines.max(1));
@@ -610,9 +630,9 @@ impl Render for LogsView {
             .relative()
             .size_full()
             .font_family(cx.theme().mono_font_family.clone())
-            .text_size(px(11.5))
+            .text_size(text(11.5))
             // 1.55 of the text's size, rounded down as WebKit does.
-            .line_height(px(17.))
+            .line_height(text(17.))
             .child(rows.size_full())
             .child(tracker.absolute().size_0())
             .vertical_scrollbar(&self.list)

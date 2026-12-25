@@ -2,16 +2,96 @@
 
 use std::borrow::Cow;
 
-use gpui::{App, Global, Hsla, Rgba, Window, WindowAppearance, px, rgb, rgba, transparent_black};
+use gpui::{App, Global, Hsla, Rems, Rgba, Window, WindowAppearance, px, rems, rgb, rgba, transparent_black};
 use gpui_component::{ActiveTheme as _, Theme, ThemeMode, highlighter::SyntaxColors};
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 
-use crate::themes;
+use crate::{prefs::Prefs, themes};
 
 /// The families of the bundled fonts, as named inside the files.
 const UI_FONT: &str = "Pretendard";
 /// JetBrains Mono with Hangul from D2Coding, made by `scripts/build-mono-font.py`.
 pub const MONO_FONT: &str = "Baton Mono";
+
+pub const BASE_FONT_SIZE: f32 = 14.;
+pub const BASE_MONO_SIZE: f32 = 12.5;
+pub const FONT_SIZE_KEY: &str = "fontSize";
+pub const FONT_SCALE_SMALL: f32 = 0.92;
+pub const FONT_SCALE_MEDIUM: f32 = 1.;
+pub const FONT_SCALE_LARGE: f32 = 1.12;
+
+/// User-selectable text size preset, stored under [`FONT_SIZE_KEY`] in [`Prefs`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FontSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl FontSize {
+    pub const ALL: [Self; 3] = [Self::Small, Self::Medium, Self::Large];
+
+    pub fn factor(self) -> f32 {
+        match self {
+            Self::Small => FONT_SCALE_SMALL,
+            Self::Medium => FONT_SCALE_MEDIUM,
+            Self::Large => FONT_SCALE_LARGE,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Medium => "medium",
+            Self::Large => "large",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Small => "소",
+            Self::Medium => "중",
+            Self::Large => "대",
+        }
+    }
+
+    pub fn from_pref(value: &Value) -> Self {
+        match value.as_str() {
+            Some("small") => Self::Small,
+            Some("large") => Self::Large,
+            _ => Self::Medium,
+        }
+    }
+}
+
+/// Converts a base pixel text size (designed at 14 px rem) into rems so every text scales with [`FontSize`].
+pub fn text(size: f32) -> Rems {
+    rems(size / BASE_FONT_SIZE)
+}
+
+pub fn font_size(cx: &App) -> FontSize {
+    FontSize::from_pref(&Prefs::get(FONT_SIZE_KEY, cx))
+}
+
+pub fn font_scale(cx: &App) -> f32 {
+    font_size(cx).factor()
+}
+
+/// Applies the saved [`FontSize`] to the component theme and refreshes every window.
+pub fn apply_font_size(cx: &mut App) {
+    let scale = font_scale(cx);
+    Theme::update(cx, |theme| {
+        theme.font_size = px(BASE_FONT_SIZE * scale);
+        theme.mono_font_size = px(BASE_MONO_SIZE * scale);
+    });
+}
+
+/// Saves and immediately applies a new [`FontSize`] preset.
+pub fn set_font_size(size: FontSize, cx: &mut App) {
+    Prefs::set(FONT_SIZE_KEY, json!(size.id()), cx);
+    apply_font_size(cx);
+}
 
 /// Static faces only: shaping a variable font is much slower. There is no italic mono face; text
 /// that asks for one gets an upright face (or one the system slants).
@@ -286,14 +366,15 @@ pub fn show(look: Look, cx: &mut App) {
     }
     let (t, custom, syntax) = (look.tokens, look.custom, syntax_colours(&look.syntax));
     let mode = if look.dark { ThemeMode::Dark } else { ThemeMode::Light };
+    let scale = font_scale(cx);
     cx.set_global(look);
     Theme::change(mode, None, cx);
     Theme::update(cx, |theme| {
         let c = |color: Rgba| Hsla::from(color);
         theme.font_family = UI_FONT.into();
         theme.mono_font_family = MONO_FONT.into();
-        theme.font_size = px(14.);
-        theme.mono_font_size = px(12.5);
+        theme.font_size = px(BASE_FONT_SIZE * scale);
+        theme.mono_font_size = px(BASE_MONO_SIZE * scale);
         theme.radius = px(8.);
         theme.background = c(t.bg);
         theme.foreground = c(t.text);
@@ -535,5 +616,47 @@ mod tests {
                 0x86868b, 0xd93f3a, 0x2e9b5a, 0xc98a12, 0x2f6fed, 0x5a48d0, 0x1b8a9b, 0x3c3c40,
             ]
         );
+    }
+
+    #[gpui::test]
+    fn font_size_pref_loads_saves_and_defaults_invalid(cx: &mut TestAppContext) {
+        let folder = std::env::temp_dir().join(format!("baton-font-pref-{}", std::process::id()));
+        let path = folder.join("prefs.json");
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            Prefs::load(path.clone(), cx);
+            assert_eq!(font_size(cx), FontSize::Medium);
+            for invalid in [json!("huge"), json!(42), Value::Null, json!({})] {
+                assert_eq!(FontSize::from_pref(&invalid), FontSize::Medium);
+            }
+            set_font_size(FontSize::Large, cx);
+            assert_eq!(Prefs::get(FONT_SIZE_KEY, cx), json!("large"));
+            assert_eq!(cx.theme().font_size, px(BASE_FONT_SIZE * FONT_SCALE_LARGE));
+            assert_eq!(cx.theme().mono_font_size, px(BASE_MONO_SIZE * FONT_SCALE_LARGE));
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            Prefs::load(path, cx);
+            assert_eq!(font_size(cx), FontSize::Large);
+            set_font_size(FontSize::Small, cx);
+            assert_eq!(Prefs::get(FONT_SIZE_KEY, cx), json!("small"));
+            assert_eq!(cx.theme().font_size, px(BASE_FONT_SIZE * FONT_SCALE_SMALL));
+            assert_eq!(cx.theme().mono_font_size, px(BASE_MONO_SIZE * FONT_SCALE_SMALL));
+            set_font_size(FontSize::Medium, cx);
+            assert_eq!(Prefs::get(FONT_SIZE_KEY, cx), json!("medium"));
+        });
+        cx.run_until_parked();
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn medium_matches_original_sizes() {
+        assert_eq!(FontSize::Medium.factor(), 1.);
+        assert_eq!(BASE_FONT_SIZE, 14.);
+        assert_eq!(BASE_MONO_SIZE, 12.5);
+        assert_eq!(crate::terminal_paint::font_size(1.), px(13.));
+        for size in [10.5, 11., 11.5, 12., 12.5, 13., 13.5, 14., 14.5, 15., 19.375, 24.] {
+            assert!((text(size).to_pixels(px(14.)) - px(size)).abs() < px(1e-4), "size {size}");
+        }
     }
 }

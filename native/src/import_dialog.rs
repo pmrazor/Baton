@@ -17,7 +17,7 @@ use crate::{
     shell_frame::Frame,
     shell_menu::tip,
     shell_tabs::base_name,
-    theme::{Tokens, tokens},
+    theme::{Tokens, text, tokens},
 };
 
 actions!(baton_import, [OpenImport]);
@@ -354,11 +354,11 @@ impl ImportDialog {
                     .when(!can_choose(folder), |name| name.text_color(t.muted))
                     .child(name),
             )
-            .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(t.muted).child(folder.path.clone()));
+            .child(div().flex_1().min_w_0().truncate().text_size(text(12.)).text_color(t.muted).child(folder.path.clone()));
         let counts = div()
             .id(("import-counts", at))
             .flex_none()
-            .text_size(px(12.))
+            .text_size(text(12.))
             .text_color(if can_choose(folder) { t.text_2 } else { t.muted })
             .when(folder.diverged > 0, |counts| counts.tooltip(tip(LEFT_OUT)))
             .child(counts(folder));
@@ -459,7 +459,7 @@ impl ImportDialog {
                         .p(px(8.))
                         .rounded(px(8.))
                         .bg(t.code_bg)
-                        .text_size(px(12.))
+                        .text_size(crate::theme::text(12.))
                         .children(lines),
                 )
         });
@@ -538,7 +538,7 @@ impl Render for ImportDialog {
             .flex_col()
             .w_full()
             .gap(px(14.))
-            .text_size(px(13.))
+            .text_size(text(13.))
             .text_color(t.text)
             .when(explain, |view| view.child(div().text_color(t.muted).line_height(relative(1.5)).child(EXPLANATION)))
             .child(body)

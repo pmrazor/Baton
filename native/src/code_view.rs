@@ -27,7 +27,7 @@ use crate::{
     code_diff,
     code_text::{self, Mark, MarkKind, blame_line, from_disk, language, marks_in, offset_of, to_disk},
     shell_menu::{Trigger, icon_button},
-    theme::{Tokens, tokens},
+    theme::{Tokens, text, tokens},
 };
 
 const KEY_CONTEXT: &str = "CodeView";
@@ -981,7 +981,7 @@ impl CodeView {
             .pr(px(6.))
             .border_b_1()
             .border_color(t.border)
-            .text_size(px(12.))
+            .text_size(text(12.))
             .child(path)
             .children(blame.map(|blame| blame.mr(px(6.))))
             .children(buttons)
@@ -1019,7 +1019,7 @@ impl CodeView {
             .bg(t.surface_2)
             .border_b_1()
             .border_color(t.border)
-            .text_size(px(12.))
+            .text_size(text(12.))
             .child(Icon::new(IconName::TriangleAlert).size(px(13.)).text_color(t.warn))
             .child(div().flex_1().child(message))
             .children(buttons)
@@ -1055,7 +1055,7 @@ impl Render for CodeView {
             .on_action(cx.listener(Self::save_shown));
         let Some((_, doc)) = self.front(cx) else { return root };
         let message = |text: String| {
-            let text = div().max_w_full().px(px(24.)).text_size(px(13.)).text_color(t.muted).child(text);
+            let text = div().max_w_full().px(px(24.)).text_size(crate::theme::text(13.)).text_color(t.muted).child(text);
             div().size_full().flex().items_center().justify_center().track_focus(&self.focus).child(text).into_any_element()
         };
         let (mut blame, mut bar) = (None, None);

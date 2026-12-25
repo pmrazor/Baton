@@ -513,7 +513,7 @@ impl QuickOpen {
             return window.defer(cx, move |window, cx| command.execute(&frame, window, cx));
         }
         if let Some((key, item)) = message {
-            return frame.update(cx, |frame, cx| frame.open_at(&key, item, frame.is_chat_beside(window), cx));
+            return frame.update(cx, |frame, cx| frame.open_at(&key, item, cx));
         }
         if self.code.read(cx).folder() != self.folder.as_deref() {
             return;

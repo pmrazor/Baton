@@ -23,7 +23,7 @@ use crate::{
         CheckUpdate, ClearRecentFolders, CloseTab, GoBack, GoForward, NewChat, OpenAppearance, OpenCommands, OpenFolder,
         OpenGitHub, OpenRecentFolder, OpenTerminal, QuickOpen, Quit, SearchChats, ShowFiles, ShowGit, ShowSearch, TogglePanel, ToggleSide,
     },
-    theme::tokens,
+    theme::{text, tokens},
 };
 
 const MENU_BAR_CONTEXT: &str = "BatonMenuBar";
@@ -396,7 +396,7 @@ impl Render for MenuBar {
                 .h(px(26.))
                 .px(px(8.))
                 .rounded(px(6.))
-                .text_size(px(13.))
+                .text_size(text(13.))
                 .text_color(if is_open { t.text } else { t.text_2 })
                 .when(is_open, |d| d.bg(t.hover))
                 .hover(move |style| style.bg(t.hover).text_color(t.text))

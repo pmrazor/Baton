@@ -23,7 +23,7 @@ use crate::{
     file_tree::{file_icon, menu_item},
     file_tree_rows::join_native_path,
     shell_menu::Trigger,
-    theme::{Tokens, tokens},
+    theme::{Tokens, text, tokens},
 };
 
 const DEBOUNCE: Duration = Duration::from_millis(300);
@@ -182,8 +182,7 @@ impl SearchPanel {
             subscriptions.push(cx.subscribe_in(state, window, move |this, state, event: &InputEvent, window, cx| {
                 match event {
                     InputEvent::Change => this.edited(cx),
-                    // The box around the input shows the focus.
-                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                    InputEvent::Focus | InputEvent::Blur => {}
                     InputEvent::PressEnter { .. } => {
                         // Enter belongs to the input method while it is composing.
                         if state.update(cx, |state, cx| state.marked_text_range(window, cx).is_none()) {
@@ -434,7 +433,7 @@ impl SearchPanel {
         .detach();
     }
 
-    fn form(&self, data: &Folder, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn form(&self, data: &Folder, cx: &mut Context<Self>) -> Div {
         let t = tokens(cx);
         let toggle = |id, icon: IconName, name: &'static str, on: bool| {
             let mut button = Trigger::new(id)
@@ -506,7 +505,7 @@ impl SearchPanel {
                 }
             }))
             .child(
-                input_box(&self.query, window, t, cx)
+                input_box(&self.query, t)
                     .flex_1()
                     .min_w_0()
                     .h(px(26.))
@@ -517,14 +516,14 @@ impl SearchPanel {
                     .child(regex),
             )
             .child(more);
-        let glob = |label: &'static str, input: &Entity<InputState>, cx: &App| {
+        let glob = |label: &'static str, input: &Entity<InputState>| {
             div()
                 .on_action(|_: &Enter, _, _| {})
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(div().text_size(px(11.5)).line_height(px(18.)).text_color(t.muted).child(label))
-                .child(input_box(input, window, t, cx).h(px(24.)))
+                .child(div().text_size(text(11.5)).line_height(text(18.)).text_color(t.muted).child(label))
+                .child(input_box(input, t).h(px(24.)))
         };
         let filters = data.globs.then(|| {
             div()
@@ -533,8 +532,8 @@ impl SearchPanel {
                 .gap(px(5.))
                 // As wide as the query's box, not under the "…" button.
                 .mr(px(26.))
-                .child(glob("포함할 파일", &self.include, cx))
-                .child(glob("제외할 파일", &self.exclude, cx))
+                .child(glob("포함할 파일", &self.include))
+                .child(glob("제외할 파일", &self.exclude))
         });
         div()
             .flex()
@@ -565,7 +564,7 @@ impl SearchPanel {
             Some(Err(error)) => (SharedString::from(error.message.clone()), t.danger, error.kind == "invalid_query"),
             None => return None,
         };
-        let text = div().min_w_0().line_height(px(16.)).text_color(color).child(text);
+        let text = div().min_w_0().line_height(crate::theme::text(16.)).text_color(color).child(text);
         let text = if invalid { text.debug_selector(|| "search-query-error".into()) } else { text };
         let button = data.result().filter(|result| !loading && !result.files.is_empty()).map(|_| {
             let all = data.all_collapsed();
@@ -596,7 +595,7 @@ impl SearchPanel {
                 .pl(px(10.))
                 .pr(px(6.))
                 .pb(px(2.))
-                .text_size(px(11.5))
+                .text_size(crate::theme::text(11.5))
                 .child(text)
                 .children(button),
         )
@@ -635,7 +634,7 @@ impl SearchPanel {
             .pr(px(8.))
             .overflow_hidden()
             .whitespace_nowrap()
-            .text_size(px(12.5))
+            .text_size(text(12.5))
             .cursor_pointer()
             .when(data.selected == Some(at), |d| d.bg(t.accent_soft))
             .when(data.selected != Some(at), |d| d.hover(|d| d.bg(t.hover)))
@@ -672,22 +671,20 @@ impl SearchPanel {
     }
 }
 
-/// `.search-input-wrap` and `.search-input.boxed`: a bordered box whose border takes the accent
-/// colour, with no ring, while the input has the focus.
-fn input_box(input: &Entity<InputState>, window: &Window, t: Tokens, cx: &App) -> Div {
-    let focused = input.focus_handle(cx).contains_focused(window, cx);
+/// `.search-input-wrap` and `.search-input.boxed`: a bordered box with no focus highlight or ring.
+fn input_box(input: &Entity<InputState>, t: Tokens) -> Div {
     div()
         .flex()
         .items_center()
         .rounded(px(5.))
         .border_1()
-        .border_color(if focused { t.accent } else { t.border })
+        .border_color(t.border)
         .bg(t.surface)
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .child(Input::new(input).appearance(false).small().px(px(7.)).text_size(px(12.5))),
+                .child(Input::new(input).appearance(false).small().px(px(7.)).text_size(text(12.5))),
         )
 }
 
@@ -700,7 +697,7 @@ fn file_row(base: Stateful<Div>, t: &Tokens, path: &str, count: usize, collapsed
         .child(div().flex().flex_none().justify_center().w(px(14.)).child(chevron))
         .child(Icon::new(file_icon(path)).flex_none().size(px(14.)).text_color(t.muted))
         .child(div().flex_none().max_w(relative(0.7)).truncate().child(name.to_owned()))
-        .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(t.muted).child(dir.to_owned()))
+        .child(div().flex_1().min_w_0().truncate().text_size(text(11.5)).text_color(t.muted).child(dir.to_owned()))
         .child(
             div()
                 .flex()
@@ -708,12 +705,12 @@ fn file_row(base: Stateful<Div>, t: &Tokens, path: &str, count: usize, collapsed
                 .justify_center()
                 .items_center()
                 .min_w(px(18.))
-                .h(px(16.))
+                .h(text(16.))
                 .px(px(5.))
                 .rounded(px(8.))
                 .bg(t.surface_3)
                 .text_color(t.text_2)
-                .text_size(px(10.5))
+                .text_size(text(10.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(count.to_string()),
         )
@@ -747,7 +744,7 @@ fn preview_line(text: String, ranges: Vec<Range<usize>>, t: &Tokens) -> Div {
         .flex_1()
         .min_w_0()
         .truncate()
-        .line_height(px(15.))
+        .line_height(crate::theme::text(15.))
         .text_color(t.text_2)
         .child(marks)
         .child(styled)
@@ -825,7 +822,7 @@ fn shown_preview(found: &LineMatch) -> (String, Vec<Range<usize>>) {
 }
 
 impl Render for SearchPanel {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let panel = div()
             .flex()
@@ -837,12 +834,12 @@ impl Render for SearchPanel {
             .rounded_b(px(9.))
             .bg(t.sidebar)
             .text_color(t.text)
-            .text_size(px(12.5));
+            .text_size(text(12.5));
         let Some(data) = self.current() else {
-            let none = div().px(px(12.)).py(px(8.)).text_size(px(12.)).text_color(t.muted);
+            let none = div().px(px(12.)).py(px(8.)).text_size(text(12.)).text_color(t.muted);
             return panel.child(none.child("열린 폴더가 없어요."));
         };
-        let form = self.form(data, window, cx);
+        let form = self.form(data, cx);
         let summary = self.summary_line(data, cx);
         panel.child(form).children(summary).child(self.body(data, cx))
     }
@@ -1025,5 +1022,15 @@ mod tests {
         assert!(cx.debug_bounds("search-query-error").is_some());
         show(&b, cx);
         assert_eq!((query(cx), paths(&panel, cx)), ("beta".to_owned(), vec!["b.txt".to_owned()]));
+    }
+
+    #[gpui::test]
+    fn focused_search_box_keeps_its_neutral_border(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("search-border", &[("a.txt", "alpha")]);
+        let code = code_on(&folder, cx);
+        let (panel, cx) = mount(code, cx);
+        let (query, t) = panel.read_with(cx, |panel, cx| (panel.query.clone(), tokens(cx)));
+        assert!(cx.update(|window, cx| query.focus_handle(cx).contains_focused(window, cx)));
+        assert_eq!(input_box(&query, t).style().border_color, Some(t.border.into()));
     }
 }

@@ -21,7 +21,7 @@ use crate::{
     shell_menu::tip,
     store::StoreEvent,
     store_api::Reply,
-    theme::{Tokens, tokens},
+    theme::{Tokens, text, tokens},
 };
 
 /// What the panel needs from the backend; faked in its tests.
@@ -356,7 +356,7 @@ impl AccountsPanel {
         let header_right = if !agent.multi_account {
             div()
                 .id(SharedString::from(format!("acct-single-{agent_id}")))
-                .text_size(px(12.5))
+                .text_size(text(12.5))
                 .text_color(t.muted)
                 .tooltip(tip("이 에이전트는 로그인 정보를 한곳에만 저장해서 계정을 나눌 수 없어요"))
                 .child("계정 하나만 쓸 수 있어요")
@@ -408,7 +408,7 @@ impl AccountsPanel {
                         .child(div().text_color(t.text).child("기본"))
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(text(12.5))
                                 .text_color(t.muted)
                                 .truncate()
                                 .child(account_status_text(default_identity, true)),
@@ -457,7 +457,7 @@ impl AccountsPanel {
                             .child(div().text_color(t.text).truncate().child(profile.name.clone()))
                             .child(
                                 div()
-                                    .text_size(px(12.5))
+                                    .text_size(text(12.5))
                                     .text_color(t.muted)
                                     .truncate()
                                     .child(account_status_text(identity, false)),
@@ -506,7 +506,7 @@ impl AccountsPanel {
         let login_note = (!agent.login_note.is_empty()).then(|| settings::note(format!("로그인: {}", agent.login_note), cx));
         let error = self.errors.get(&agent_id).cloned().map(|msg| {
             let sel = format!("acct-error-{agent_id}");
-            div().debug_selector(move || sel.clone()).text_size(px(12.5)).text_color(t.danger).child(msg)
+            div().debug_selector(move || sel.clone()).text_size(text(12.5)).text_color(t.danger).child(msg)
         });
         div()
             .flex()

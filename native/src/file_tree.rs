@@ -24,7 +24,7 @@ use crate::{
     },
     shell_frame::Frame,
     shell_menu::{Trigger, folder_menu, icon_button},
-    theme::{Tokens, tokens},
+    theme::{Tokens, text, tokens},
 };
 
 const MAC: bool = cfg!(target_os = "macos");
@@ -106,11 +106,11 @@ pub(crate) fn menu_item(label: &'static str, shortcut: &'static str, danger: boo
             .justify_between()
             .h(px(28.))
             .px(px(5.))
-            .text_size(px(13.))
+            .text_size(text(13.))
             .text_color(if danger { t.danger } else { t.text })
             .when(disabled, |d| d.opacity(0.45))
             .child(div().whitespace_nowrap().child(label))
-            .child(div().pl(px(18.)).text_size(px(11.5)).text_color(t.muted).child(shortcut))
+            .child(div().pl(px(18.)).text_size(text(11.5)).text_color(t.muted).child(shortcut))
     })
     .accessibility_label(label)
     .disabled(disabled)
@@ -200,7 +200,7 @@ impl Render for DragGhost {
             .border_color(t.border)
             .bg(t.surface)
             .shadow_md()
-            .text_size(px(12.5))
+            .text_size(text(12.5))
             .text_color(t.text)
             .child(Icon::new(icon).size(px(14.)).text_color(if self.dir { t.accent } else { t.muted }))
             .child(self.name.clone())
@@ -1243,7 +1243,7 @@ impl FileTree {
                             this.cancel_inline(true, window, cx);
                         }
                     }))
-                    .child(Input::new(input).appearance(false).xsmall().px(px(5.)).text_size(px(12.5))),
+                    .child(Input::new(input).appearance(false).xsmall().px(px(5.)).text_size(text(12.5))),
             )
             .into_any_element()
     }
@@ -1276,7 +1276,7 @@ impl FileTree {
                 // `.code-tree-create-error` starts 24px right of its row.
                 .pl(px(row_indent(depth, true) + 24.))
                 .pr(px(8.))
-                .text_size(px(11.5))
+                .text_size(text(11.5))
                 .text_color(t.danger)
                 .child(div().min_w_0().truncate().child(message))
                 .into_any_element(),
@@ -1341,7 +1341,7 @@ impl FileTree {
                     .pl(px(row_indent(depth, dir)))
                     .pr(px(8.))
                     .cursor_pointer()
-                    .text_size(px(12.5))
+                    .text_size(text(12.5))
                     .text_color(text_color)
                     .when(active, |d| d.bg(t.accent_soft).font_weight(FontWeight::MEDIUM))
                     .when(!active && selected, |d| d.bg(t.hover))
@@ -1411,7 +1411,7 @@ impl FileTree {
                             div()
                                 .flex_none()
                                 .pl(px(4.))
-                                .text_size(px(11.))
+                                .text_size(text(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(git_color(mark, t))
                                 .child(mark.letter())
@@ -1450,7 +1450,7 @@ impl FileTree {
         let title = title
             .flex_shrink(1.)
             .cursor_pointer()
-            .text_size(px(12.))
+            .text_size(text(12.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.text_2)
             .named("폴더 바꾸기")
@@ -1480,7 +1480,7 @@ impl FileTree {
     fn body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
         let status = |text: String, color: Rgba| {
-            div().px(px(12.)).py(px(8.)).text_size(px(12.)).text_color(color).child(text).into_any_element()
+            div().px(px(12.)).py(px(8.)).text_size(crate::theme::text(12.)).text_color(color).child(text).into_any_element()
         };
         let Some(data) = self.current_data() else {
             return status("열린 폴더가 없어요.".into(), t.muted);
@@ -1529,7 +1529,7 @@ fn status_row(id: String, depth: usize, t: Tokens) -> Stateful<Div> {
         .h(ROW_HEIGHT)
         .pl(px(status_indent(depth)))
         .pr(px(8.))
-        .text_size(px(12.))
+        .text_size(text(12.))
         .text_color(t.muted)
 }
 

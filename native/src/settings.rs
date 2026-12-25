@@ -18,7 +18,7 @@ use crate::{
     settings_notify::NotifyPanel,
     settings_teams::TeamsPanel,
     shell_frame::Frame,
-    theme::tokens,
+    theme::{text, tokens},
 };
 
 actions!(baton_settings, [OpenSettings]);
@@ -208,7 +208,7 @@ impl Render for Settings {
             .flex()
             .flex_col()
             .gap(px(14.))
-            .text_size(px(14.))
+            .text_size(text(14.))
             .text_color(t.text)
             .child(div().flex().flex_wrap().gap_x(px(20.)).border_b_1().border_color(t.border).children(tabs))
             .child(body)
@@ -217,13 +217,13 @@ impl Render for Settings {
 
 /// The title of a section, like `.modal h3`.
 pub fn heading(text: impl Into<SharedString>, cx: &App) -> Div {
-    let head = div().mt(px(18.)).mb(px(8.)).text_size(px(13.)).font_weight(FontWeight::MEDIUM);
+    let head = div().mt(px(18.)).mb(px(8.)).text_size(crate::theme::text(13.)).font_weight(FontWeight::MEDIUM);
     head.text_color(tokens(cx).muted).child(text.into())
 }
 
 /// Small muted text that explains something.
 pub fn note(text: impl Into<SharedString>, cx: &App) -> Div {
-    div().text_size(px(12.5)).text_color(tokens(cx).muted).child(text.into())
+    div().text_size(crate::theme::text(12.5)).text_color(tokens(cx).muted).child(text.into())
 }
 
 /// One entry of a list, like `.settings-agents li`.

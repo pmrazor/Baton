@@ -457,7 +457,8 @@ impl TerminalView {
     /// Brings everything up to date before drawing.
     fn prepare(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         let mono = font(cx.theme().mono_font_family.clone());
-        let metrics = Metrics::new(&mono, window);
+        let font_size = crate::terminal_paint::font_size(crate::theme::font_scale(cx));
+        let metrics = Metrics::new(&mono, font_size, window);
         let painter = match &mut self.painter {
             Some(painter) if painter.metrics == metrics => painter,
             painter => {
@@ -1288,5 +1289,28 @@ mod tests {
         let after = rows(cx);
         assert!(std::rc::Rc::ptr_eq(&before[0], &after[0]));
         assert!(!std::rc::Rc::ptr_eq(&before[1], &after[1]));
+    }
+
+    #[gpui::test]
+    fn cell_and_grid_follow_the_font_size(cx: &mut TestAppContext) {
+        let (view, cx) = open("hello\r\nworld", cx);
+        cx.update(|_, cx| crate::theme::set_font_size(crate::theme::FontSize::Medium, cx));
+        cx.run_until_parked();
+        let read = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, cx| (view.layout.unwrap().cell, view.terminal.read(cx).emulator.size()))
+        };
+        let (cell_med, grid_med) = read(cx);
+
+        cx.update(|_, cx| crate::theme::set_font_size(crate::theme::FontSize::Large, cx));
+        cx.run_until_parked();
+        let (cell_large, grid_large) = read(cx);
+        assert!(cell_large.width > cell_med.width && cell_large.height > cell_med.height, "{cell_med:?} -> {cell_large:?}");
+        assert!(grid_large.0 < grid_med.0 && grid_large.1 < grid_med.1, "{grid_med:?} -> {grid_large:?}");
+
+        cx.update(|_, cx| crate::theme::set_font_size(crate::theme::FontSize::Small, cx));
+        cx.run_until_parked();
+        let (cell_small, grid_small) = read(cx);
+        assert!(cell_small.width < cell_med.width && cell_small.height < cell_med.height, "{cell_med:?} -> {cell_small:?}");
+        assert!(grid_small.0 > grid_med.0 && grid_small.1 > grid_med.1, "{grid_med:?} -> {grid_small:?}");
     }
 }

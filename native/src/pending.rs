@@ -22,7 +22,7 @@ use crate::{
         initial_answers, late_questions, parse_questions, shown_message,
     },
     store::{Store, StoreEvent},
-    theme::{Tokens, tokens},
+    theme::{Tokens, text, tokens},
 };
 
 #[cfg(test)]
@@ -315,7 +315,7 @@ impl PendingCards {
             .px(px(14.))
             .rounded(px(9.))
             .accessibility_label(label.clone())
-            .child(div().text_size(px(14.)).child(label));
+            .child(div().text_size(text(14.)).child(label));
         if primary {
             btn.primary()
         } else {
@@ -366,7 +366,7 @@ impl PendingCards {
                 h_flex()
                     .items_center()
                     .gap(px(6.))
-                    .text_size(px(12.))
+                    .text_size(text(12.))
                     .text_color(t.text_2)
                     .child(Icon::new(gpui_kit_assets::IconName::Lock).size(px(13.)))
                     .child(
@@ -386,7 +386,7 @@ impl PendingCards {
                     .max_h(px(160.))
                     .overflow_y_scrollbar()
                     .font_family(theme.mono_font_family.clone())
-                    .text_size(px(13.))
+                    .text_size(text(13.))
                     .child(div().w_full().min_w_0().child(title)),
             )
             .child(actions)
@@ -415,7 +415,7 @@ impl PendingCards {
             h_flex()
                 .items_center()
                 .gap(px(6.))
-                .text_size(px(12.))
+                .text_size(text(12.))
                 .text_color(t.text_2)
                 .child(Icon::new(gpui_kit_assets::IconName::MessageCircleQuestionMark).size(px(13.)))
                 .child(
@@ -429,13 +429,13 @@ impl PendingCards {
         if req.late {
             card = card.child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(text(12.))
                     .text_color(t.muted)
                     .child("에이전트가 기다리지 않고 넘어갔어요. 답변은 메시지로 보내요."),
             );
         }
         if !message.is_empty() {
-            card = card.child(div().w_full().min_w_0().text_size(px(14.)).child(message));
+            card = card.child(div().w_full().min_w_0().text_size(text(14.)).child(message));
         }
 
         for q in &questions {
@@ -499,18 +499,18 @@ impl PendingCards {
         if !q.header.is_empty() {
             legend = legend.child(
                 div()
-                    .text_size(px(14.))
+                    .text_size(text(14.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(q.header.clone()),
             );
         }
         if !q.text.is_empty() {
-            legend = legend.child(div().min_w_0().text_size(px(14.)).child(q.text.clone()));
+            legend = legend.child(div().min_w_0().text_size(text(14.)).child(q.text.clone()));
         }
         if !q.required && q.custom.is_none() {
             legend = legend.child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(text(12.))
                     .text_color(t.muted)
                     .child("선택 사항"),
             );
@@ -530,7 +530,7 @@ impl PendingCards {
             let control: AnyElement = if q.kind == QuestionKind::Multi {
                 let mut cb = Checkbox::new(control_id)
                     .w_full()
-                    .text_size(px(14.))
+                    .text_size(text(14.))
                     .tab_index(ti)
                     .checked(checked)
                     .label(choice.label.clone())
@@ -540,7 +540,7 @@ impl PendingCards {
                 if let Some(desc) = &choice.description {
                     cb = cb.child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(text(12.))
                             .text_color(t.muted)
                             .child(desc.clone()),
                     );
@@ -549,7 +549,7 @@ impl PendingCards {
             } else {
                 let mut radio = Radio::new(control_id)
                     .w_full()
-                    .text_size(px(14.))
+                    .text_size(text(14.))
                     .tab_index(ti)
                     .checked(checked)
                     .label(choice.label.clone())
@@ -559,7 +559,7 @@ impl PendingCards {
                 if let Some(desc) = &choice.description {
                     radio = radio.child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(text(12.))
                             .text_color(t.muted)
                             .child(desc.clone()),
                     );
@@ -597,7 +597,7 @@ impl PendingCards {
                         .rounded(px(6.))
                         .bg(t.code_bg)
                         .font_family(theme.mono_font_family.clone())
-                        .text_size(px(12.))
+                        .text_size(text(12.))
                         .child(preview.clone()),
                 );
             }

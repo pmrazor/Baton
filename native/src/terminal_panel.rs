@@ -20,7 +20,7 @@ use crate::{
     shell_menu::{CloseTab, icon_button, tip},
     terminal_view::TerminalView,
     terminals::{Status, Terminal},
-    theme::tokens,
+    theme::{text, tokens},
 };
 
 pub const DEFAULT_HEIGHT: Pixels = px(240.);
@@ -119,7 +119,7 @@ impl TerminalPanel {
             .border_b_1()
             .border_color(t.border)
             .bg(t.surface_2)
-            .text_size(px(12.))
+            .text_size(text(12.))
             .child(div().min_w_0().truncate().child("로그인을 마쳤으면 대화를 시작해 주세요."))
             .child(
                 Button::new("start-chat")
@@ -184,7 +184,7 @@ impl Render for TerminalPanel {
 
 /// What a tab menu entry closes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Close {
+pub(crate) enum Close {
     One,
     Others,
     Left,
@@ -193,7 +193,7 @@ enum Close {
 }
 
 /// The tabs `what` closes, chosen on tab `at` of `len`.
-fn closing(len: usize, at: usize, what: Close) -> Vec<usize> {
+pub(crate) fn closing(len: usize, at: usize, what: Close) -> Vec<usize> {
     let tabs = 0..len;
     match what {
         Close::One => tabs.filter(|i| *i == at).collect(),
@@ -391,7 +391,7 @@ impl TerminalTabs {
             .h(px(24.))
             .pr(px(4.))
             .rounded(px(7.))
-            .text_size(px(12.))
+            .text_size(text(12.))
             .text_color(t.muted)
             .when(tab.active, |d| d.bg(t.surface_2).text_color(t.text));
         if let Some(renaming) = self.renaming.as_ref().filter(|renaming| renaming.terminal == tab.terminal) {

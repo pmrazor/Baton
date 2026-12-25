@@ -11,7 +11,7 @@ use crate::{
     pickers::account_label,
     shell_menu::{Trigger, tip},
     store::Store,
-    theme::{Tokens, tokens},
+    theme::{Tokens, text, tokens},
 };
 
 /// Past this share of the context window, warn that compaction is near.
@@ -83,13 +83,13 @@ impl Usage {
     fn card(&self, cx: &App) -> Vec<AnyElement> {
         let t = tokens(cx);
         let body = |first: bool| section(first, "", cx).when(!first, |d| d.mt(px(8.)).pt(px(8.)));
-        let small = |text: String| div().text_size(px(12.)).text_color(t.muted).child(text);
+        let small = |text: String| div().text_size(crate::theme::text(12.)).text_color(t.muted).child(text);
         let head = |text: String| {
-            div().mb(px(6.)).text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_2).child(text)
+            div().mb(px(6.)).text_size(crate::theme::text(12.)).font_weight(FontWeight::SEMIBOLD).text_color(t.text_2).child(text)
         };
         let row = |label: &'static str, value: AnyElement| {
             let label = div().text_color(t.muted).child(label);
-            let row = div().flex().items_center().justify_between().gap(px(10.)).py(px(3.)).text_size(px(12.5));
+            let row = div().flex().items_center().justify_between().gap(px(10.)).py(px(3.)).text_size(text(12.5));
             row.child(label).child(div().flex().items_center().gap(px(8.)).child(value))
         };
 
@@ -118,7 +118,7 @@ impl Usage {
                 .border_color(t.warn)
                 .rounded(px(8.))
                 .bg(Rgba { a: 0.12, ..t.warn })
-                .text_size(px(12.5))
+                .text_size(crate::theme::text(12.5))
                 .line_height(relative(1.5))
                 .child(text)
         });
@@ -152,7 +152,7 @@ impl Usage {
             let line = div().flex().justify_between().child(entry.label.clone());
             div()
                 .py(px(4.))
-                .text_size(px(12.5))
+                .text_size(text(12.5))
                 .child(line.child(div().text_color(color).child(label)))
                 .children(entry.utilization.map(|percent| bar(percent as f32, t).w_full().mt(px(5.)).mb(px(3.))))
                 .child(small(quota_text(entry, now)))

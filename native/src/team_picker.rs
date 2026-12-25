@@ -11,7 +11,7 @@ use crate::{
     composer_menu::{Item, chip, icon, popover, section},
     shell_menu::tip,
     store::{Store, StoreEvent},
-    theme::tokens,
+    theme::{text, tokens},
 };
 
 /// Teams worth offering: the user's own first, then built-in ones with an installed member.
@@ -65,7 +65,7 @@ pub fn mode_switch(store: &Entity<Store>, key: &str, cx: &App) -> Option<Div> {
         .rounded(px(8.))
         .overflow_hidden()
         .bg(t.hover)
-        .text_size(px(12.5))
+        .text_size(text(12.5))
         .child(button("mode-chat", false, "채팅"))
         .child(button("mode-agent", true, "에이전트"));
     Some(div().flex().justify_center().mb(px(6.)).child(switch))

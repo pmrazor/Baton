@@ -341,7 +341,7 @@ fn row_name(text: &str, t: Tokens) -> impl IntoElement {
         .rounded(px(8.))
         .bg(t.surface)
         .shadow_md()
-        .text_size(px(12.5))
+        .text_size(crate::theme::text(12.5))
         .line_height(relative(1.4))
         .text_color(t.text)
         .whitespace_nowrap()
@@ -370,15 +370,16 @@ impl Render for Rail {
         });
         let sides: Vec<_> = SideView::ALL.into_iter().filter(|_| self.has_folder).map(|view| self.side_button(view, cx)).collect();
         let rows: Vec<_> = self.rows.iter().enumerate().map(|(at, row)| self.row(at, row, cx)).collect();
-        // Later conversations start from the "+" of the tabs.
-        let first_chat = rows.is_empty().then(|| {
-            icon_button("new-chat", IconName::SquarePen, 15., 28., cx)
-                .w(px(30.))
-                .cursor_pointer()
-                .named("이 폴더에서 새 대화 (오른쪽 클릭: 에이전트 고르기)")
-                .on_click(move |_, _, cx| new_chat.update(cx, |frame, cx| frame.new_chat(None, cx)))
-                .context_menu(move |menu, _, cx| agent_menu(&agents, menu, cx))
-                .occlude(true)
+        let add_chat = self.has_folder.then(|| {
+            div().flex_none().child(
+                icon_button("new-chat", IconName::Plus, 15., 28., cx)
+                    .w(px(30.))
+                    .cursor_pointer()
+                    .named("새 대화 (오른쪽 클릭: 에이전트 고르기)")
+                    .on_click(move |_, _, cx| new_chat.update(cx, |frame, cx| frame.new_chat(None, cx)))
+                    .context_menu(move |menu, _, cx| agent_menu(&agents, menu, cx))
+                    .occlude(true),
+            )
         });
         let app_button = icon_button("app-menu", IconName::Settings, 18., 34., cx)
             .rounded(px(9.))
@@ -394,15 +395,18 @@ impl Render for Rail {
             .when(self.has_folder, |d| d.child(div().flex_none().w(px(24.)).h(px(1.)).my(px(6.)).bg(t.border)))
             .child(
                 column()
-                    .id("chats")
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .pt(px(4.))
                     .pb(px(2.))
                     .gap(px(2.))
-                    .overflow_y_scroll()
-                    .when(self.has_folder, |d| d.children(first_chat).children(rows)),
+                    .when(self.has_folder, |d| {
+                        d.when(!rows.is_empty(), |d| {
+                            d.child(column().id("chats").flex_initial().min_h_0().w_full().gap(px(2.)).overflow_y_scroll().children(rows))
+                        })
+                        .children(add_chat)
+                    }),
             )
             .child(column().flex_none().pt(px(4.)).child(app_button))
     }

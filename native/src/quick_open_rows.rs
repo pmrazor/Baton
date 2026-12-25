@@ -16,7 +16,7 @@ use crate::{
     fuzzy,
     git_model::relative_time,
     quick_open::{Mode, QuickOpen, Target, mode_of, parse},
-    theme::{Tokens, tokens},
+    theme::{Tokens, text, tokens},
 };
 
 const ROW_HEIGHT: Pixels = px(26.);
@@ -46,7 +46,7 @@ impl QuickOpen {
                     .on_click(cx.listener(move |this, _, window, cx| this.choose(at, window, cx)))
             });
         let icon = |name| Icon::new(name).size(px(13.)).flex_none().text_color(t.muted);
-        let small = || div().flex_none().text_size(px(11.)).text_color(t.muted);
+        let small = || div().flex_none().text_size(text(11.)).text_color(t.muted);
         let pill = |text: &'static str| small().px(px(6.)).rounded(px(999.)).bg(t.surface_2).child(text);
         let label = || div().min_w_0().truncate().child(highlighted(&hit.label, &hit.matched, &t));
         Some(match &hit.target {
@@ -57,7 +57,7 @@ impl QuickOpen {
                     (Target::Line(_), Some(line)) => div().flex_none().child(format!("{line}번째 줄로 이동 · {name}")),
                     _ => div().flex_none().child(highlighted(name, &in_name, &t)),
                 };
-                let folder = div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(t.muted);
+                let folder = div().flex_1().min_w_0().truncate().text_size(text(11.)).text_color(t.muted);
                 row.child(icon(IconName::File)).child(name).child(folder.child(highlighted(dir, &in_dir, &t)))
             }
             Target::Command(_) => {
@@ -83,7 +83,7 @@ impl QuickOpen {
                 let snippet = self.found.groups.get(group)?.chat.snippet(message, &self.found.terms)?;
                 let text = StyledText::new(snippet.text).with_highlights(marks(snippet.matched, &t));
                 row.pl(px(31.))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(t.text_2).child(text))
+                    .child(div().flex_1().min_w_0().truncate().text_size(crate::theme::text(12.5)).text_color(t.text_2).child(text))
                     .when(message.is_none(), |d| d.child(pill("제목")))
             }
             Target::More(_) => row.pl(px(31.)).child(small().child(hit.label.clone())),
@@ -141,7 +141,7 @@ impl Render for QuickOpen {
             .w_full()
             .gap(px(4.))
             .p(px(6.))
-            .text_size(px(13.))
+            .text_size(text(13.))
             .text_color(t.text)
             // The input passes Enter on; left alone it would be typed over a selection.
             .on_action(|_: &Enter, _, _| {})
@@ -161,10 +161,10 @@ impl Render for QuickOpen {
                     this.close(window, cx);
                 }
             }))
-            .child(Input::new(&self.input))
+            .child(Input::new(&self.input).focus_bordered(false))
             .child(list)
             .when_some(self.note(cx), |d, note| {
-                d.child(div().px(px(10.)).py(px(4.)).text_size(px(12.)).text_color(t.muted).child(note))
+                d.child(div().px(px(10.)).py(px(4.)).text_size(text(12.)).text_color(t.muted).child(note))
             })
     }
 }

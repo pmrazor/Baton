@@ -22,7 +22,7 @@ use crate::{
     shell_menu::tip,
     store::StoreEvent,
     store_api::Reply,
-    theme::{MONO_FONT, Tokens, tokens},
+    theme::{MONO_FONT, Tokens, text, tokens},
 };
 
 const NODE_PROGRAMS: &[&str] = &["node", "npm", "npx"];
@@ -412,7 +412,7 @@ impl AgentsPanel {
             .justify_between()
             .gap(px(8.))
             .mb(px(8.))
-            .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child("에이전트"))
+            .child(div().text_size(text(13.)).font_weight(FontWeight::MEDIUM).text_color(t.muted).child("에이전트"))
             .child(
                 Button::new("agents-refresh")
                     .debug_selector(|| "agents-refresh".into())
@@ -491,7 +491,7 @@ impl AgentsPanel {
                         .flex_1()
                         .min_w_0()
                         .child(div().text_color(t.text).truncate().child(agent.name.clone()))
-                        .child(div().text_size(px(12.5)).text_color(t.muted).child(subtitle))
+                        .child(div().text_size(text(12.5)).text_color(t.muted).child(subtitle))
                         .children(command.map(|cmd| {
                             div()
                                 .mt(px(4.))
@@ -500,7 +500,7 @@ impl AgentsPanel {
                                 .rounded(px(6.))
                                 .bg(t.surface_2)
                                 .font_family(MONO_FONT)
-                                .text_size(px(11.5))
+                                .text_size(text(11.5))
                                 .text_color(t.text_2)
                                 .child(cmd)
                         })),
@@ -516,7 +516,7 @@ impl AgentsPanel {
             .children(
                 self.install_error
                     .clone()
-                    .map(|msg| div().mt(px(4.)).text_size(px(12.5)).text_color(t.danger).child(msg)),
+                    .map(|msg| div().mt(px(4.)).text_size(text(12.5)).text_color(t.danger).child(msg)),
             )
     }
 
@@ -563,7 +563,7 @@ impl AgentsPanel {
                         .flex_1()
                         .min_w_0()
                         .child(div().text_color(t.text).truncate().child(agent.name.clone()))
-                        .child(div().text_size(px(12.5)).text_color(t.muted).truncate().child(detail)),
+                        .child(div().text_size(text(12.5)).text_color(t.muted).truncate().child(detail)),
                 )
                 .children(stop)
         });
@@ -593,12 +593,12 @@ impl AgentsPanel {
                             this.toggle_system_cli(*checked, cx);
                         })),
                 )
-                .child(div().text_size(px(12.5)).text_color(t.muted).truncate().child(summary))
+                .child(div().text_size(text(12.5)).text_color(t.muted).truncate().child(summary))
                 .child(settings::note("바꾼 뒤에는 Baton을 다시 시작해야 적용돼요.", cx))
                 .children(self.cli_error.clone().map(|msg| {
                     div()
                         .debug_selector(|| "agents-cli-error".into())
-                        .text_size(px(12.5))
+                        .text_size(text(12.5))
                         .text_color(t.danger)
                         .child(msg)
                 })),
@@ -640,7 +640,7 @@ impl AgentsPanel {
                 .flex_col()
                 .gap(px(4.))
                 .mb(px(8.))
-                .child(div().text_size(px(12.5)).truncate().child(format!("{} · {pkg} {version}", agent.name)))
+                .child(div().text_size(text(12.5)).truncate().child(format!("{} · {pkg} {version}", agent.name)))
                 .child(
                     div()
                         .flex()
@@ -655,11 +655,11 @@ impl AgentsPanel {
                                 .disabled(busy)
                                 .on_click(cx.listener(move |this, _, _, cx| this.check_adapter(check_aid.clone(), cx))),
                         )
-                        .children(check.map(|c| div().text_size(px(12.5)).text_color(t.muted).child(adapter_status_text(c))))
+                        .children(check.map(|c| div().text_size(text(12.5)).text_color(t.muted).child(adapter_status_text(c))))
                         .children(update_btn),
                 )
                 .children(updated_note)
-                .children(error.map(|msg| div().text_size(px(12.5)).text_color(t.danger).child(msg)))
+                .children(error.map(|msg| div().text_size(text(12.5)).text_color(t.danger).child(msg)))
         });
         Some(
             div()
@@ -697,7 +697,7 @@ impl AgentsPanel {
                             .min_w_0()
                             .truncate()
                             .font_family(MONO_FONT)
-                            .text_size(px(12.))
+                            .text_size(text(12.))
                             .text_color(t.text)
                             .tooltip(tip(path_text.clone()))
                             .child(path_text),

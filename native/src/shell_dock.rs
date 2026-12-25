@@ -1,18 +1,18 @@
-//! The conversation beside the document in front ("대화 옆에 보기"), in a card right of the content.
+//! The conversation card on the right ("대화 옆에 보기").
 //!
-//! It is the pane of the conversation's tab, so typed text, scroll place and focus stay when it goes
-//! from one place to the other. The content shows a document while this is shown, so a pane is never
-//! drawn twice.
+//! While split mode is on, conversation tabs live in its head and the active conversation's pane
+//! stays here whether or not a document is open. The same pane is reused when switching back to the
+//! single strip, so typed text, scroll place and focus stay.
 
 use gpui::{prelude::*, *};
-use gpui_component::spinner::Spinner;
-use gpui_kit_assets::IconName;
+use gpui_component::{WindowExt as _, spinner::Spinner};
 
-use super::{CONTENT_MIN_WIDTH, Content, Shell, Splitter, clamp_side};
+use super::{CONTENT_MIN_WIDTH, Shell, Splitter, clamp_side};
 use crate::{
     chat_pane::{ChatPane, OpenDiff},
-    shell_frame::{DOCK_MAX, DOCK_MIN, Frame},
-    shell_menu::icon_button,
+    shell_frame::{DOCK_MAX, DOCK_MIN},
+    shell_menu::CloseTab,
+    shell_strip,
     store::Store,
     terminal_panel::GAP,
     theme::tokens,
@@ -23,6 +23,8 @@ pub(super) enum Dock {
     Chat(String),
     /// A conversation started in the dock isn't open yet, and what it replaces is gone.
     Connecting,
+    /// Split mode with no open conversation tab.
+    NoChat,
 }
 
 /// The width shown for the wanted one, in a row of the content and the dock this wide.
@@ -31,19 +33,6 @@ fn clamp_dock(wanted: Pixels, row: Pixels) -> Pixels {
 }
 
 impl Shell {
-    /// What belongs beside this content.
-    pub(super) fn wanted_dock(&self, content: &Content, window: &Window, cx: &App) -> Option<Dock> {
-        let frame = self.frame.read(cx);
-        if !(frame.is_chat_beside(window) && matches!(content, Content::Doc(_))) {
-            return None;
-        }
-        let store = frame.store.read(cx);
-        match frame.tabs.shown(&store.state) {
-            Some(key) => Some(Dock::Chat(key.to_owned())),
-            None => store.connecting.is_some().then_some(Dock::Connecting),
-        }
-    }
-
     /// Makes the conversation's pane if it wasn't shown yet and fits it to its place.
     pub(super) fn prepare_pane(
         &mut self,
@@ -74,11 +63,18 @@ impl Shell {
     /// Gives the keys to what the dock shows now, or to the document if it is gone.
     pub(super) fn focus_dock(&self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = match &self.dock {
-            Some(Dock::Chat(key)) => self.panes[key].focus_handle(cx),
-            Some(Dock::Connecting) => self.dock_focus.clone(),
+            Some(Dock::Chat(key)) => match self.panes.get(key) {
+                Some(pane) => pane.focus_handle(cx),
+                None => self.dock_focus.clone(),
+            },
+            Some(Dock::Connecting | Dock::NoChat) => self.dock_focus.clone(),
             None => return self.focus_content(window, cx),
         };
-        window.defer(cx, move |window, cx| focus.focus(window, cx));
+        window.defer(cx, move |window, cx| {
+            if !window.has_active_dialog(cx) {
+                focus.focus(window, cx);
+            }
+        });
     }
 
     /// The side bar's width for the wanted one. The dock gives way to it down to its smallest width.
@@ -107,26 +103,9 @@ impl Shell {
             .occlude()
             .cursor_col_resize()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, event, _, cx| this.grab_splitter(Splitter::Dock, event, cx)));
-        let close = icon_button("close-chat-beside", IconName::Close, 14., 26., cx)
-            .cursor_pointer()
-            .named("대화 옆에 보기 닫기")
-            .on_click(cx.listener(|this, _, _, cx| this.frame.update(cx, Frame::toggle_chat_beside)));
-        // Lines up with the tabs beside it, like `.pro-pane-head`.
-        let head = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_between()
-            .h(px(30.))
-            .pl(px(12.))
-            .pr(px(8.))
-            .border_b_1()
-            .border_color(t.border)
-            .text_size(px(12.5))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(t.text_2)
-            .child("대화")
-            .child(close);
+        let mut head_style = StyleRefinement::default().flex_none();
+        (head_style.size.width, head_style.size.height) = (Some(relative(1.).into()), Some(shell_strip::HEIGHT.into()));
+        let head = self.dock_strip.clone().cached(head_style);
         let shown = match dock {
             Dock::Chat(key) => self.panes.get(key).map(|pane| {
                 pane.clone().cached(StyleRefinement::default().size_full()).into_any_element()
@@ -134,6 +113,7 @@ impl Shell {
             Dock::Connecting => Some(
                 div().flex().size_full().items_center().justify_center().child(Spinner::new()).into_any_element(),
             ),
+            Dock::NoChat => Some(super::no_chat_view(self.frame.clone(), cx)),
         };
         let body = div()
             .flex_1()
@@ -141,6 +121,7 @@ impl Shell {
             .track_focus(&self.dock_focus)
             // A press beside the text fields leaves the focus where it is, as in the tab.
             .on_any_mouse_down(|_, window, _| window.prevent_default())
+            .on_action(cx.listener(|this, _: &CloseTab, _, cx| this.frame.update(cx, |frame, cx| frame.close_shown(true, cx))))
             .children(shown);
         let mut place = div()
             .debug_selector(|| "chat-dock".into())
@@ -162,7 +143,10 @@ mod tests {
     use super::*;
     use crate::{
         code::{Doc, tests::TempFolder},
-        shell::tests::{Opened, command, open, open_with_backend, sample_in, show},
+        shell::{
+            Content,
+            tests::{Opened, command, open, open_with_backend, sample_in, show},
+        },
         shell_demo::{chunk, permission},
         shell_frame::{DOCK_WIDTH, SIDE_MIN, SIDE_WIDTH, SideView},
         shell_saved::Saved,
@@ -235,7 +219,8 @@ mod tests {
         let (app, cx) = open(sample_in(&folder), cx);
         resize(1400., cx);
         app.toggle(cx);
-        assert!(app.dock(cx).is_none(), "the conversation is in front");
+        assert_eq!(app.content(cx), Content::NoDoc);
+        assert!(app.dock(cx).is_some(), "split mode keeps the dock without a file");
         app.open_file("a.rs", cx);
         let (dock, content) = (app.dock(cx).unwrap(), cx.debug_bounds("content").unwrap());
         assert_eq!((dock.left(), dock.top(), dock.bottom()), (content.right() + GAP, content.top(), content.bottom()));
@@ -247,9 +232,8 @@ mod tests {
         assert!(app.dock(cx).is_some());
 
         app.click("tab-codex:2", MouseButton::Left, cx);
-        assert!(app.dock(cx).is_none());
-        app.click("doc-a.rs", MouseButton::Left, cx);
-        assert!(app.dock(cx).is_some());
+        assert!(app.dock(cx).is_some(), "clicking a chat tab keeps the dock in split mode");
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
         app.toggle(cx);
         assert!(app.dock(cx).is_none());
         app.toggle(cx);
@@ -257,11 +241,12 @@ mod tests {
         assert!(app.dock(cx).is_none());
         assert!(!app.frame.read_with(cx, |frame, _| frame.chat_beside));
 
-        // Without an open conversation there is nothing to show.
+        // Without an open conversation, the dock stays with the empty state.
         app.toggle(cx);
         app.click("tab-codex:2", MouseButton::Middle, cx);
         assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
-        assert!(app.dock(cx).is_none());
+        assert_eq!(app.shell.read_with(cx, |shell, _| shell.dock.clone()), Some(Dock::NoChat));
+        assert!(cx.debug_bounds("first-chat").is_some());
     }
 
     #[gpui::test]
@@ -301,13 +286,15 @@ mod tests {
         assert!(app.dock(cx).unwrap().contains(&cx.debug_bounds("send").unwrap().center()));
         app.focus_chat(&key, cx);
         cx.simulate_input("c");
+        app.toggle(cx);
         let tab: &'static str = format!("tab-{key}").leak();
         app.click(tab, MouseButton::Left, cx);
         assert_eq!((app.pane(&key, cx), app.dock(cx)), (pane.clone(), None));
         assert_eq!(app.keys(&key, cx), (false, true));
         cx.simulate_input("d");
 
-        app.open_file("a.rs", cx);
+        app.toggle(cx);
+        assert_eq!(app.pane(&key, cx), pane);
         app.click("send", MouseButton::Left, cx);
         assert!(api.calls.borrow().iter().any(|call| call.starts_with("prompt 1 \"abcd\"")), "{:?}", api.calls.borrow());
         assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
@@ -362,13 +349,16 @@ mod tests {
             assert_eq!(app.keys(CHAT, cx), document);
         }
         app.toggle(cx);
-        // A press beside the text fields, on the card's head and in the transcript.
+        // A press beside the text fields, on the empty part of the dock head and in the transcript.
         let dock = app.dock(cx).unwrap();
-        for y in [15., 200.] {
-            cx.simulate_click(point(dock.left() + px(60.), dock.top() + px(y)), Modifiers::default());
+        for (x, y) in [(dock.right() - px(50.), 15.), (dock.left() + px(60.), 200.)] {
+            cx.simulate_click(point(x, dock.top() + px(y)), Modifiers::default());
             cx.run_until_parked();
             assert_eq!(app.keys(CHAT, cx), document, "{y}");
         }
+        // Clicking the conversation tab inside the dock focuses it.
+        app.click("tab-codex:2", MouseButton::Left, cx);
+        assert_eq!(app.keys(CHAT, cx), chat);
 
         app.focus_chat(CHAT, cx);
         assert_eq!(app.keys(CHAT, cx), chat);
@@ -519,12 +509,336 @@ mod tests {
         search("message-70-end", cx);
         assert_eq!((app.content(cx), top(CHAT, cx)), (Content::Doc(Doc::file("a.rs")), 70));
         // A conversation that wasn't shown yet.
-        app.frame.update(cx, |frame, cx| frame.open_at("claude:4", Some("m20".into()), true, cx));
+        app.frame.update(cx, |frame, cx| frame.open_at("claude:4", Some("m20".into()), cx));
         cx.run_until_parked();
         assert_eq!((app.content(cx), top("claude:4", cx)), (Content::Doc(Doc::file("a.rs")), 20));
 
         resize(1000., cx);
         search("message-80-end", cx);
         assert_eq!((app.content(cx), top(CHAT, cx)), (Content::Chat(CHAT.into()), 80));
+    }
+
+    #[gpui::test]
+    fn split_mode_without_a_file_shows_no_doc_and_restores_behind_doc(cx: &mut TestAppContext) {
+        let folder = two_files("dock-no-doc");
+        let mut state = sample_in(&folder);
+        let second = "/예시/website";
+        state.sessions.push(crate::shell_demo::session("claude:web", second, 1));
+        let (app, cx) = open(state, cx);
+        resize(1400., cx);
+        app.toggle(cx);
+        assert_eq!(app.content(cx), Content::NoDoc);
+        assert!(cx.debug_bounds("no-doc").is_some());
+        assert_eq!(app.shell.read_with(cx, |shell, _| shell.dock.clone()), Some(Dock::Chat(CHAT.into())));
+
+        // Turning split on while a conversation covers a file brings that file forward.
+        app.toggle(cx);
+        app.open_file("a.rs", cx);
+        app.click("tab-codex:2", MouseButton::Left, cx);
+        assert_eq!(app.content(cx), Content::Chat(CHAT.into()));
+        app.toggle(cx);
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
+        assert_eq!(app.shell.read_with(cx, |shell, _| shell.dock.clone()), Some(Dock::Chat(CHAT.into())));
+
+        // Switching folders in split mode restores a behind file in the destination folder too.
+        app.frame.update(cx, |frame, cx| frame.select_folder(second.into(), cx));
+        cx.run_until_parked();
+        assert_eq!(app.content(cx), Content::NoDoc);
+        app.open_file("web.rs", cx);
+        app.code(cx).update(cx, |code, cx| code.show_chat(cx));
+        cx.run_until_parked();
+        app.frame.update(cx, |frame, cx| frame.select_folder(folder.path().into(), cx));
+        cx.run_until_parked();
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
+        app.frame.update(cx, |frame, cx| frame.select_folder(second.into(), cx));
+        cx.run_until_parked();
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("web.rs")));
+    }
+
+    #[gpui::test]
+    fn clicking_a_conversation_in_split_mode_keeps_the_document_and_focuses_the_chat(cx: &mut TestAppContext) {
+        let folder = two_files("dock-keep-doc");
+        let (app, cx) = open(sample_in(&folder), cx);
+        resize(1400., cx);
+        app.toggle(cx);
+        app.open_file("a.rs", cx);
+        app.open_file("b.rs", cx);
+        assert_eq!(app.keys(CHAT, cx), (true, false));
+
+        // Rail click keeps the document and focuses the clicked conversation.
+        app.click("chat-claude:4", MouseButton::Left, cx);
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("b.rs")));
+        assert_eq!(app.keys("claude:4", cx), (false, true));
+
+        // File click refocuses the editor; clicking an already-active dock tab refocuses the chat.
+        app.click("doc-a.rs", MouseButton::Left, cx);
+        assert_eq!(app.keys("claude:4", cx), (true, false));
+        app.click("tab-claude:4", MouseButton::Left, cx);
+        assert_eq!(app.keys("claude:4", cx), (false, true));
+
+        // History back/forward keeps the document and focuses the conversation.
+        app.frame.update(cx, |frame, cx| frame.step(true, cx));
+        cx.run_until_parked();
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
+        assert_eq!(app.keys(CHAT, cx), (false, true));
+
+        // Closing files while typing in the dock leaves focus in the dock.
+        app.click("doc-a.rs", MouseButton::Middle, cx);
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("b.rs")));
+        assert_eq!(app.keys(CHAT, cx), (false, true));
+        app.click("doc-b.rs", MouseButton::Middle, cx);
+        assert_eq!(app.content(cx), Content::NoDoc);
+        assert_eq!(app.keys(CHAT, cx), (false, true));
+    }
+
+    #[gpui::test]
+    fn tabs_move_between_strips_when_splitting_and_unsplit(cx: &mut TestAppContext) {
+        let folder = two_files("dock-strips");
+        let (app, cx) = open(sample_in(&folder), cx);
+        resize(1400., cx);
+        app.click("chat-claude:4", MouseButton::Left, cx);
+        app.open_file("a.rs", cx);
+        app.open_file("b.rs", cx);
+        let assert_strips = |cx: &mut VisualTestContext, main: &[&str], dock: &[&str]| {
+            let (got_main, got_dock) =
+                app.shell.read_with(cx, |shell, cx| (shell.strip.read(cx).ids(), shell.dock_strip.read(cx).ids()));
+            assert_eq!(got_main, main);
+            assert_eq!(got_dock, dock);
+        };
+        assert_strips(cx, &["tab-codex:2", "tab-claude:4", "doc-a.rs", "doc-b.rs"], &[]);
+        assert!(cx.debug_bounds("tab-divider").is_some());
+
+        app.toggle(cx);
+        assert_strips(cx, &["doc-a.rs", "doc-b.rs"], &["tab-codex:2", "tab-claude:4"]);
+        assert!(cx.debug_bounds("tab-divider").is_none());
+
+        // Each strip redraws only for its own tabs in split mode.
+        let before = app.renders(cx);
+        app.apply(Action::Busy { key: "codex:2".into(), busy: false }, cx);
+        let after_busy = app.renders(cx);
+        assert_eq!(after_busy[2], before[2], "chat change does not redraw doc strip");
+        assert!(after_busy[3] > before[3], "chat change redraws dock strip");
+
+        // Closing via Code (mouse clicks trigger window.refresh() across cached views in gpui).
+        app.code(cx).update(cx, |code, cx| code.close(&Doc::file("a.rs"), cx));
+        cx.run_until_parked();
+        let after_close = app.renders(cx);
+        assert!(after_close[2] > after_busy[2], "doc change redraws doc strip");
+        assert_eq!(after_close[3], after_busy[3], "doc change does not redraw dock strip");
+
+        // Narrowing and widening move tabs back together and split them again.
+        resize(1000., cx);
+        assert_strips(cx, &["tab-codex:2", "tab-claude:4", "doc-b.rs"], &[]);
+        assert!(cx.debug_bounds("tab-divider").is_some());
+        resize(1400., cx);
+        assert_strips(cx, &["doc-b.rs"], &["tab-codex:2", "tab-claude:4"]);
+        assert!(cx.debug_bounds("tab-divider").is_none());
+
+        app.toggle(cx);
+        assert_strips(cx, &["tab-codex:2", "tab-claude:4", "doc-b.rs"], &[]);
+        assert!(cx.debug_bounds("tab-divider").is_some());
+    }
+
+    #[gpui::test]
+    fn closing_last_conversation_and_last_file_in_split_mode(cx: &mut TestAppContext) {
+        let folder = two_files("dock-close-last");
+        let (app, cx) = open(sample_in(&folder), cx);
+        resize(1400., cx);
+        app.toggle(cx);
+        app.open_file("a.rs", cx);
+
+        app.click("tab-codex:2", MouseButton::Middle, cx);
+        assert_eq!(app.shell.read_with(cx, |shell, _| shell.dock.clone()), Some(Dock::NoChat));
+        assert!(cx.debug_bounds("first-chat").is_some());
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
+
+        app.click("doc-a.rs", MouseButton::Middle, cx);
+        assert_eq!(app.content(cx), Content::NoDoc);
+        assert!(cx.debug_bounds("no-doc").is_some());
+        assert_eq!(app.shell.read_with(cx, |shell, _| shell.dock.clone()), Some(Dock::NoChat));
+    }
+
+    #[gpui::test]
+    fn new_chat_in_split_mode_connects_in_the_dock_and_keeps_the_document(cx: &mut TestAppContext) {
+        let api = backend::fake();
+        let saved = Saved { chat_beside: true, ..Saved::default() };
+        let (app, _, cx) = open_with_backend(&api, saved, cx);
+        resize(1400., cx);
+        app.open_file("a.rs", cx);
+        assert_eq!(app.shell.read_with(cx, |shell, _| shell.dock.clone()), Some(Dock::NoChat));
+
+        // Start from the empty-dock "새 대화" button.
+        app.click("first-chat", MouseButton::Left, cx);
+        assert_eq!(app.shell.read_with(cx, |shell, _| shell.dock.clone()), Some(Dock::Connecting));
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
+        api.opens.borrow()[0].give(backend::opened("1"));
+        cx.run_until_parked();
+        assert_eq!(app.shell.read_with(cx, |shell, _| shell.dock.clone()), Some(Dock::Chat("claude:1".into())));
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
+        assert_eq!(app.keys("claude:1", cx), (false, true));
+
+        // Start from the rail '+' button.
+        app.open_file("b.rs", cx);
+        assert_eq!(app.keys("claude:1", cx), (true, false));
+        app.click("new-chat", MouseButton::Left, cx);
+        assert_eq!(app.shell.read_with(cx, |shell, _| shell.dock.clone()), Some(Dock::Connecting));
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("b.rs")));
+        api.opens.borrow()[1].give(backend::opened("2"));
+        cx.run_until_parked();
+        assert_eq!(app.shell.read_with(cx, |shell, _| shell.dock.clone()), Some(Dock::Chat("claude:2".into())));
+        assert_eq!(app.keys("claude:2", cx), (false, true));
+
+        // Retry after login also stays in the dock and keeps the document.
+        app.frame.update(cx, |frame, cx| frame.retry("codex".into(), "default".into(), cx));
+        cx.run_until_parked();
+        assert_eq!(app.shell.read_with(cx, |shell, _| shell.dock.clone()), Some(Dock::Connecting));
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("b.rs")));
+        api.opens.borrow()[2].give(backend::opened("3"));
+        cx.run_until_parked();
+        assert_eq!(app.shell.read_with(cx, |shell, _| shell.dock.clone()), Some(Dock::Chat("codex:3".into())));
+        assert_eq!(app.keys("codex:3", cx), (false, true));
+    }
+
+    #[gpui::test]
+    fn close_shortcut_closes_the_focused_side_in_split_mode(cx: &mut TestAppContext) {
+        let folder = two_files("dock-close-shortcut");
+        let (app, cx) = open(sample_in(&folder), cx);
+        resize(1400., cx);
+        app.toggle(cx);
+        app.click("chat-claude:4", MouseButton::Left, cx);
+        app.open_file("a.rs", cx);
+        app.open_file("b.rs", cx);
+
+        // Focused in the editor: closes the front document.
+        assert_eq!(app.keys("claude:4", cx), (true, false));
+        cx.simulate_keystrokes(&command("w"));
+        cx.run_until_parked();
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
+        assert_eq!(app.shell.read_with(cx, |shell, _| shell.dock.clone()), Some(Dock::Chat("claude:4".into())));
+
+        // Focused in the dock: closes the shown conversation, keeping the document.
+        app.focus_chat("claude:4", cx);
+        cx.simulate_keystrokes(&command("w"));
+        cx.run_until_parked();
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
+        assert_eq!(app.shell.read_with(cx, |shell, _| shell.dock.clone()), Some(Dock::Chat(CHAT.into())));
+
+        // Closing the last conversation while focused in the dock leaves the document open.
+        app.focus_chat(CHAT, cx);
+        cx.simulate_keystrokes(&command("w"));
+        cx.run_until_parked();
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
+        assert_eq!(app.shell.read_with(cx, |shell, _| shell.dock.clone()), Some(Dock::NoChat));
+
+        // Pressing close again while focused in the empty dock must not close the document.
+        let dock_focus = app.shell.read_with(cx, |shell, _| shell.dock_focus.clone());
+        cx.update(|window, cx| dock_focus.focus(window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(&command("w"));
+        cx.run_until_parked();
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
+
+        // Refocusing the editor closes the document.
+        app.click("doc-a.rs", MouseButton::Left, cx);
+        cx.simulate_keystrokes(&command("w"));
+        cx.run_until_parked();
+        assert_eq!(app.content(cx), Content::NoDoc);
+    }
+
+    fn tab_menu_pick(app: &Opened, selector: &'static str, keys: &str, cx: &mut VisualTestContext) {
+        app.click(selector, MouseButton::Right, cx);
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn tab_menu_closes_each_group_independently_in_split_mode(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("dock-tab-menu", &[("a.rs", "fn a() {}\n"), ("b.rs", "fn b() {}\n"), ("c.rs", "fn c() {}\n")]);
+        let (app, cx) = open(sample_in(&folder), cx);
+        resize(1600., cx);
+        app.frame.update(cx, |frame, cx| frame.set_dock_width(px(640.), cx));
+        cx.run_until_parked();
+        app.toggle(cx);
+        let strip_ids = |cx: &mut VisualTestContext| app.shell.read_with(cx, |shell, cx| shell.strip.read(cx).ids());
+        let dock_ids = |cx: &mut VisualTestContext| app.shell.read_with(cx, |shell, cx| shell.dock_strip.read(cx).ids());
+        let dock = |cx: &mut VisualTestContext| app.shell.read_with(cx, |shell, _| shell.dock.clone());
+        let open_all_chats = |cx: &mut VisualTestContext| {
+            app.click("chat-codex:2", MouseButton::Left, cx);
+            app.click("chat-antigravity:3", MouseButton::Left, cx);
+            app.click("chat-claude:4", MouseButton::Left, cx);
+        };
+        let open_all_docs = |cx: &mut VisualTestContext| {
+            app.open_file("a.rs", cx);
+            app.open_file("b.rs", cx);
+            app.open_file("c.rs", cx);
+        };
+
+        open_all_chats(cx);
+        open_all_docs(cx);
+        assert_eq!(strip_ids(cx), ["doc-a.rs", "doc-b.rs", "doc-c.rs"]);
+        assert_eq!(dock_ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4"]);
+        assert_eq!(dock(cx), Some(Dock::Chat("claude:4".into())));
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("c.rs")));
+
+        // Right-clicking an inactive tab in either strip does not activate it.
+        tab_menu_pick(&app, "tab-codex:2", "escape", cx);
+        assert_eq!(dock(cx), Some(Dock::Chat("claude:4".into())));
+        tab_menu_pick(&app, "doc-a.rs", "escape", cx);
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("c.rs")));
+
+        // Conversation tabs in the dock strip never close docs.
+        // "닫기" on middle tab.
+        tab_menu_pick(&app, "tab-antigravity:3", "down enter", cx);
+        assert_eq!(dock_ids(cx), ["tab-codex:2", "tab-claude:4"]);
+        assert_eq!(strip_ids(cx), ["doc-a.rs", "doc-b.rs", "doc-c.rs"]);
+        // "다른 탭 모두 닫기" on inactive tab-codex:2 keeps and activates it.
+        tab_menu_pick(&app, "tab-codex:2", "down down enter", cx);
+        assert_eq!(dock_ids(cx), ["tab-codex:2"]);
+        assert_eq!(dock(cx), Some(Dock::Chat("codex:2".into())));
+        assert_eq!(strip_ids(cx), ["doc-a.rs", "doc-b.rs", "doc-c.rs"]);
+        // "왼쪽 닫기" is disabled on first chat tab, so down down down hits "오른쪽 닫기".
+        open_all_chats(cx);
+        app.click("tab-claude:4", MouseButton::Left, cx);
+        tab_menu_pick(&app, "tab-codex:2", "down down down enter", cx);
+        assert_eq!(dock_ids(cx), ["tab-codex:2"]);
+        assert_eq!(dock(cx), Some(Dock::Chat("codex:2".into())));
+        // "오른쪽 닫기" is disabled on last chat tab, so up up hits "왼쪽 닫기".
+        open_all_chats(cx);
+        app.click("tab-codex:2", MouseButton::Left, cx);
+        tab_menu_pick(&app, "tab-claude:4", "up up enter", cx);
+        assert_eq!(dock_ids(cx), ["tab-claude:4"]);
+        assert_eq!(dock(cx), Some(Dock::Chat("claude:4".into())));
+        // Single chat tab: down down hits "모두 닫기", showing Dock::NoChat while docs stay.
+        tab_menu_pick(&app, "tab-claude:4", "down down enter", cx);
+        assert!(dock_ids(cx).is_empty());
+        assert_eq!(dock(cx), Some(Dock::NoChat));
+        assert_eq!(strip_ids(cx), ["doc-a.rs", "doc-b.rs", "doc-c.rs"]);
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("c.rs")));
+
+        // File tabs in the main strip never close chats.
+        open_all_chats(cx);
+        tab_menu_pick(&app, "doc-b.rs", "down enter", cx);
+        assert_eq!(strip_ids(cx), ["doc-a.rs", "doc-c.rs"]);
+        assert_eq!(dock_ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4"]);
+        tab_menu_pick(&app, "doc-a.rs", "down down enter", cx);
+        assert_eq!(strip_ids(cx), ["doc-a.rs"]);
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
+        open_all_docs(cx);
+        // "왼쪽 닫기" is disabled on doc-a.rs, so down down down hits "오른쪽 닫기".
+        tab_menu_pick(&app, "doc-a.rs", "down down down enter", cx);
+        assert_eq!(strip_ids(cx), ["doc-a.rs"]);
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
+        open_all_docs(cx);
+        app.click("doc-a.rs", MouseButton::Left, cx);
+        // "오른쪽 닫기" is disabled on doc-c.rs, so up up hits "왼쪽 닫기".
+        tab_menu_pick(&app, "doc-c.rs", "up up enter", cx);
+        assert_eq!(strip_ids(cx), ["doc-c.rs"]);
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("c.rs")));
+        // Single doc tab: down down hits "모두 닫기", showing Content::NoDoc while chats stay.
+        tab_menu_pick(&app, "doc-c.rs", "down down enter", cx);
+        assert!(strip_ids(cx).is_empty());
+        assert_eq!(app.content(cx), Content::NoDoc);
+        assert_eq!(dock_ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4"]);
+        assert_eq!(dock(cx), Some(Dock::Chat("claude:4".into())));
     }
 }

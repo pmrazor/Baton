@@ -81,9 +81,14 @@ impl Look {
         Self::new(leading, rem.as_f32(), advance(style.font()), advance(gpui::font(mono.clone())))
     }
 
+    /// Scales a base pixel size (designed at 14 px rem) to the current rem size.
+    fn scale(&self, size: f32) -> f32 {
+        size * (self.rem / crate::theme::BASE_FONT_SIZE)
+    }
+
     /// Height of a line of text of this size. Line heights are whole pixels.
     fn text(&self, size: f32) -> f32 {
-        (size * self.leading).round()
+        (self.scale(size) * self.leading).round()
     }
 }
 
@@ -187,9 +192,9 @@ impl Shape {
         }
     }
 
-    /// Markdown as `chat_pane::markdown` shows it: `body` is the size of its text.
+    /// Markdown as `chat_pane::markdown` shows it: `body` is the base size of its text.
     fn markdown(&mut self, text: &str, body: f32, inset: f32, look: &Look) {
-        Markdown::new(self, body, inset, look).read(text);
+        Markdown::new(self, look.scale(body), inset, look).read(text);
     }
 }
 
@@ -259,7 +264,7 @@ impl<'a> Markdown<'a> {
                 } else {
                     // `.code_block(…)`: 11 px on lines of 19.375 px, padding 14 and 44, border 1.
                     let inset = self.inset + self.list_inset() + 60.;
-                    self.shape.wrap(measure(line, &self.look.mono, 11.), inset, 1., 19.);
+                    self.shape.wrap(measure(line, &self.look.mono, self.look.scale(11.)), inset, 1., self.look.scale(19.375).round());
                 }
                 continue;
             }
@@ -274,7 +279,8 @@ impl<'a> Markdown<'a> {
                 b'`' | b'~' if trimmed.starts_with("```") || trimmed.starts_with("~~~") => {
                     self.end_block();
                     self.begin(Block::Other);
-                    self.shape.fixed += 26.;
+                    // border (2) + pt (12) + pb (22 scaled).
+                    self.shape.fixed += 2. + 12. + self.look.scale(22.);
                     fence = Some(&trimmed[..3]);
                 }
                 b'#' if heading(trimmed).is_some() => {
@@ -470,7 +476,8 @@ pub fn row_shape(row: Row, item: Option<&ChatItem>, at: RowContext, look: &Look)
             shape.fixed += 26.; // the copy button
             if !text.is_empty() {
                 shape.fixed += 24.;
-                shape.plain(text, 15., 24., 32., 0.78, look);
+                let size = look.scale(15.);
+                shape.plain(text, size, (size * 1.6).round(), 32., 0.78, look);
             }
             shape.fixed += tag.as_ref().map_or(0., |_| look.text(12.) + 4.);
             shape.fixed += if attachments.is_empty() { 0. } else { look.text(12.5) + 12. };
@@ -497,11 +504,11 @@ pub fn row_shape(row: Row, item: Option<&ChatItem>, at: RowContext, look: &Look)
         }
         (Row::Notice(..), Some(ChatItem::Notice { text, .. })) => {
             shape.fixed += 6.;
-            shape.plain(text, 12., look.text(12.), 24., 1., look);
+            shape.plain(text, look.scale(12.), look.text(12.), 24., 1., look);
         }
         (Row::ProcessHead(_), _) => shape.fixed += look.text(14.) + 6.,
         (Row::Typing(_), _) => shape.fixed += look.text(13.),
-        (Row::Tasks(_), _) => shape.fixed += look.text(13.) + 23. + 76. * at.tasks as f32,
+        (Row::Tasks(_), _) => shape.fixed += look.text(13.) + 23. + look.scale(76.) * at.tasks as f32,
         (Row::Pending, _) => shape.fixed += 150.,
         _ => {}
     }
@@ -518,7 +525,7 @@ fn step(shape: &mut Shape, item: &ChatItem, open: bool, look: &Look) {
             shape.fixed += look.text(14.) + 4.;
             if open {
                 shape.fixed += 10.;
-                shape.plain(text.trim(), 13.5, look.text(13.5), INSET * 2., 1., look);
+                shape.plain(text.trim(), look.scale(13.5), look.text(13.5), INSET * 2., 1., look);
             }
         }
         ChatItem::Plan { entries, .. } => {
@@ -652,7 +659,7 @@ impl HeightTable {
     fn forget(&mut self) {
         for row in &mut self.rows {
             row.shape = None;
-            if row.known == Known::Estimated {
+            if row.known != Known::New {
                 row.known = Known::Guessed;
             }
         }
@@ -717,7 +724,8 @@ impl ChatHeights {
     pub fn follow_fonts(&self, window: &Window, mono: &SharedString) {
         let table = &mut *self.0.borrow_mut();
         let font = window.text_style().font();
-        if table.look.as_ref().is_none_or(|(ui, code, _)| *ui != font || code != mono) {
+        let rem = window.rem_size().as_f32();
+        if table.look.as_ref().is_none_or(|(ui, code, look)| *ui != font || code != mono || (look.rem - rem).abs() > 0.01) {
             #[cfg(test)]
             let started = Instant::now();
             let look = Look::of(window, mono);
@@ -909,9 +917,9 @@ mod tests {
         };
         near("", 0.);
         near("하나\n\n\n둘", 26. + 9. + 26.);
-        near("```rust\na\n\n# b\n```\n끝", 26. + 3. * 19. + 9. + 26.);
+        near("```rust\na\n\n# b\n```\n끝", 36. + 3. * 19. + 9. + 26.);
         // Not closed yet, while it streams.
-        near("```\na", 26. + 19.);
+        near("```\na", 36. + 19.);
         near("## 제목\n본문", 30. + 22.5 * 0.35 + 26.);
         near("- 하나\n- 둘\n  - 셋\n\n끝", 26. + (3.75 + 26.) + 26. + 9. + 26.);
         near("하나\n\n---\n\n둘", 26. + 24. + 1. + 24. + 26.);
