@@ -713,7 +713,7 @@ impl Shell {
             Content::Doc(_) => self.code.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
             Content::NoDoc => middle()
                 .debug_selector(|| "no-doc".into())
-                .child(div().text_color(muted).child("연 파일이 없어요."))
+                .child(svg().path(shell_menu::LOGO).size(px(144.)).text_color(muted).opacity(0.18))
                 .into_any_element(),
             Content::NoChat => no_chat_view(frame, cx),
         }

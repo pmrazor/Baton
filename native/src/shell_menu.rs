@@ -92,11 +92,17 @@ icon_assets!(
     ]
 );
 
-/// gpui-component's icons plus the ones only the window frame uses.
+/// The app's logo, one colour (tinted by `text_color`), shown where no document is open.
+pub const LOGO: &str = "baton/logo.svg";
+
+/// gpui-component's icons plus the ones only the window frame uses, and the logo.
 pub struct ShellAssets;
 
 impl AssetSource for ShellAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == LOGO {
+            return Ok(Some(Cow::Borrowed(include_bytes!("../assets/logo.svg"))));
+        }
         match ExtraIcons.load(path)? {
             Some(icon) => Ok(Some(icon)),
             None => Assets.load(path),
@@ -106,6 +112,9 @@ impl AssetSource for ShellAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut paths = Assets.list(path)?;
         paths.extend(ExtraIcons.list(path)?);
+        if LOGO.starts_with(path) {
+            paths.push(LOGO.into());
+        }
         Ok(paths)
     }
 }
@@ -624,6 +633,13 @@ mod tests {
         assert_eq!(folder_label("/다른 곳/baton", &state), "baton — 다른 곳");
         state.missing.push("/예시/website".into());
         assert_eq!(folder_label("/예시/website", &state), "website · 폴더를 찾을 수 없어요");
+    }
+
+    #[test]
+    fn the_logo_is_bundled() {
+        let logo = ShellAssets.load(LOGO).unwrap().expect("logo missing");
+        assert!(logo.starts_with(b"<svg"));
+        assert!(ShellAssets.list("baton/").unwrap().iter().any(|path| path.as_ref() == LOGO));
     }
 
     #[test]

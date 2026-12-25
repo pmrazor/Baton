@@ -131,6 +131,7 @@ no legacy migration; set `BATON_NATIVE_HOME=<temp dir>` for every test run. Comm
   `shell_dock.rs` (child module of `shell.rs`) — "대화 옆에 보기": while on with a folder open and windows ≥ 1100 px, conversations always live in the right card (its head is `StripKind::Chats` with `close-chat-beside`) and documents live in the middle card (`Content::NoDoc` when none is open; `Dock::NoChat`/`Dock::Connecting` on the right; on/off and width in `shell.json`).
 - Fonts: `native/assets/fonts/` (static Pretendard 400/500/600/700 = UI, Baton Mono 400/700 = code and terminals: JetBrains Mono plus D2Coding's Hangul, made by `scripts/build-mono-font.py`; with their OFL texts), embedded and registered by
   `theme::register_fonts` before the first window; no variable fonts (slow to shape).
+  `native/assets/logo.svg` — the app logo as one evenodd path (vectorized from the logo PNG with Vision contours), served by `ShellAssets` as `shell_menu::LOGO` and drawn faintly in `Content::NoDoc`.
 - `vendor/gpui-pre-macos/` — copy of the crates.io crate with one line changed (`src/window.rs`, `Changed for Baton`; `[patch.crates-io]` in `native/Cargo.toml`) against main-thread freezes;
   don't edit or format it otherwise, and redo or drop it when `gpui-pre` is upgraded (`native/README.md`).
 - `src/about.rs` — the settings' last tab 정보 (version, update check, repository, licence list from `native/assets/licenses.json`, parsed when it opens); `OpenAbout` in the
