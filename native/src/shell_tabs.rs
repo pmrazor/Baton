@@ -11,6 +11,9 @@ use crate::terminal_panel::{Close, closing};
 
 const MAX_HISTORY: usize = 50;
 
+/// Tab menu entry and palette command that close the tabs of task conversations that are over.
+pub const FINISHED_TASKS: &str = "지난 하위 채팅 닫기";
+
 /// The lead conversation a task conversation belongs to.
 pub fn parent_key(session: &Session) -> Option<&str> {
     session.parent.as_ref().map(|parent| parent.key.as_str())
@@ -150,6 +153,41 @@ impl Tabs {
             }
         };
         Some(next)
+    }
+
+    /// Closes the tabs of task conversations that are over (not busy, not waiting for the user) in
+    /// the folder, keeping the conversations. Same return contract as [`Tabs::close_many`].
+    pub fn close_finished_tasks(&mut self, folder: &str, state: &AppState) -> Option<Option<String>> {
+        let doomed = self.finished_tasks(folder, state);
+        if doomed.is_empty() {
+            return None;
+        }
+        let present = self.present(folder, state);
+        let shown = self.shown(state).filter(|_| state.workspace.as_deref() == Some(folder));
+        let shown_at = shown.and_then(|s| present.iter().position(|t| t.key == s));
+        let closed_shown = shown.is_some_and(|s| doomed.contains(s));
+        let removed_before = shown_at.map_or(0, |i| present[..i].iter().filter(|s| doomed.contains(&s.key)).count());
+        self.open.get_mut(folder)?.retain(|k| !doomed.contains(k));
+        let next = closed_shown
+            .then(|| {
+                let rest = self.present(folder, state);
+                let next_at = shown_at.unwrap_or(0) - removed_before;
+                rest.get(next_at).or(rest.last()).map(|s| s.key.clone())
+            })
+            .flatten();
+        Some(next)
+    }
+
+    /// Whether the folder has task tabs that [`Tabs::close_finished_tasks`] would close.
+    pub fn has_finished_tasks(&self, folder: &str, state: &AppState) -> bool {
+        !self.finished_tasks(folder, state).is_empty()
+    }
+
+    /// Keys of the folder's open task conversations that are neither working nor waiting for the user.
+    fn finished_tasks(&self, folder: &str, state: &AppState) -> HashSet<String> {
+        let waiting = waiting_keys(state);
+        let over = |s: &&Session| s.parent.is_some() && !s.busy && !waiting.contains(&s.key);
+        self.present(folder, state).into_iter().filter(over).map(|s| s.key.clone()).collect()
     }
 
     /// The selected folder's tabs.
@@ -402,6 +440,75 @@ mod tests {
 
         // Unknown / stale key returns None.
         assert_eq!(tabs.close_many("c:missing", Close::One, &state), None);
+    }
+
+    fn task(key: &str, busy: bool) -> Session {
+        let mut s = session(key, "/a", 5);
+        s.busy = busy;
+        s.parent = Some(baton_model::TaskParent { key: "claude:1".into(), task_id: String::new() });
+        s
+    }
+
+    fn waiting_for(session_id: &str) -> baton_model::PermissionRequest {
+        baton_model::PermissionRequest {
+            key: "p".into(),
+            agent_id: "claude".into(),
+            session_id: session_id.into(),
+            tool_call: None,
+            options: vec![],
+        }
+    }
+
+    #[test]
+    fn closing_finished_tasks_keeps_working_waiting_leads_and_plain_chats() {
+        let all = ["claude:1", "claude:2", "claude:3", "claude:4", "claude:5", "claude:6"];
+        let setup = |shown: &str| {
+            let sessions = vec![
+                session("claude:1", "/a", 1),
+                task("claude:2", false),
+                task("claude:3", true),
+                session("claude:4", "/a", 4),
+                task("claude:5", false),
+                task("claude:6", false),
+            ];
+            let mut state = state(sessions);
+            state.permissions.push(waiting_for("6"));
+            let mut tabs = Tabs::default();
+            for key in all {
+                open(&mut tabs, &mut state, key);
+            }
+            open(&mut tabs, &mut state, shown);
+            (state, tabs)
+        };
+
+        // A plain chat is shown: it stays; busy and waiting tasks stay too.
+        let (state, mut tabs) = setup("claude:4");
+        assert!(tabs.has_finished_tasks("/a", &state));
+        assert_eq!(tabs.close_finished_tasks("/a", &state), Some(None));
+        assert_eq!(keys(&tabs, &state), ["claude:1", "claude:3", "claude:4", "claude:6"]);
+        assert_eq!(state.sessions.len(), 6, "conversations stay");
+        assert!(!tabs.has_finished_tasks("/a", &state));
+        assert_eq!(tabs.close_finished_tasks("/a", &state), None, "nothing left to close");
+
+        // The shown tab is over: the nearest remaining tab takes its place.
+        let (state, mut tabs) = setup("claude:5");
+        assert_eq!(tabs.close_finished_tasks("/a", &state), Some(Some("claude:6".into())));
+        assert_eq!(keys(&tabs, &state), ["claude:1", "claude:3", "claude:4", "claude:6"]);
+        let (state, mut tabs) = setup("claude:2");
+        assert_eq!(tabs.close_finished_tasks("/a", &state), Some(Some("claude:3".into())));
+
+        // The last tab is over and nothing follows it: the one before is shown.
+        let (mut state, mut tabs) = setup("claude:5");
+        state.permissions.clear();
+        state.sessions.retain(|s| s.key != "claude:6");
+        assert_eq!(tabs.close_finished_tasks("/a", &state), Some(Some("claude:4".into())));
+
+        // Another folder is untouched, and a lead with only live work has nothing to close.
+        let (state, mut tabs) = setup("claude:4");
+        assert_eq!(tabs.close_finished_tasks("/b", &state), None);
+        let mut busy = state.clone();
+        busy.sessions.iter_mut().for_each(|s| s.busy = true);
+        assert_eq!(tabs.close_finished_tasks("/a", &busy), None);
     }
 
     #[test]

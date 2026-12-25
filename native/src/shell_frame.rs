@@ -345,6 +345,18 @@ impl Frame {
         self.changed(cx);
     }
 
+    /// Closes the tabs of the selected folder's task conversations that are over (not working, not
+    /// waiting for the user). The conversations stay.
+    pub fn close_finished_tasks(&mut self, cx: &mut Context<Self>) {
+        let state = &self.store.read(cx).state;
+        let Some(folder) = state.workspace.clone() else { return };
+        let Some(next) = self.tabs.close_finished_tasks(&folder, state) else { return };
+        if let Some(next) = next {
+            self.store.update(cx, |store, cx| store.activate(next, cx));
+        }
+        self.changed(cx);
+    }
+
     /// Closes the conversation when `in_dock`, else the document in front (or the conversation when not split).
     pub fn close_shown(&mut self, in_dock: bool, cx: &mut Context<Self>) {
         if in_dock {

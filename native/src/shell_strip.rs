@@ -12,7 +12,7 @@ use crate::{
     file_tree_rows::{FileIconKind, file_icon_kind},
     shell_frame::Frame,
     shell_menu::{close_docs, icon_button, tip},
-    shell_tabs::{base_name, waiting_keys},
+    shell_tabs::{FINISHED_TASKS, base_name, waiting_keys},
     terminal_panel::{Close, closing},
     theme::{text, tokens},
 };
@@ -310,29 +310,36 @@ fn menu_entries(len: usize, at: Option<usize>) -> [(&'static str, Close, bool); 
 }
 
 fn tab_menu(menu: PopupMenu, frame: &Entity<Frame>, target: &Target, cx: &App) -> PopupMenu {
-    let (len, at) = {
+    let (len, at, finished) = {
         let frame = frame.read(cx);
         match target {
             Target::Chat(key) => {
                 let store = frame.store.read(cx);
                 let key = store.current_key(key);
                 let list = frame.tabs.list(&store.state);
-                (list.len(), list.iter().position(|s| s.key == key))
+                let finished = store.state.workspace.as_deref().is_some_and(|f| frame.tabs.has_finished_tasks(f, &store.state));
+                (list.len(), list.iter().position(|s| s.key == key), finished)
             }
             Target::Doc(doc) => {
                 let docs = frame.code.read(cx).docs();
-                (docs.len(), docs.iter().position(|open| open.doc == *doc))
+                (docs.len(), docs.iter().position(|open| open.doc == *doc), false)
             }
         }
     };
-    menu_entries(len, at).into_iter().fold(menu, |menu, (label, what, disabled)| {
+    let menu = menu_entries(len, at).into_iter().fold(menu, |menu, (label, what, disabled)| {
         let (frame, target) = (frame.clone(), target.clone());
         let item = PopupMenuItem::new(label).disabled(disabled);
         menu.item(item.on_click(move |_, window, cx| match &target {
             Target::Chat(key) => frame.update(cx, |frame, cx| frame.close_tabs(key, what, cx)),
             Target::Doc(doc) => close_docs(&frame, doc, what, window, cx),
         }))
-    })
+    });
+    if !matches!(target, Target::Chat(_)) {
+        return menu;
+    }
+    let frame = frame.clone();
+    let item = PopupMenuItem::new(FINISHED_TASKS).disabled(!finished);
+    menu.separator().item(item.on_click(move |_, _, cx| frame.update(cx, Frame::close_finished_tasks)))
 }
 
 impl Render for TabStrip {

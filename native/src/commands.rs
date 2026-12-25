@@ -16,7 +16,7 @@ use crate::{
     settings::{self, SettingsTab},
     shell_frame::{Frame, PanelTab, SideView},
     shell_menu::Quit,
-    shell_tabs::base_name,
+    shell_tabs::{FINISHED_TASKS, base_name},
 };
 
 const MAC: bool = cfg!(target_os = "macos");
@@ -150,6 +150,12 @@ fn all(frame: &Frame, cx: &App) -> Vec<Command> {
         setting("settings.about", "정보", SettingsTab::About).words("about version licenses"),
         Command::new("import.open", "설정", "기존 Baton에서 가져오기…", import_dialog::open)
             .words("import chats accounts teams 대화 계정 팀"),
+        on_frame("tab.closeFinishedTasks", "탭", FINISHED_TASKS, Frame::close_finished_tasks)
+            .words("close finished task subchat tabs 하위 채팅 탭 닫기")
+            .when(|frame, cx| {
+                let state = &frame.store.read(cx).state;
+                state.workspace.as_deref().is_some_and(|folder| frame.tabs.has_finished_tasks(folder, state))
+            }),
         on_frame("tab.chat", "탭", "대화 탭으로 이동", Frame::show_chat).words("chat tab").when(has_folder),
         on_frame("tab.code", "탭", "코드 탭으로 이동", |frame, cx| frame.code.update(cx, |code, cx| code.focus_doc(cx)))
             .words("code editor tab")
