@@ -1,17 +1,16 @@
-//! The about dialog: name, version, source and the licences of what the app bundles
-//! (`assets/licenses.json`, written by `npm run licenses`). The list is read when the dialog opens.
+//! About the app: name, version, source and the licences of what the app bundles
+//! (`assets/licenses.json`, written by `npm run licenses`). The list is read when the tab is shown.
 
 use std::ops::Range;
 
 use gpui::{prelude::*, *};
 use gpui_component::{
-    WindowExt as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputEvent, InputState},
 };
 use serde::Deserialize;
 
-use crate::theme::tokens;
+use crate::{shell_menu::CheckUpdate, theme::tokens};
 
 actions!(baton_about, [OpenAbout]);
 
@@ -82,7 +81,8 @@ fn matching(rows: &[Row], query: &str) -> Vec<usize> {
     (0..rows.len()).filter(|&at| holds(&rows[at].name) || holds(&rows[at].license)).collect()
 }
 
-struct About {
+/// The last tab of the settings.
+pub struct About {
     rows: Vec<Row>,
     /// The rows the search leaves.
     shown: Vec<usize>,
@@ -93,19 +93,8 @@ struct About {
     _subscription: Subscription,
 }
 
-/// Opens the dialog, unless a dialog is open already.
-pub fn open(window: &mut Window, cx: &mut App) {
-    if window.has_active_dialog(cx) {
-        return;
-    }
-    let view = cx.new(|cx| About::new(window, cx));
-    let shown = view.clone();
-    window.open_dialog(cx, move |dialog, _, _| dialog.w(px(560.)).title("Baton Preview").child(shown.clone()));
-    view.update(cx, |view, cx| view.search.update(cx, |search, cx| search.focus(window, cx)));
-}
-
 impl About {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // A broken file is caught by the tests; the dialog then has an empty list.
         let rows = rows(LICENSES).unwrap_or_default();
         let shown = (0..rows.len()).collect();
@@ -117,6 +106,9 @@ impl About {
                 cx.notify();
             }
         });
+        // Later: a dialog that opens takes the focus first.
+        let focused = search.clone();
+        window.defer(cx, move |window, cx| focused.update(cx, |search, cx| search.focus(window, cx)));
         Self { rows, shown, reading: None, search, scroll: UniformListScrollHandle::new(), _subscription: subscription }
     }
 
@@ -216,7 +208,7 @@ impl Render for About {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         // What the rest of the dialog takes is left out, down to a few rows in a low window.
-        let height = (window.viewport_size().height - px(340.)).clamp(ROW_HEIGHT * 4., ROW_HEIGHT * 11.);
+        let height = (window.viewport_size().height - px(390.)).clamp(ROW_HEIGHT * 4., ROW_HEIGHT * 11.);
         let repo = Button::new("repository")
             .link()
             .label("github.com/pmrazor/Baton")
@@ -239,7 +231,14 @@ impl Render for About {
                         env!("CARGO_PKG_VERSION"),
                         " · 여러 코딩 에이전트를 한곳에서"
                     )))
-                    .child(repo),
+                    .child(repo)
+                    .child(
+                        Button::new("check-update")
+                            .outline()
+                            .mt(px(6.))
+                            .label("업데이트 확인")
+                            .on_click(|_, window, cx| window.dispatch_action(Box::new(CheckUpdate), cx)),
+                    ),
             )
             .child(
                 div()
@@ -261,7 +260,7 @@ mod tests {
     use super::*;
     use crate::{shell_frame::Frame, shell_menu, shell_saved::Saved, store::Store};
     use baton_model::AppState;
-    use gpui_component::Root;
+    use gpui_component::{Root, WindowExt as _};
     use std::prelude::v1::test;
 
     #[test]

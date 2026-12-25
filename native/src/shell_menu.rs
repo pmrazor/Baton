@@ -14,8 +14,9 @@ use gpui_component::{
 use gpui_kit_assets::{Assets, IconName, icon_assets};
 
 use crate::{
-    about::{self, OpenAbout},
+    about::OpenAbout,
     import_dialog::{self, OpenImport},
+    settings::{self, OpenSettings, SettingsTab},
     quick_open,
     shell_frame::{Frame, SideView},
     shell_tabs::{base_name, home, parent_key, waiting_keys},
@@ -37,6 +38,7 @@ icon_assets!(
         ChevronsDownUp,
         CloudDownload,
         Columns2,
+        Download,
         FileBraces,
         FileCodeCorner,
         FileDiff,
@@ -53,10 +55,15 @@ icon_assets!(
         ListChecks,
         LoaderCircle,
         Lock,
+        LogIn,
         MessageCircleQuestionMark,
         MessageSquare,
         PanelBottom,
+        PanelRight,
         Paperclip,
+        Pencil,
+        Plug,
+        RefreshCw,
         Regex,
         Rows2,
         ShieldCheck,
@@ -66,6 +73,7 @@ icon_assets!(
         Tally1,
         Terminal,
         Trash,
+        Upload,
         Users,
         WholeWord,
         Workflow,
@@ -151,7 +159,15 @@ pub fn install(frame: &Entity<Frame>, cx: &mut App) {
     on::<ShowSearch>(frame, cx, |frame, cx| frame.go_to_side(SideView::Search, cx));
     on::<ShowGit>(frame, cx, |frame, cx| frame.go_to_side(SideView::Git, cx));
     on::<CheckUpdate>(frame, cx, |frame, cx| frame.updates.update(cx, |updates, cx| updates.check(true, cx)));
-    cx.on_action(|_: &OpenAbout, cx| in_window(cx, about::open));
+    fn on_settings<A: Action>(frame: &Entity<Frame>, tab: SettingsTab, cx: &mut App) {
+        let frame = frame.downgrade();
+        cx.on_action(move |_: &A, cx| {
+            let Some(frame) = frame.upgrade() else { return };
+            in_window(cx, move |window, cx| settings::open(&frame, tab, window, cx));
+        });
+    }
+    on_settings::<OpenSettings>(frame, SettingsTab::default(), cx);
+    on_settings::<OpenAbout>(frame, SettingsTab::About, cx);
     let importing = frame.downgrade();
     cx.on_action(move |_: &OpenImport, cx| {
         let Some(frame) = importing.upgrade() else { return };
@@ -180,6 +196,7 @@ pub fn install(frame: &Entity<Frame>, cx: &mut App) {
         KeyBinding::new(close, CloseTab, None),
         KeyBinding::new(panel, TogglePanel, None),
         KeyBinding::new(quit, Quit, None),
+        KeyBinding::new(if MAC { "cmd-," } else { "ctrl-," }, OpenSettings, None),
     ]);
     let [side, files, search, git, find] = if MAC {
         ["cmd-b", "cmd-shift-e", "cmd-shift-f", "cmd-shift-g", "cmd-p"]
@@ -211,6 +228,7 @@ pub fn install(frame: &Entity<Frame>, cx: &mut App) {
             MenuItem::action("Baton Preview 정보", OpenAbout),
             MenuItem::action("업데이트 확인…", CheckUpdate),
             MenuItem::separator(),
+            MenuItem::action("설정…", OpenSettings),
             MenuItem::action("기존 Baton에서 가져오기…", OpenImport),
             MenuItem::separator(),
             MenuItem::action("종료", Quit),
@@ -295,13 +313,6 @@ pub fn folder_menu(frame: &Entity<Frame>, menu: PopupMenu, window: &mut Window, 
             }))
         })
     })
-}
-
-/// The menu of the gear, until there is a settings window: what the macOS menu bar has under the app's name.
-pub fn app_menu(menu: PopupMenu) -> PopupMenu {
-    menu.menu("기존 Baton에서 가져오기…", Box::new(OpenImport))
-        .menu("업데이트 확인…", Box::new(CheckUpdate))
-        .menu("Baton Preview 정보", Box::new(OpenAbout))
 }
 
 /// Starts a conversation with a chosen agent.
@@ -528,6 +539,9 @@ mod tests {
         for icon in [
             IconName::ArrowDown,
             IconName::ArrowDownToLine,
+            IconName::ArrowLeft,
+            IconName::Pencil,
+            IconName::Upload,
             IconName::ArrowLeftRight,
             IconName::ArrowUp,
             IconName::ArrowUpFromLine,
@@ -539,6 +553,8 @@ mod tests {
             IconName::ChevronUp,
             IconName::Close,
             IconName::Copy,
+            IconName::Download,
+            IconName::ExternalLink,
             IconName::File,
             IconName::FileBraces,
             IconName::FileCodeCorner,
@@ -556,14 +572,18 @@ mod tests {
             IconName::ListChecks,
             IconName::LoaderCircle,
             IconName::Lock,
+            IconName::LogIn,
             IconName::MessageCircleQuestionMark,
             IconName::MessageSquare,
             IconName::PanelBottom,
             IconName::PanelLeft,
+            IconName::PanelRight,
             IconName::Settings,
             IconName::Folder,
             IconName::Paperclip,
+            IconName::Plug,
             IconName::Plus,
+            IconName::RefreshCw,
             IconName::Regex,
             IconName::Search,
             IconName::ShieldCheck,

@@ -1,7 +1,9 @@
-//! Agent mode commands: lead conversations, their tasks, the inbox, teams and unmerged work.
+//! Agent mode commands: lead conversations, their tasks, the inbox, teams, unmerged work and the
+//! project guide.
 
 use std::future::Future;
 
+use baton_core::guide::{self, GuideStatus};
 use baton_core::hub::{HubError, Launch};
 use baton_core::ops;
 use baton_core::orchestra::{InboxItem, Orchestra};
@@ -115,6 +117,18 @@ impl Backend {
 
     pub fn teams_import_read(&self, path: String) -> impl Future<Output = Result<Vec<Team>, HubError>> + Send + 'static {
         self.spawn_hub(move |_| ops::teams_import_read(path))
+    }
+
+    /// Whether the folder has a project guide, and what the user chose about making one.
+    pub fn guide_status(&self, folder: &str) -> impl Future<Output = Result<GuideStatus, String>> + Send + 'static {
+        let folder = folder.to_owned();
+        self.spawn_str(move |_| guide::guide_status(folder))
+    }
+
+    /// `mode` is "ask", "auto" or "off".
+    pub fn set_guide_mode(&self, folder: &str, mode: &str) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        let (folder, mode) = (folder.to_owned(), mode.to_owned());
+        self.spawn_str(move |_| guide::set_guide_mode(folder, mode))
     }
 
     pub fn list_unmerged(&self, folder: &str) -> impl Future<Output = Result<Vec<UnmergedPatch>, String>> + Send + 'static {

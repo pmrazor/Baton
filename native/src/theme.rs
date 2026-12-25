@@ -2,8 +2,11 @@
 
 use std::borrow::Cow;
 
-use gpui::{App, Hsla, Rgba, Window, px, rgb, rgba, transparent_black};
-use gpui_component::{ActiveTheme as _, Theme};
+use gpui::{App, Global, Hsla, Rgba, Window, WindowAppearance, px, rgb, rgba, transparent_black};
+use gpui_component::{ActiveTheme as _, Theme, ThemeMode, highlighter::SyntaxColors};
+use serde_json::{Map, json};
+
+use crate::themes;
 
 /// The families of the bundled fonts, as named inside the files.
 const UI_FONT: &str = "Pretendard";
@@ -63,8 +66,8 @@ pub fn antialias_text() {
     }
 }
 
-/// The tokens as they are in the CSS; `apply` maps the ones gpui-component has a name for.
-#[derive(Clone, Copy)]
+/// The tokens as they are in the CSS; `show` maps the ones gpui-component has a name for.
+#[derive(Clone, Copy, PartialEq)]
 pub struct Tokens {
     pub bg: Rgba,
     pub sidebar: Rgba,
@@ -99,9 +102,74 @@ pub struct Tokens {
     pub git_lanes: [Rgba; 7],
 }
 
-/// The tokens of the theme in use.
+/// The colours of code: keyword, string, comment, number, type, function, variable, property, operator,
+/// tag and heading (`--cm-*` in `code.css`).
+pub type Syntax = [Rgba; 11];
+
+/// All colours in use, worked out once when the theme or the system's appearance changes.
+#[derive(Clone, PartialEq)]
+pub struct Look {
+    pub dark: bool,
+    /// Not Baton's own colours.
+    pub custom: bool,
+    pub tokens: Tokens,
+    pub syntax: Syntax,
+    pub terminal: TerminalColours,
+}
+
+impl Global for Look {}
+
+impl Look {
+    pub fn built_in(dark: bool) -> Self {
+        let tokens = if dark { self::dark() } else { light() };
+        let syntax = if dark { DARK_SYNTAX } else { LIGHT_SYNTAX };
+        Self { dark, custom: false, tokens, syntax: syntax.map(rgb), terminal: terminal(&tokens, dark) }
+    }
+}
+
+const LIGHT_SYNTAX: [u32; 11] =
+    [0x8b3cd0, 0x1e7e46, 0x86868b, 0xb35c00, 0x146c94, 0x2558c9, 0x1d1d1f, 0x0f6e6e, 0x5a5a60, 0xc43c35, 0x2558c9];
+const DARK_SYNTAX: [u32; 11] =
+    [0xc594f5, 0x7fd49a, 0x8e8e8e, 0xe8a762, 0x6cc5e8, 0x7baaf7, 0xececec, 0x66d1c6, 0xb0b0b5, 0xf0837d, 0x7baaf7];
+
+/// The names gpui-component's grammars give to what each colour of [`Syntax`] is for. A name with a dot
+/// that isn't here takes the colour of the part before it.
+const CAPTURES: [&[&str]; 11] = [
+    &["keyword", "preproc", "variable.special"],
+    &["string", "string.escape", "string.regex", "string.special", "string.special.symbol", "text.literal"],
+    &["comment"],
+    &["number", "boolean", "constant"],
+    &["type", "constructor", "enum", "variant"],
+    &["function"],
+    &["variable", "embedded", "label", "primary", "text.code.span"],
+    &["property", "attribute"],
+    &["operator", "punctuation"],
+    &["tag"],
+    &["title"],
+];
+
+fn syntax_colours(syntax: &Syntax) -> SyntaxColors {
+    let mut styles = Map::new();
+    for (names, colour) in CAPTURES.iter().zip(syntax) {
+        for &name in *names {
+            styles.insert(name.into(), json!({ "color": colour }));
+        }
+    }
+    styles["title"]["font_weight"] = json!(600);
+    styles.insert("emphasis".into(), json!({ "font_style": "italic" }));
+    styles.insert("emphasis.strong".into(), json!({ "font_weight": 700 }));
+    // The style's fields are private, but it can be read from what a theme file has.
+    serde_json::from_value(styles.into()).unwrap_or_default()
+}
+
+/// The tokens of the theme in use. Called by every view that draws, so it only copies.
 pub fn tokens(cx: &App) -> Tokens {
-    if cx.theme().is_dark() { dark() } else { light() }
+    match cx.try_global::<Look>() {
+        Some(look) => look.tokens,
+        // Tests that don't open the real window.
+        None if cx.theme().is_dark() => dark(),
+        None => light(),
+    }
 }
 
 fn light() -> Tokens {
@@ -175,22 +243,28 @@ fn dark() -> Tokens {
 pub struct TerminalColours {
     pub foreground: Rgba,
     pub background: Rgba,
+    pub cursor: Rgba,
     pub selection: Rgba,
     /// 0–7 normal, 8–15 bright.
     pub ansi: [Rgba; 16],
 }
 
 pub fn terminal_colours(cx: &App) -> TerminalColours {
-    if cx.theme().is_dark() { terminal(&dark(), true) } else { terminal(&light(), false) }
+    match cx.try_global::<Look>() {
+        Some(look) => look.terminal.clone(),
+        None => Look::built_in(cx.theme().is_dark()).terminal,
+    }
 }
 
-fn terminal(t: &Tokens, dark: bool) -> TerminalColours {
+/// The colours a terminal has unless the theme brings its own.
+pub fn terminal(t: &Tokens, dark: bool) -> TerminalColours {
     let cyan = rgb(if dark { 0x4cc2c9 } else { 0x1b8a9b });
     // Black and white must stay readable on either background.
     let (black, white, bright_white) = if dark { (t.surface_3, t.text_2, t.text) } else { (t.text, t.muted, t.text_2) };
     TerminalColours {
         foreground: t.text,
         background: t.bg,
+        cursor: t.text,
         selection: Rgba { a: if dark { 0x59 as f32 / 255. } else { 0x40 as f32 / 255. }, ..t.accent },
         ansi: [
             black, t.danger, t.ok, t.warn, t.accent, t.brand, cyan, white, //
@@ -199,11 +273,22 @@ fn terminal(t: &Tokens, dark: bool) -> TerminalColours {
     }
 }
 
-/// Loads the light or dark theme that matches the system, then overrides it with Baton's tokens.
+/// Uses the colours that belong to the system's appearance: Baton's, or the theme chosen for it.
 pub fn apply(window: &mut Window, cx: &mut App) {
-    Theme::sync_system_appearance(Some(window), cx);
+    let dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
+    themes::set_system(dark, cx);
+}
+
+/// Draws everything with these colours: ours directly, gpui-component's parts through its theme.
+pub fn show(look: Look, cx: &mut App) {
+    if cx.try_global::<Look>() == Some(&look) {
+        return;
+    }
+    let (t, custom, syntax) = (look.tokens, look.custom, syntax_colours(&look.syntax));
+    let mode = if look.dark { ThemeMode::Dark } else { ThemeMode::Light };
+    cx.set_global(look);
+    Theme::change(mode, None, cx);
     Theme::update(cx, |theme| {
-        let t = if theme.is_dark() { dark() } else { light() };
         let c = |color: Rgba| Hsla::from(color);
         theme.font_family = UI_FONT.into();
         theme.mono_font_family = MONO_FONT.into();
@@ -239,8 +324,45 @@ pub fn apply(window: &mut Window, cx: &mut App) {
         theme.table_head_foreground = c(t.text_2);
         // The desktop app's markdown tables don't light up under the pointer.
         theme.table_hover = transparent_black();
-        // The gutter paints this colour from the syntax theme rather than from the UI theme.
-        std::sync::Arc::make_mut(&mut theme.highlight_theme).style.editor_background = Some(c(t.bg));
+        if custom {
+            let ui = &mut theme.colors;
+            // What Baton's own colours leave at gpui-component's greys, which don't suit a coloured ui.
+            for text in [
+                &mut ui.popover_foreground, &mut ui.sidebar_foreground, &mut ui.accent_foreground,
+                &mut ui.secondary_foreground, &mut ui.button_foreground, &mut ui.button_secondary_foreground,
+                &mut ui.group_box_foreground, &mut ui.tab_foreground, &mut ui.tab_active_foreground,
+            ] {
+                *text = c(t.text);
+            }
+            ui.button = c(t.surface);
+            ui.button_hover = c(t.surface_2);
+            ui.button_active = c(t.surface_3);
+            ui.button_secondary = c(t.surface_2);
+            for raised in [
+                &mut ui.secondary_hover, &mut ui.secondary_active, &mut ui.button_secondary_hover,
+                &mut ui.button_secondary_active, &mut ui.switch, &mut ui.skeleton,
+            ] {
+                *raised = c(t.surface_3);
+            }
+            ui.group_box = c(t.surface_2);
+            ui.list = c(t.bg);
+            ui.list_active = c(t.accent_soft);
+            ui.list_active_border = c(t.accent);
+            ui.table_row_border = c(t.border);
+            ui.drag_border = c(t.accent);
+            ui.drop_target = c(t.accent_soft);
+            ui.progress_bar = c(t.accent);
+            ui.scrollbar_thumb = Hsla { a: 0.5, ..c(t.muted) };
+            ui.scrollbar_thumb_hover = c(t.muted);
+        }
+        let style = &mut std::sync::Arc::make_mut(&mut theme.highlight_theme).style;
+        style.syntax = syntax;
+        // The gutter paints these from the syntax theme rather than from the UI theme.
+        style.editor_background = Some(c(t.bg));
+        style.editor_foreground = Some(c(t.text));
+        style.editor_active_line = Some(c(t.hover));
+        style.editor_line_number = Some(c(t.muted));
+        style.editor_active_line_number = Some(c(t.text_2));
     });
 }
 
@@ -380,6 +502,20 @@ mod tests {
             CFRelease(key);
         }
         assert_eq!(got, 0);
+    }
+
+    /// A name gpui-component doesn't know would be dropped without a word.
+    #[test]
+    fn code_has_the_colours_of_the_tauri_app() {
+        let look = Look::built_in(true);
+        let colours = syntax_colours(&look.syntax);
+        for (names, colour) in CAPTURES.iter().zip(look.syntax) {
+            for name in *names {
+                let style = colours.style(name).unwrap_or_else(|| panic!("{name} has no style"));
+                assert_eq!(style.color, Some(colour.into()), "{name}");
+            }
+        }
+        assert_eq!(colours.style("punctuation.bracket").unwrap().color, Some(rgb(0xb0b0b5).into()));
     }
 
     #[test]

@@ -14,8 +14,9 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use crate::{
+    settings::OpenSettings,
     shell_frame::{Frame, SideView},
-    shell_menu::{agent_menu, app_menu, confirm_delete, folder_menu, folder_waits, icon_button, side_label},
+    shell_menu::{agent_menu, confirm_delete, folder_menu, folder_waits, icon_button, side_label},
     shell_tabs::{parent_key, waiting_keys},
     theme::{Tokens, tokens},
 };
@@ -383,7 +384,7 @@ impl Render for Rail {
             .rounded(px(9.))
             .cursor_pointer()
             .named("설정")
-            .dropdown_menu_with_anchor(Anchor::BottomLeft, |menu, _, _| app_menu(menu.min_w(px(180.))));
+            .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx));
         let column = || div().flex().flex_col().items_center();
         column()
             .size_full()

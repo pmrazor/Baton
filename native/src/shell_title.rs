@@ -26,6 +26,15 @@ struct Shown {
     /// Whether the bottom panel is open; `None` without a folder, where there is none.
     panel: Option<bool>,
     side: bool,
+    /// Whether the conversation is wanted beside a document.
+    chat: bool,
+}
+
+/// What the buttons at the end show and hide.
+enum Part {
+    Side,
+    Panel,
+    Chat,
 }
 
 pub struct Title {
@@ -59,6 +68,7 @@ impl Title {
             forward: frame.tabs.can_step(false, state),
             panel: state.workspace.as_ref().map(|_| frame.panel_open),
             side: frame.side.is_some(),
+            chat: frame.chat_beside,
         };
         if shown != self.shown {
             self.shown = shown;
@@ -66,20 +76,20 @@ impl Title {
         }
     }
 
-    /// Shows or hides the side bar or the bottom panel.
-    fn toggle_button(&self, side: bool, open: bool, cx: &App) -> impl IntoElement + use<> {
+    /// Shows or hides a part of the window.
+    fn toggle_button(&self, part: Part, open: bool, cx: &App) -> impl IntoElement + use<> {
         let t = tokens(cx);
         let frame = self.frame.clone();
-        let (id, icon, label) = if side {
-            ("toggle-side", IconName::PanelLeft, side_toggle_label())
-        } else {
-            ("toggle-panel", IconName::PanelBottom, panel_label())
+        let (id, icon, label, toggle): (_, _, _, fn(&mut Frame, &mut Context<Frame>)) = match part {
+            Part::Side => ("toggle-side", IconName::PanelLeft, side_toggle_label(), Frame::toggle_side),
+            Part::Panel => ("toggle-panel", IconName::PanelBottom, panel_label(), Frame::toggle_panel),
+            Part::Chat => ("toggle-chat-beside", IconName::PanelRight, "대화 옆에 보기", Frame::toggle_chat_beside),
         };
         let mut button = icon_button(id, icon, 15., 26., cx)
             .named(label)
             .aria_selected(open)
             .cursor_pointer()
-            .on_click(move |_, _, cx| frame.update(cx, if side { Frame::toggle_side } else { Frame::toggle_panel }));
+            .on_click(move |_, _, cx| frame.update(cx, toggle));
         if open {
             button = button.bg(t.surface_3).text_color(t.text);
         }
@@ -112,8 +122,8 @@ impl Render for Title {
         let t = tokens(cx);
         let mac = cfg!(target_os = "macos");
         let mut search = Trigger::new("search")
-            // The smallest window has room for this.
             .w(px(480.))
+            .max_w_full()
             .h(px(26.))
             .px(px(10.))
             .gap(px(7.))
@@ -138,7 +148,8 @@ impl Render for Title {
             let frame = frame.clone();
             window.defer(cx, move |window, cx| quick_open::toggle(&frame, window, cx));
         });
-        let side = || div().flex_1().min_w(if mac { px(84.) } else { px(0.) });
+        // Room for the three buttons; in the smallest window on Windows and Linux the search gives way.
+        let side = || div().flex_1().min_w(px(84.));
         TitleBar::new()
             .h(HEIGHT)
             .border_b_0()
@@ -172,15 +183,16 @@ impl Render for Title {
                                     .child(self.step_button(true, cx))
                                     .child(self.step_button(false, cx)),
                             )
-                            .child(div().occlude().child(search)),
+                            .child(div().occlude().min_w_0().child(search)),
                     )
                     .child(
                         side()
                             .flex()
                             .justify_end()
                             .gap(px(2.))
-                            .children(self.shown.panel.map(|_| self.toggle_button(true, self.shown.side, cx)))
-                            .children(self.shown.panel.map(|open| self.toggle_button(false, open, cx))),
+                            .children(self.shown.panel.map(|_| self.toggle_button(Part::Side, self.shown.side, cx)))
+                            .children(self.shown.panel.map(|open| self.toggle_button(Part::Panel, open, cx)))
+                            .children(self.shown.panel.map(|_| self.toggle_button(Part::Chat, self.shown.chat, cx))),
                     ),
             )
     }

@@ -354,6 +354,7 @@ impl PendingCards {
                 ti,
                 t,
             )
+            .debug_selector(move || format!("permission-option-{i}"))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.answer_permission(key.clone(), Some(option_id.clone()), cx);
             }));

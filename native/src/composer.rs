@@ -26,6 +26,8 @@ use crate::{
 const WIDTH: f32 = 820.;
 const SIDE: f32 = 28.;
 const NARROW_SIDE: f32 = 16.;
+/// Beside a document, like `.pro-chat-panel .composer-wrap`.
+const DOCKED_SIDE: f32 = 12.;
 const NARROW_WINDOW: f32 = 900.;
 const LINE: f32 = 24.;
 /// The text grows to 260 px, then it scrolls.
@@ -50,6 +52,7 @@ pub struct Composer {
     /// The highlighted command of the `/` menu, and whether it was closed for the text as it is.
     command: usize,
     commands_closed: bool,
+    docked: bool,
     other_work: Entity<OtherWork>,
     pickers: Entity<ComposerPickers>,
     _subscriptions: [Subscription; 3],
@@ -165,6 +168,7 @@ impl Composer {
             attach_error: None,
             command: 0,
             commands_closed: false,
+            docked: false,
             _subscriptions: [typed, changed, asked],
         };
         if this.session(cx).is_some_and(|s| s.draft)
@@ -177,6 +181,14 @@ impl Composer {
         this.update_placeholder(window, cx);
         this.take_requests(cx);
         this
+    }
+
+    /// Whether it is shown in the narrow card beside a document.
+    pub fn set_docked(&mut self, docked: bool, cx: &mut Context<Self>) {
+        if docked != self.docked {
+            self.docked = docked;
+            cx.notify();
+        }
     }
 
     fn take_requests(&mut self, cx: &mut Context<Self>) {
@@ -690,7 +702,11 @@ impl Render for Composer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.clone();
         let Some(session) = store.read(cx).state.session(&self.key) else { return Empty.into_any_element() };
-        let side = if window.viewport_size().width <= px(NARROW_WINDOW) { NARROW_SIDE } else { SIDE };
+        let side = match window.viewport_size().width <= px(NARROW_WINDOW) {
+            _ if self.docked => DOCKED_SIDE,
+            true => NARROW_SIDE,
+            false => SIDE,
+        };
         let focused = self.input.focus_handle(cx).is_focused(window);
         div()
             .flex()
@@ -699,7 +715,7 @@ impl Render for Composer {
             .max_w(px(WIDTH))
             .mx_auto()
             .px(px(side))
-            .pb(px(12.))
+            .pb(px(if self.docked { 10. } else { 12. }))
             .text_size(px(14.))
             .line_height(relative(1.6))
             .children(mode_switch(&self.store, &self.key, cx))

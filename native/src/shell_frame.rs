@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use baton_bridge::LoginRequest;
+use baton_bridge::{Admin, LoginRequest};
 use baton_model::{AppState, Changes, Launch, MergeState};
 use gpui::{AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, Pixels, Subscription, WindowBounds, px};
 use serde_json::Value;
@@ -29,6 +29,11 @@ const SAVE_DELAY: Duration = Duration::from_millis(500);
 pub const SIDE_WIDTH: Pixels = px(260.);
 pub const SIDE_MIN: Pixels = px(180.);
 pub const SIDE_MAX: Pixels = px(480.);
+
+/// The conversation beside a document, like `CHAT_PANEL_WIDTH` of the React app.
+pub const DOCK_WIDTH: Pixels = px(380.);
+pub const DOCK_MIN: Pixels = px(280.);
+pub const DOCK_MAX: Pixels = px(640.);
 
 /// What the side bar shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -120,6 +125,8 @@ pub struct Frame {
     pub code: Entity<Code>,
     /// A newer version of the app. Looks for one once `shell::run` has connected it.
     pub updates: Entity<Updates>,
+    /// What the settings change with. `None` in the demo and in tests.
+    pub admin: Option<Admin>,
     /// Whether the bottom panel is shown.
     pub panel_open: bool,
     /// Its tab, also while it is hidden.
@@ -132,6 +139,10 @@ pub struct Frame {
     last_side: SideView,
     /// The width the user gave it; less is shown in a narrow window.
     pub side_width: Pixels,
+    /// Whether the conversation is shown beside a document, if the window is wide enough.
+    pub chat_beside: bool,
+    /// The width the user gave it there; less is shown in a narrow window.
+    pub dock_width: Pixels,
     /// Whether the question about unsaved files is on screen.
     pub asking: bool,
     /// The selected folder, to notice a change.
@@ -192,12 +203,15 @@ impl Frame {
             terminals: cx.new(|_| Terminals::default()),
             code,
             updates: cx.new(|_| Updates::default()),
+            admin: None,
             panel_open: saved.panel_open,
             panel_tab: saved.panel_tab,
             panel_height: saved.panel_height.unwrap_or(DEFAULT_HEIGHT),
             side: saved.side,
             last_side: saved.last_side,
             side_width: saved.side_width.unwrap_or(SIDE_WIDTH),
+            chat_beside: saved.chat_beside,
+            dock_width: saved.dock_width.unwrap_or(DOCK_WIDTH),
             asking: false,
             folder: None,
             working: Working::default(),
@@ -362,6 +376,17 @@ impl Frame {
         self.save(cx);
     }
 
+    pub fn toggle_chat_beside(&mut self, cx: &mut Context<Self>) {
+        self.chat_beside = !self.chat_beside;
+        self.changed(cx);
+    }
+
+    /// Saved but not announced, like the panel's height.
+    pub fn set_dock_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
+        self.dock_width = width.clamp(DOCK_MIN, DOCK_MAX);
+        self.save(cx);
+    }
+
     /// Shows the panel with a new tab that runs the login.
     pub fn login(&mut self, login: LoginRequest, title: String, cx: &mut Context<Self>) {
         let Some(folder) = self.store.read(cx).state.workspace.clone() else { return };
@@ -470,6 +495,8 @@ impl Frame {
             side: self.side,
             last_side: self.last_side,
             side_width: Some(self.side_width).filter(|width| *width != SIDE_WIDTH),
+            chat_beside: self.chat_beside,
+            dock_width: Some(self.dock_width).filter(|width| *width != DOCK_WIDTH),
         };
         let value = saved.to_json();
         if value == self.to_save {

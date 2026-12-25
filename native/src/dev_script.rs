@@ -6,7 +6,7 @@
 //! `lead` / `task` (show the first lead or task chat), `merge` (the first task with changes), `allow` (first option of the first permission request), `idle` (until no agent works or one asks something),
 //! `panel terminal|activity|logs`, `side files|search|git`, `file <path>`, `diff <path>` (unstaged changes), `front` (closes the front document),
 //! `wait <ms>`, `gap <ms>` (waits and prints how long the main thread was blocked at most), `click <x> <y>`,
-//! `right <x> <y>` (right click), `about` (the about dialog), `import` (the import dialog), `snap <file.png>`, `quit`.
+//! `right <x> <y>` (right click), `about` (the settings' last tab), `settings <tab>` (ids in `settings.rs`), `import` (the import dialog), `snap <file.png>`, `quit`.
 
 use std::time::{Duration, Instant};
 
@@ -142,6 +142,11 @@ async fn run_step(frame: &Entity<Frame>, step: &str, arg: &str, cx: &mut AsyncWi
             })?;
         }
         "about" => cx.update(|window, cx| window.dispatch_action(Box::new(crate::about::OpenAbout), cx))?,
+        "settings" => {
+            let tab = crate::settings::SettingsTab::from_id(arg).ok_or("a tab of the settings")?;
+            let frame = frame.clone();
+            cx.update(|window, cx| crate::settings::open(&frame, tab, window, cx))?;
+        }
         "import" => cx.update(|window, cx| window.dispatch_action(Box::new(crate::import_dialog::OpenImport), cx))?,
         "snap" => cx.update(|window, _| window.render_to_image().map(|image| image.save(arg)))???,
         "quit" => cx.update(|_, cx| cx.quit())?,

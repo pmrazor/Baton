@@ -188,6 +188,9 @@ pub struct Profile {
     pub id: String,
     pub agent_id: String,
     pub name: String,
+    /// Home folder owned by another app (e.g. an account adopted from Baton Desktop).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<String>,
 }
 
 /// Account identity details reported by an agent.

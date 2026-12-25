@@ -208,6 +208,8 @@ pub struct CodeView {
     asking: bool,
     /// Looks at the modification times, per folder.
     checks: HashMap<String, Task<()>>,
+    #[cfg(test)]
+    pub renders: usize,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -227,6 +229,8 @@ impl CodeView {
             blame: false,
             asking: false,
             checks: HashMap::new(),
+            #[cfg(test)]
+            renders: 0,
             _subscriptions: subscriptions,
         };
         this.sync(window, cx);
@@ -242,6 +246,12 @@ impl CodeView {
         } else {
             self.focus.focus(window, cx);
         }
+    }
+
+    #[cfg(test)]
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        let editor = self.front_buffer(cx).and_then(|at| self.buffers[at].editor.as_ref());
+        self.focus.is_focused(window) || editor.is_some_and(|editor| editor.focus_handle(cx).is_focused(window))
     }
 
     fn front(&self, cx: &App) -> Option<(String, Doc)> {
@@ -960,6 +970,10 @@ enum Answer {
 
 impl Render for CodeView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         let t = tokens(cx);
         let root = div()
             .flex()

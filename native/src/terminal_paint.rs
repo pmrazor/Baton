@@ -285,7 +285,7 @@ impl Painter {
     pub fn paint_cursor(&self, cursor: Cursor, focused: bool, origin: Point<Pixels>, window: &mut Window) {
         let m = self.metrics;
         let area = m.area(origin, cursor.at.row, cursor.at.col, if cursor.wide { 2 } else { 1 });
-        let colour: Hsla = self.colours.foreground.into();
+        let colour: Hsla = self.colours.cursor.into();
         let thick = m.stroke() * 2.;
         window.paint_layer(|window| {
             let part = match cursor.shape {

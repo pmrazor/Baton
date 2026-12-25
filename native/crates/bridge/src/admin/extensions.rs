@@ -1,0 +1,83 @@
+//! Extensions with data only: themes and grammars (`baton_core::extensions`).
+
+use std::future::Future;
+
+use baton_core::extensions::{self, InstalledExtension, Registry};
+
+use super::Admin;
+
+/// Stands in for the app's version when core compares it with the version an extension needs. Those
+/// versions are the shipping app's (0.2.x), which say nothing about this app (0.1.0); core lets
+/// everything through when a version can't be parsed.
+const ANY_VERSION: &str = "native";
+
+impl Admin {
+    /// The list at an https address or an absolute local path of an `index.json`.
+    pub fn fetch_registry(&self, url: String) -> impl Future<Output = Result<Registry, String>> + Send + use<> {
+        self.run(|stopped| stopped, |_| async move { extensions::ext_fetch_registry(url).await.map_err(|e| e.message) })
+    }
+
+    /// Installs an extension of that registry, or replaces the version that is there.
+    pub fn install_extension(&self, url: String, id: String) -> impl Future<Output = Result<(), String>> + Send + use<> {
+        self.run(
+            |stopped| stopped,
+            |core| async move {
+                extensions::ext_install(&core, ANY_VERSION.into(), url, id).await.map(|_| ()).map_err(|e| e.message)
+            },
+        )
+    }
+
+    pub fn uninstall_extension(&self, id: String) -> impl Future<Output = Result<(), String>> + Send + use<> {
+        self.run(|stopped| stopped, |core| async move { extensions::ext_uninstall(&core, id).await.map_err(|e| e.message) })
+    }
+
+    pub fn enable_extension(&self, id: String, enabled: bool) -> impl Future<Output = Result<(), String>> + Send + use<> {
+        self.run(
+            |stopped| stopped,
+            move |core| async move { extensions::ext_set_enabled(&core, id, enabled).await.map_err(|e| e.message) },
+        )
+    }
+
+    pub fn installed_extensions(&self) -> impl Future<Output = Result<Vec<InstalledExtension>, String>> + Send + use<> {
+        self.run(|stopped| stopped, |core| async move { extensions::ext_list_installed(&core).await.map_err(|e| e.message) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Backend;
+    use baton_core::Dirs;
+
+    /// The repository's own registry, with a minimum version this app doesn't reach.
+    #[test]
+    fn a_theme_that_asks_for_a_newer_baton_installs() {
+        let root = std::env::temp_dir().join(format!("baton-admin-ext-{}", std::process::id()));
+        let registry = root.join("registry");
+        std::fs::create_dir_all(registry.join("theme-nord")).unwrap();
+        let source = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../extensions");
+        std::fs::copy(format!("{source}/theme-nord/extension.json"), registry.join("theme-nord/extension.json")).unwrap();
+        let mut index: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(format!("{source}/index.json")).unwrap()).unwrap();
+        for entry in index["extensions"].as_array_mut().unwrap() {
+            entry["baton"] = "99.0.0".into();
+        }
+        let url = registry.join("index.json");
+        std::fs::write(&url, index.to_string()).unwrap();
+        let url = url.to_str().unwrap().to_owned();
+
+        let dirs = Dirs { config: root.join("config"), data: root.join("data") };
+        let (backend, _events) = Backend::start(dirs, "0.1.0").unwrap();
+        let admin = backend.admin();
+        futures_executor::block_on(async {
+            assert!(admin.fetch_registry(url.clone()).await.unwrap().extensions.iter().any(|e| e.id == "theme-nord"));
+            admin.install_extension(url, "theme-nord".into()).await.unwrap();
+            admin.enable_extension("theme-nord".into(), false).await.unwrap();
+            let installed = admin.installed_extensions().await.unwrap();
+            assert_eq!(installed.iter().map(|e| (e.manifest.id.as_str(), e.enabled)).collect::<Vec<_>>(), [("theme-nord", false)]);
+            admin.uninstall_extension("theme-nord".into()).await.unwrap();
+            assert!(admin.installed_extensions().await.unwrap().is_empty());
+        });
+        backend.shutdown();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -358,6 +358,11 @@ impl Store {
 
     // ---- teams ----
 
+    /// The teams as the backend has them, after the settings changed them.
+    pub fn set_teams(&mut self, teams: Vec<Team>, cx: &mut Context<Self>) {
+        self.apply(Action::Teams { teams }, cx);
+    }
+
     /// Adds the teams of a `.baton-team.json` file; tells what was added, or what went wrong.
     pub fn import_teams(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Task<Result<String, String>> {
         let Some(api) = &self.api else { return Task::ready(Err("여기서는 팀을 가져올 수 없어요.".into())) };

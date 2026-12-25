@@ -20,6 +20,8 @@ use gpui::{AppContext as _, AsyncApp, Context, EventEmitter, Task, WeakEntity};
 use serde_json::Value;
 
 use crate::{
+    notify::{self, NoticeKind, TurnOutcome},
+    question_form,
     store_answer,
     store_api::{Api, Opened, Reply, config_options},
     store_saver::{CopyStep, Saver},
@@ -35,6 +37,14 @@ const QUIT_SAVE: Duration = Duration::from_secs(2);
 
 pub enum StoreEvent {
     Changed(Changes),
+}
+
+/// Something worth reporting via a desktop notification while the window isn't active.
+pub struct StoreNotice {
+    pub kind: NoticeKind,
+    pub key: String,
+    pub agent_id: String,
+    pub body: String,
 }
 
 struct NewChat {
@@ -69,6 +79,8 @@ pub struct Store {
     queue_seq: u64,
     /// Conversations with a turn started here. A task's chat also has turns the backend starts.
     turns: HashSet<String>,
+    /// Conversations whose running turn the user stopped themselves.
+    user_cancelled: HashSet<String>,
     /// Tasks being merged, discarded or moved.
     working: HashSet<String>,
     saver: Saver,
@@ -84,6 +96,7 @@ pub struct Store {
 }
 
 impl EventEmitter<StoreEvent> for Store {}
+impl EventEmitter<StoreNotice> for Store {}
 
 fn meta_changed(key: &str) -> Changes {
     let change = SessionChange { meta: true, items: ItemChange::None };
@@ -128,6 +141,7 @@ impl Store {
             unsent: None,
             queue_seq: 0,
             turns: HashSet::new(),
+            user_cancelled: HashSet::new(),
             working: HashSet::new(),
             saver: Saver::default(),
             save_timer: None,
@@ -273,13 +287,14 @@ impl Store {
         self.commit(changes, cx);
     }
 
-    fn receive(&mut self, batch: Vec<Event>, cx: &mut Context<Self>) {
+    pub(crate) fn receive(&mut self, batch: Vec<Event>, cx: &mut Context<Self>) {
         let changes = self.ingest(batch, cx);
         self.commit(changes, cx);
     }
 
     fn ingest(&mut self, batch: Vec<Event>, cx: &mut Context<Self>) -> Changes {
         let mut changes = Changes::default();
+        let mut notices = Vec::new();
         let mut agents_moved = false;
         for (name, payload) in batch {
             let Some(event) = BackendEvent::parse(&name, payload) else { continue };
@@ -287,6 +302,7 @@ impl Store {
                 continue;
             }
             agents_moved |= matches!(event, BackendEvent::AgentStatus { .. });
+            self.collect_notice(&event, &mut notices);
             changes.merge(self.state.apply_event(event));
         }
         if agents_moved && let Some(api) = &self.api {
@@ -302,7 +318,50 @@ impl Store {
             .detach();
         }
         self.follow_turns(&mut changes, cx);
+        for notice in notices {
+            cx.emit(notice);
+        }
         changes
+    }
+
+    fn collect_notice(&self, event: &BackendEvent, notices: &mut Vec<StoreNotice>) {
+        match event {
+            BackendEvent::Permission(request) => {
+                notices.push(StoreNotice {
+                    kind: NoticeKind::Permission,
+                    key: session_key(&request.agent_id, &request.session_id),
+                    agent_id: request.agent_id.clone(),
+                    body: notify::permission_notice(request),
+                });
+            }
+            BackendEvent::Elicitation(request) => {
+                notices.push(StoreNotice {
+                    kind: NoticeKind::Permission,
+                    key: session_key(&request.agent_id, &request.session_id),
+                    agent_id: request.agent_id.clone(),
+                    body: notify::question_notice(&question_form::question_summary(request)),
+                });
+            }
+            BackendEvent::TaskUpdate(task) => {
+                let lead_key = task.lead_key();
+                let prev = self.state.task(&lead_key, &task.id);
+                for (kind, body) in [
+                    (NoticeKind::Task, notify::task_transition_notice(prev, task)),
+                    (NoticeKind::Task, notify::task_stalled_notice(prev, task)),
+                    (NoticeKind::Limit, notify::reassign_notice(prev, task)),
+                ] {
+                    if let Some(body) = body {
+                        notices.push(StoreNotice {
+                            kind,
+                            key: lead_key.clone(),
+                            agent_id: task.lead_agent_id.clone(),
+                            body,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Applies what the agent sent before a reply that was just received.
@@ -726,6 +785,7 @@ impl Store {
         let started = cx.background_executor().now();
         let key = key.to_owned();
         self.turns.insert(key.clone());
+        self.user_cancelled.remove(&key);
         let message = Action::UserMessage { key: key.clone(), text, attachments, brief_label };
         let mut changes = self.state.apply(message);
         changes.merge(self.state.apply(Action::Busy { key: key.clone(), busy: true }));
@@ -744,10 +804,11 @@ impl Store {
     fn finish_turn(&mut self, key: &str, result: Result<Value, HubError>, took: Duration, cx: &mut Context<Self>) {
         let mut changes = self.catch_up(cx);
         self.turns.remove(key);
+        let user_cancelled = self.user_cancelled.remove(key);
         let Some(s) = self.state.session(key) else { return self.commit(changes, cx) };
         let (agent, launch, is_lead) = (s.agent_id.clone(), s.launch.clone(), s.lead.is_some());
         let mut limited = false;
-        let notice = match result {
+        let (outcome, notice) = match result {
             Ok(reply) => {
                 let tokens = |field: &str| reply["usage"][field].as_u64();
                 let stats = TurnStats {
@@ -757,20 +818,23 @@ impl Store {
                     cached_read_tokens: tokens("cachedReadTokens"),
                 };
                 changes.merge(self.state.apply(Action::TurnDone { key: key.into(), stats }));
-                match reply["stopReason"].as_str().unwrap_or("end_turn") {
+                let stop_reason = reply["stopReason"].as_str().unwrap_or("end_turn");
+                let notice = match stop_reason {
                     "end_turn" => None,
                     "cancelled" => Some(("중단됨".to_owned(), NoticeTone::Info)),
                     "refusal" => Some(("에이전트가 요청을 거절했어요".into(), NoticeTone::Error)),
                     other => Some((format!("종료: {other}"), NoticeTone::Info)),
-                }
+                };
+                (TurnOutcome::StopReason(stop_reason.to_owned()), notice)
             }
             Err(error) => {
                 if error.auth_required {
-                    let prompt = Some(prompt_for(agent, &launch, error.clone()));
+                    let prompt = Some(prompt_for(agent.clone(), &launch, error.clone()));
                     changes.merge(self.state.apply(Action::AuthPrompt { prompt }));
                 }
                 limited = is_lead && is_limit_error(&error.message);
-                Some((error.message, NoticeTone::Error))
+                let outcome = TurnOutcome::Error(error.message.clone());
+                (outcome, Some((error.message, NoticeTone::Error)))
             }
         };
         if let Some((text, tone)) = notice {
@@ -783,6 +847,14 @@ impl Store {
         changes.merge(self.state.apply(Action::Busy { key: key.into(), busy }));
         changes.merge(self.send_queued(key, cx));
         self.commit(changes, cx);
+        let notice = if limited {
+            Some((NoticeKind::Limit, notify::LEAD_LIMIT_NOTICE.to_owned()))
+        } else {
+            notify::turn_notice(&outcome, user_cancelled).map(|body| (NoticeKind::Turn, body))
+        };
+        if let Some((kind, body)) = notice {
+            cx.emit(StoreNotice { kind, key: key.to_owned(), agent_id: agent, body });
+        }
     }
 
     /// Sends everything queued as one message, if the agent can take it now.
@@ -805,6 +877,7 @@ impl Store {
     /// Stops the running turn. Queued messages are sent once it ended.
     pub fn cancel(&mut self, key: &str, cx: &mut Context<Self>) {
         let (Some(api), Some(s)) = (&self.api, self.state.session(key).filter(|s| s.busy)) else { return };
+        self.user_cancelled.insert(key.to_owned());
         drop(api.cancel_prompt(&s.agent_id, &s.session_id));
         let mut changes = self.drop_permissions(key);
         // The backend stops a lead's tasks as well.
@@ -1046,6 +1119,8 @@ impl Store {
 
 #[path = "store_import.rs"]
 mod import;
+#[path = "store_settings.rs"]
+mod settings;
 #[path = "store_team.rs"]
 mod team;
 

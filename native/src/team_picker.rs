@@ -169,7 +169,7 @@ impl Render for TeamPicker {
                 })
             });
             let items: Vec<_> = items.collect();
-            // The React app does this in its settings, which don't exist here yet.
+            // A shortcut; the settings' 팀 tab also shows what would change and exports.
             let this = this.clone();
             let import = Item::new("team-import", "팀 파일 가져오기…", false)
                 .build(cx, move |window, cx| this.update(cx, |this, cx| this.import_team_file(window, cx)));

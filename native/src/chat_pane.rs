@@ -25,6 +25,7 @@ use gpui_kit_assets::IconName;
 
 use crate::{
     chat_banners::ChatBanners,
+    folder_banners::FolderBanners,
     chat_rows::{Row, difference, tasks_by_turn, turn_rows},
     chat_tool::{Details, ToolHost, chevron, details, duration_label, first_line, has_details, tool_row},
     code::Doc,
@@ -132,12 +133,15 @@ pub struct ChatPane {
     cards: HashMap<String, (Entity<TaskCard>, Subscription)>,
     scroller: Entity<MessageScrollerState>,
     composer: Entity<Composer>,
+    /// Shown in the narrow card beside a document.
+    docked: bool,
     /// The Escape being handled belongs to the input method.
     escape_composing: bool,
     pending: Entity<PendingCards>,
     pending_count: usize,
     pending_sub: Subscription,
     banners: Entity<ChatBanners>,
+    folder_banners: Entity<FolderBanners>,
     /// Present only while the agent works; owns the icon animation and elapsed-time timer.
     running_head: Option<Entity<RunningHead>>,
     _subscriptions: [Subscription; 2],
@@ -172,6 +176,7 @@ impl ChatPane {
             pending_count: 0,
             pending_sub,
             banners: cx.new(|cx| ChatBanners::new(store.clone(), key.clone(), window, cx)),
+            folder_banners: cx.new(|cx| FolderBanners::new(store.clone(), key.clone(), cx)),
             scroller: cx.new(|cx| MessageScrollerState::new(0, cx)),
             store,
             key,
@@ -187,6 +192,7 @@ impl ChatPane {
             turn_tasks: Vec::new(),
             cards: HashMap::new(),
             composer,
+            docked: false,
             escape_composing: false,
             running_head: None,
             _subscriptions: [sent, changed],
@@ -194,6 +200,14 @@ impl ChatPane {
         this.update_items(ItemChange::None, cx);
         this.update_pending(cx);
         this
+    }
+
+    pub fn set_docked(&mut self, docked: bool, cx: &mut Context<Self>) {
+        if docked != self.docked {
+            self.docked = docked;
+            self.composer.update(cx, |composer, cx| composer.set_docked(docked, cx));
+            cx.notify();
+        }
     }
 
     fn session<'a>(&self, cx: &'a App) -> Option<&'a Session> {
@@ -211,6 +225,7 @@ impl ChatPane {
             self.pending_sub = Self::observe_pending(&self.pending, cx);
             self.pending_count = 0;
             self.banners = cx.new(|cx| ChatBanners::new(self.store.clone(), key.clone(), window, cx));
+            self.folder_banners = cx.new(|cx| FolderBanners::new(self.store.clone(), key.clone(), cx));
             self.key = key;
             // The cards act for the conversation they were made for.
             self.cards.clear();
@@ -956,10 +971,12 @@ impl Render for ChatPane {
         let transcript = if self.rows.is_empty() {
             self.render_empty(session, window, cx).into_any_element()
         } else {
+            // `.pro-chat-panel .thread` when docked.
+            let (top, side, bottom) = if self.docked { (16., 14., 12.) } else { (28., 28., 20.) };
             MessageScroller::new("chat", self.scroller.clone(), move |ix, _, cx| {
                 this.update(cx, |this, cx| this.render_row(ix, cx))
             })
-            .with_list_style(StyleRefinement::default().pt(px(28.)).pb(px(20.)).px(px(28.)))
+            .with_list_style(StyleRefinement::default().pt(px(top)).pb(px(bottom)).px(px(side)))
             .with_row_style(StyleRefinement::default().pb(px(0.)))
             .with_jump_button_label("맨 아래로")
             .with_jump_button_style(
@@ -973,6 +990,7 @@ impl Render for ChatPane {
             .into_any_element()
         };
         pane.child(self.banners.clone())
+            .child(self.folder_banners.clone())
             .child(div().flex_1().min_h_0().child(transcript))
             .child(self.composer.clone())
     }

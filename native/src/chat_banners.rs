@@ -537,18 +537,23 @@ impl ChatBanners {
 }
 
 /// The frame of a banner (`.auth-banner`).
-fn banner(cx: &App) -> Div {
+pub(crate) fn banner(cx: &App) -> Div {
     let frame = h_flex().w_full().flex_wrap().items_center().justify_between().gap(px(10.));
     frame.px(px(14.)).py(px(10.)).rounded(px(12.)).border_1().border_color(tokens(cx).warn).line_height(relative(1.6))
 }
 
-fn banner_text(title: impl Into<SharedString>, text: impl Into<SharedString>, cx: &App) -> Div {
+pub(crate) fn banner_text(title: impl Into<SharedString>, text: impl Into<SharedString>, cx: &App) -> Div {
     let small = div().text_size(px(12.)).text_color(tokens(cx).muted).child(text.into());
     v_flex().flex_1().min_w_0().child(div().font_weight(FontWeight::BOLD).child(title.into())).child(small)
 }
 
+/// Where a banner stands above the conversation.
+pub(crate) fn banner_row(banner: Div) -> Div {
+    h_flex().w_full().justify_center().mt(px(12.)).px(px(28.)).child(banner.max_w(px(820.)))
+}
+
 /// `.btn`
-fn banner_button(id: impl Into<ElementId>) -> Button {
+pub(crate) fn banner_button(id: impl Into<ElementId>) -> Button {
     Button::new(id).h(px(36.)).px(px(14.)).rounded(px(9.)).text_size(px(14.))
 }
 
@@ -579,8 +584,7 @@ impl Render for ChatBanners {
         if let Some((limit, name, candidates, connecting)) = limit {
             stack.push(self.render_limit(limit, name, candidates, connecting, now, cx));
         }
-        let each = stack.into_iter().map(|banner| h_flex().w_full().justify_center().mt(px(12.)).px(px(28.)).child(banner.max_w(px(820.))));
-        v_flex().w_full().children(each).into_any_element()
+        v_flex().w_full().children(stack.into_iter().map(banner_row)).into_any_element()
     }
 }
 
@@ -649,7 +653,8 @@ impl Render for OtherWork {
             .flex_wrap()
             .gap_x(px(8.))
             .gap_y(px(2.))
-            .child("같은 폴더에서 다른 대화가 작업 중이에요 · 같은 파일을 고치면 서로 덮어쓸 수 있어요")
+            // The width lets it wrap in the narrow dock.
+            .child(div().max_w_full().child("같은 폴더에서 다른 대화가 작업 중이에요 · 같은 파일을 고치면 서로 덮어쓸 수 있어요"))
             .child(list);
         let mut close = Trigger::new("dismiss-other-work").p(px(2.)).text_color(t.muted).named("닫기");
         close.hovered = Some((transparent_black(), t.text_2.into()));

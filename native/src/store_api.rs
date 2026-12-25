@@ -2,7 +2,7 @@
 
 use std::{future::Future, path::PathBuf, pin::Pin, time::Duration};
 
-use baton_bridge::{Backend, Imported, Preview, SessionSave};
+use baton_bridge::{Backend, GuideStatus, Imported, MigrateScan, MigrateSummary, Preview, SessionSave};
 use baton_model::{
     AgentInfo, ApplyOutcome, ConfigOption, HubError, InboxItem, Launch, MergeReport, Profile, SessionModes, TaskChanges,
     Team, UnmergedPatch,
@@ -54,6 +54,12 @@ pub trait Api {
     fn list_unmerged(&self, folder: &str) -> Reply<Result<Vec<UnmergedPatch>, String>>;
     fn apply_unmerged(&self, folder: &str, file: &str) -> Reply<Result<ApplyOutcome, String>>;
     fn delete_unmerged(&self, folder: &str, file: &str) -> Reply<Result<(), String>>;
+
+    // The banners about a folder.
+    fn guide_status(&self, folder: &str) -> Reply<Result<GuideStatus, String>>;
+    fn set_guide_mode(&self, folder: &str, mode: &str) -> Reply<Result<(), String>>;
+    fn migrate_scan(&self, folder: &str) -> Reply<Result<MigrateScan, String>>;
+    fn migrate_apply(&self, old_path: &str, folder: &str) -> Reply<Result<MigrateSummary, String>>;
 
     // The shipping app's chats, accounts and teams.
     fn list_profiles(&self) -> Vec<Profile>;
@@ -250,6 +256,23 @@ impl Api for Backend {
 
     fn delete_unmerged(&self, folder: &str, file: &str) -> Reply<Result<(), String>> {
         Box::pin(Backend::delete_unmerged(self, folder, file))
+    }
+
+    fn guide_status(&self, folder: &str) -> Reply<Result<GuideStatus, String>> {
+        Box::pin(Backend::guide_status(self, folder))
+    }
+
+    fn set_guide_mode(&self, folder: &str, mode: &str) -> Reply<Result<(), String>> {
+        Box::pin(Backend::set_guide_mode(self, folder, mode))
+    }
+
+    fn migrate_scan(&self, folder: &str) -> Reply<Result<MigrateScan, String>> {
+        Box::pin(self.admin().migrate_scan(folder.to_owned()))
+    }
+
+    fn migrate_apply(&self, old_path: &str, folder: &str) -> Reply<Result<MigrateSummary, String>> {
+        let folder = folder.to_owned();
+        Box::pin(self.admin().migrate_apply(old_path.to_owned(), folder.clone(), Some(folder)))
     }
 
     fn list_profiles(&self) -> Vec<Profile> {

@@ -18,16 +18,18 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use crate::{
-    chat_pane::{ChatPane, OpenDiff},
+    chat_pane::ChatPane,
     code::{Code, CodeEvent, Doc},
     code_view::CodeView,
     file_tree::FileTree,
     git_panel::GitPanel,
     import_dialog,
+    notify,
+    prefs::Prefs,
     panel_views::{HEAD_HEIGHT, PanelHead, PanelPage},
     search_panel::SearchPanel,
     shell_demo,
-    shell_frame::{FocusSide, Frame, PanelTab, Problem, SIDE_MAX, SIDE_MIN, SIDE_WIDTH, SideView},
+    shell_frame::{DOCK_WIDTH, FocusSide, Frame, PanelTab, Problem, SIDE_MAX, SIDE_MIN, SIDE_WIDTH, SideView},
     shell_menu::{self, ShellAssets},
     shell_rail::{self, Rail},
     shell_saved::{self, Writer},
@@ -37,10 +39,15 @@ use crate::{
     terminal_panel::{CONTENT_MIN, DEFAULT_HEIGHT, GAP, MIN_HEIGHT, TABS_HEIGHT, TerminalPanel, clamp_height},
     terminals::TerminalsEvent,
     theme::{self, tokens},
+    themes,
     update,
 };
 
-/// What the content card keeps when the side bar gets wide.
+#[path = "shell_dock.rs"]
+mod dock;
+use dock::Dock;
+
+/// What the content card keeps when the cards beside it get wide.
 const CONTENT_MIN_WIDTH: Pixels = px(360.);
 
 /// The width shown for the wanted one, in a row of the side bar and the content this wide.
@@ -54,6 +61,8 @@ enum Splitter {
     Panel,
     /// Right of the side bar.
     Side,
+    /// Left of the conversation beside a document.
+    Dock,
 }
 
 /// What the content card shows.
@@ -90,12 +99,17 @@ struct Shell {
     search: Entity<SearchPanel>,
     git: Entity<GitPanel>,
     side: Option<SideView>,
-    /// While a splitter is dragged: the panel's height plus the pointer's place from the top, or
-    /// the side bar's width less the pointer's place from the left.
+    /// The conversation shown beside the document in front.
+    dock: Option<Dock>,
+    /// Around that conversation, to know whether the keys go there. Has them itself only while the
+    /// next conversation is being connected.
+    dock_focus: FocusHandle,
+    /// While a splitter is dragged: the panel's height plus the pointer's place from the top, the
+    /// side bar's width less the pointer's place from the left, or the dock's width plus that.
     resizing: Option<(Splitter, Pixels)>,
     /// Where the content and the panel below it were last drawn.
     column: Rc<Cell<Bounds<Pixels>>>,
-    /// Where the side bar and that column were last drawn.
+    /// Where the side bar, that column and the dock were last drawn.
     row: Rc<Cell<Bounds<Pixels>>>,
     /// One per tab shown so far, so that going back to it is instant.
     panes: HashMap<String, Entity<ChatPane>>,
@@ -139,6 +153,9 @@ impl Shell {
             cx.observe_window_bounds(window, |this, window, cx| {
                 let bounds = window.window_bounds();
                 this.frame.update(cx, |frame, cx| frame.window_moved(bounds, cx));
+                if this.dock != this.wanted_dock(&this.content, window, cx) {
+                    this.refresh(window, cx);
+                }
             }),
         ];
         let mut this = Self {
@@ -155,6 +172,8 @@ impl Shell {
             search: cx.new(|cx| SearchPanel::new(code.clone(), window, cx)),
             git: cx.new(|cx| GitPanel::new(code, window, cx)),
             side: frame.read(cx).side,
+            dock: None,
+            dock_focus: cx.focus_handle(),
             resizing: None,
             column: Rc::default(),
             row: Rc::default(),
@@ -183,6 +202,7 @@ impl Shell {
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dock_had_focus = self.dock_has_focus(window, cx);
         let frame = self.frame.read(cx);
         let store = frame.store.read(cx);
         let state = &store.state;
@@ -209,6 +229,7 @@ impl Shell {
         });
         let store = frame.store.clone();
         let (panel_open, panel_tab, side) = (frame.panel_open, frame.panel_tab, frame.side);
+        let dock = self.wanted_dock(&content, window, cx);
 
         // A conversation that got a new key keeps its pane, and with it the text being typed.
         for old in self.panes.keys().cloned().collect::<Vec<_>>() {
@@ -218,21 +239,17 @@ impl Shell {
                     // The same pane under its new key: the focus stays where it is.
                     self.content = Content::Chat(new.clone());
                 }
+                if matches!(&self.dock, Some(Dock::Chat(key)) if *key == old) {
+                    self.dock = Some(Dock::Chat(new.clone()));
+                }
                 self.panes.insert(new, pane);
             }
         }
         self.panes.retain(|key, _| frame.tabs.has(key));
-        if let Content::Chat(key) = &content
-            && !self.panes.contains_key(key)
-        {
-            let pane = cx.new(|cx| ChatPane::new(store.clone(), key.clone(), window, cx));
-            // Ends with the pane.
-            cx.subscribe(&pane, |this, _, OpenDiff(doc), cx| {
-                let code = this.frame.read(cx).code.clone();
-                code.update(cx, |code, cx| code.open(doc.clone(), None, cx));
-            })
-            .detach();
-            self.panes.insert(key.clone(), pane);
+        match (&content, &dock) {
+            (Content::Chat(key), _) => self.prepare_pane(key, false, &store, window, cx),
+            (_, Some(Dock::Chat(key))) => self.prepare_pane(key, true, &store, window, cx),
+            _ => {}
         }
         let moved = content != self.content;
         if (panel_open, panel_tab) != (self.panel_open, self.panel_tab) {
@@ -261,11 +278,19 @@ impl Shell {
             }
             cx.notify();
         }
+        let docked = dock != self.dock;
+        if docked {
+            self.dock = dock;
+            self.resizing = None;
+            cx.notify();
+        }
         if moved {
             self.content = content;
             // Typing goes to the conversation or document that was just opened.
             self.focus_content(window, cx);
             cx.notify();
+        } else if docked && dock_had_focus {
+            self.focus_dock(window, cx);
         }
         self.show_auth(auth, store, window, cx);
     }
@@ -353,17 +378,19 @@ impl Shell {
     fn grab_splitter(&mut self, splitter: Splitter, event: &MouseDownEvent, cx: &mut Context<Self>) {
         cx.stop_propagation();
         let frame = self.frame.read(cx);
-        let (height, width) = (frame.panel_height, frame.side_width);
+        let (height, side, dock) = (frame.panel_height, frame.side_width, frame.dock_width);
         self.resizing = match splitter {
             _ if event.click_count == 2 => {
                 self.frame.update(cx, |frame, cx| match splitter {
                     Splitter::Panel => frame.set_panel_height(DEFAULT_HEIGHT, cx),
                     Splitter::Side => frame.set_side_width(SIDE_WIDTH, cx),
+                    Splitter::Dock => frame.set_dock_width(DOCK_WIDTH, cx),
                 });
                 None
             }
             Splitter::Panel => Some(clamp_height(height, self.column.get().size.height) + event.position.y),
-            Splitter::Side => Some(clamp_side(width, self.row.get().size.width) - event.position.x),
+            Splitter::Side => Some(self.shown_side(side) - event.position.x),
+            Splitter::Dock => Some(self.shown_dock(dock, cx) + event.position.x),
         }
         .map(|grab| (splitter, grab));
         cx.notify();
@@ -384,9 +411,16 @@ impl Shell {
                 }
             }
             Splitter::Side => {
-                let width = clamp_side(grab + event.position.x, self.row.get().size.width);
+                let width = self.shown_side(grab + event.position.x);
                 if width != frame.side_width {
                     self.frame.update(cx, |frame, cx| frame.set_side_width(width, cx));
+                    cx.notify();
+                }
+            }
+            Splitter::Dock => {
+                let width = self.shown_dock(grab - event.position.x, cx);
+                if width != frame.dock_width {
+                    self.frame.update(cx, |frame, cx| frame.set_dock_width(width, cx));
                     cx.notify();
                 }
             }
@@ -494,7 +528,7 @@ impl Shell {
     fn splitter_tracker(&self, splitter: Splitter, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let (area, cursor) = match splitter {
             Splitter::Panel => (self.column.clone(), CursorStyle::ResizeRow),
-            Splitter::Side => (self.row.clone(), CursorStyle::ResizeColumn),
+            Splitter::Side | Splitter::Dock => (self.row.clone(), CursorStyle::ResizeColumn),
         };
         let (shell, resizing) = (cx.entity(), self.resizing.is_some_and(|(dragged, _)| dragged == splitter));
         canvas(
@@ -708,6 +742,7 @@ impl Render for Shell {
         let card = || div().flex().flex_col().border_1().border_color(t.border).rounded(px(10.)).overflow_hidden();
         let panel = !blocked && self.panel_open;
         let side = self.side.filter(|_| !blocked);
+        let dock = self.dock.is_some();
         div()
             .flex()
             .flex_col()
@@ -738,7 +773,7 @@ impl Render for Shell {
                                     .flex()
                                     .flex_col()
                                     .flex_1()
-                                    .min_w(if side.is_some() { CONTENT_MIN_WIDTH } else { px(0.) })
+                                    .min_w(if side.is_some() || dock { CONTENT_MIN_WIDTH } else { px(0.) })
                                     .relative()
                                     .gap(GAP)
                                     .children(update::card(&self.frame, cx))
@@ -755,7 +790,9 @@ impl Render for Shell {
                                         d.child(self.lower_card(card(), cx)).child(self.splitter_tracker(Splitter::Panel, cx))
                                     }),
                             )
-                            .when(side.is_some(), |d| d.child(self.splitter_tracker(Splitter::Side, cx))),
+                            .children(self.dock.as_ref().map(|dock| self.dock_card(dock, card(), cx)))
+                            .when(side.is_some(), |d| d.child(self.splitter_tracker(Splitter::Side, cx)))
+                            .when(dock, |d| d.child(self.splitter_tracker(Splitter::Dock, cx))),
                     ),
             )
     }
@@ -789,19 +826,25 @@ pub fn run() {
         eprintln!("백엔드를 시작할 수 없어요: {error}");
         exit(1)
     };
-    let (backend, writer) = if demo.is_some() {
-        (None, None)
+    let (backend, writer, prefs) = if demo.is_some() {
+        (None, None, None)
     } else {
         let dirs = Backend::default_dirs().unwrap_or_else(|error| fail(error));
         let writer = Writer::new(dirs.config.join("shell.json"));
+        let prefs = dirs.config.join("prefs.json");
         let started = Backend::start(dirs, env!("CARGO_PKG_VERSION")).unwrap_or_else(|error| fail(error));
-        (Some(started), Some(writer))
+        (Some(started), Some(writer), Some(prefs))
     };
     gpui_platform::application().with_assets(ShellAssets).run(move |cx: &mut App| {
         gpui_component::init(cx);
         theme::register_fonts(cx);
+        cx.set_app_identity(baton_bridge::NATIVE_IDENTIFIER, "Baton Preview");
         let terminals = backend.as_ref().map(|(backend, _)| backend.terminals());
         let work = backend.as_ref().map(|(backend, _)| backend.work()).unwrap_or_default();
+        let admin = backend.as_ref().map(|(backend, _)| backend.admin());
+        if let Some(path) = prefs {
+            Prefs::load(path, cx);
+        }
         let store = cx.new(|cx| match backend {
             Some((backend, events)) => Store::new(backend, events, cx),
             None => shell_demo::store(demo.flatten().as_deref()),
@@ -809,12 +852,18 @@ pub fn run() {
         let saved = writer.as_ref().map(Writer::load).unwrap_or_default();
         let options = window_options(saved.window, cx);
         let frame = cx.new(|cx| Frame::new(store.clone(), saved, writer, cx));
+        if let Some(admin) = admin.clone() {
+            // Until this is done, the colours come from the cache.
+            themes::reload(&(Rc::new(admin) as _), cx).detach();
+        }
+        frame.update(cx, |frame, _| frame.admin = admin);
         shell_menu::install(&frame, cx);
         frame.read(cx).code.clone().update(cx, |code, _| code.work = work);
         if let Some(backend) = terminals {
             frame.read(cx).terminals.clone().update(cx, |terminals, cx| terminals.connect(backend, cx));
             let updater = Rc::new(Updater::new(env!("CARGO_PKG_VERSION")));
             frame.read(cx).updates.clone().update(cx, |updates, cx| updates.connect(updater, cx));
+            notify::install(&frame, cx);
         }
 
         let quitting = frame.clone();
@@ -845,6 +894,7 @@ pub fn test_view(frame: Entity<Frame>, window: &mut Window, cx: &mut App) -> Any
 mod tests {
     use super::*;
     use crate::{
+        chat_pane::OpenDiff,
         code::tests::TempFolder,
         shell_demo::{chunk, sample},
         shell_frame::Frame,
@@ -856,19 +906,19 @@ mod tests {
     use baton_model::{Action, AppState, AuthMethod};
     use std::{collections::BTreeMap, prelude::v1::test};
 
-    struct Opened {
-        store: Entity<Store>,
-        frame: Entity<Frame>,
-        shell: Entity<Shell>,
+    pub(super) struct Opened {
+        pub(super) store: Entity<Store>,
+        pub(super) frame: Entity<Frame>,
+        pub(super) shell: Entity<Shell>,
     }
 
-    fn open(state: AppState, cx: &mut TestAppContext) -> (Opened, &mut VisualTestContext) {
+    pub(super) fn open(state: AppState, cx: &mut TestAppContext) -> (Opened, &mut VisualTestContext) {
         cx.update(gpui_component::init);
         let store = cx.new(|_| Store::offline(state));
         show(store, Saved::default(), cx)
     }
 
-    fn show(store: Entity<Store>, saved: Saved, cx: &mut TestAppContext) -> (Opened, &mut VisualTestContext) {
+    pub(super) fn show(store: Entity<Store>, saved: Saved, cx: &mut TestAppContext) -> (Opened, &mut VisualTestContext) {
         let frame = cx.new(|cx| Frame::new(store.clone(), saved, None, cx));
         cx.update(|cx| shell_menu::install(&frame, cx));
         let mut shell = None;
@@ -883,7 +933,7 @@ mod tests {
 
     impl Opened {
         /// What the store does with an action or a backend event.
-        fn apply(&self, action: Action, cx: &mut VisualTestContext) {
+        pub(super) fn apply(&self, action: Action, cx: &mut VisualTestContext) {
             self.store.update(cx, |store, cx| {
                 let changes = store.state.apply(action);
                 cx.emit(StoreEvent::Changed(changes));
@@ -892,7 +942,7 @@ mod tests {
             cx.run_until_parked();
         }
 
-        fn click(&self, selector: &'static str, button: MouseButton, cx: &mut VisualTestContext) {
+        pub(super) fn click(&self, selector: &'static str, button: MouseButton, cx: &mut VisualTestContext) {
             let place = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not drawn")).center();
             cx.simulate_mouse_down(place, button, Modifiers::default());
             cx.simulate_mouse_up(place, button, Modifiers::default());
@@ -905,13 +955,13 @@ mod tests {
             })
         }
 
-        fn renders(&self, cx: &mut VisualTestContext) -> [usize; 3] {
+        pub(super) fn renders(&self, cx: &mut VisualTestContext) -> [usize; 3] {
             self.shell.read_with(cx, |shell, cx| {
                 [shell.title.read(cx).renders, shell.rail.read(cx).renders, shell.strip.read(cx).renders]
             })
         }
 
-        fn activate(&self, key: &str, cx: &mut VisualTestContext) {
+        pub(super) fn activate(&self, key: &str, cx: &mut VisualTestContext) {
             self.apply(Action::Activate { key: Some(key.into()) }, cx);
         }
     }
@@ -958,22 +1008,22 @@ mod tests {
     }
 
     impl Opened {
-        fn code(&self, cx: &mut VisualTestContext) -> Entity<Code> {
+        pub(super) fn code(&self, cx: &mut VisualTestContext) -> Entity<Code> {
             self.frame.read_with(cx, |frame, _| frame.code.clone())
         }
 
-        fn open_file(&self, path: &str, cx: &mut VisualTestContext) {
+        pub(super) fn open_file(&self, path: &str, cx: &mut VisualTestContext) {
             self.code(cx).update(cx, |code, cx| code.open(Doc::file(path), None, cx));
             cx.run_until_parked();
         }
 
-        fn content(&self, cx: &mut VisualTestContext) -> Content {
+        pub(super) fn content(&self, cx: &mut VisualTestContext) -> Content {
             self.shell.read_with(cx, |shell, _| shell.content.clone())
         }
     }
 
     /// The sample with its folder's conversations in a folder that exists.
-    fn sample_in(folder: &TempFolder) -> AppState {
+    pub(super) fn sample_in(folder: &TempFolder) -> AppState {
         let mut state = sample();
         let old = state.workspace.replace(folder.path().to_owned()).unwrap();
         state.workspaces.iter_mut().filter(|path| **path == old).for_each(|path| *path = folder.path().to_owned());
@@ -981,7 +1031,7 @@ mod tests {
         state
     }
 
-    fn command(keys: &str) -> String {
+    pub(super) fn command(keys: &str) -> String {
         format!("{}-{keys}", if cfg!(target_os = "macos") { "cmd" } else { "ctrl" })
     }
 
@@ -1271,7 +1321,7 @@ mod tests {
     }
 
     /// A window on a pretend backend and pretend shells.
-    fn open_with_backend<'a>(
+    pub(super) fn open_with_backend<'a>(
         api: &Rc<backend::FakeApi>,
         saved: Saved,
         cx: &'a mut TestAppContext,

@@ -12,7 +12,7 @@ use std::{
     task::{Context as TaskContext, Poll, Waker},
 };
 
-use baton_bridge::{Imported, Preview, SessionSave};
+use baton_bridge::{GuideStatus, Imported, MigrateCandidate, MigrateScan, MigrateSummary, Preview, SessionSave};
 use baton_model::{
     AgentInfo, ApplyOutcome, ChangedFile, ChatItem, InboxItem, MergeReport, Profile, TaskChanges, Team,
     UnmergedPatch,
@@ -83,7 +83,17 @@ pub struct FakeApi {
     /// What any team file contains.
     pub team_file: RefCell<Vec<Team>>,
     pub unmerged: RefCell<Vec<UnmergedPatch>>,
+    /// What every folder's guide is like; asking fails while there is none.
+    pub guide: RefCell<Option<GuideStatus>>,
+    /// Saving what was chosen about a guide fails.
+    pub guide_locked: Cell<bool>,
+    /// The old places every folder's chats are found at, and whether moving them fails.
+    pub old_places: RefCell<Vec<MigrateCandidate>>,
+    pub move_fails: Cell<bool>,
+    /// What the banners about a folder asked for.
+    pub folder_calls: RefCell<Vec<String>>,
     pub profiles: RefCell<Vec<Profile>>,
+    pub agents: RefCell<Vec<AgentInfo>>,
     /// Whether the other app is there, and the imports asked for: with the known folders, or the
     /// folders and the open conversations.
     pub source: Cell<bool>,
@@ -131,6 +141,10 @@ impl Api for FakeApi {
         self.dir.clone()
     }
     fn list_agents(&self) -> Reply<Result<Vec<AgentInfo>, HubError>> {
+        let configured = self.agents.borrow().clone();
+        if !configured.is_empty() {
+            return now(Ok(configured));
+        }
         let agent = |id: &str| serde_json::from_value(json!({ "id": id, "name": id, "installed": true })).unwrap();
         now(Ok(vec![agent("claude"), agent("codex")]))
     }
@@ -285,6 +299,25 @@ impl Api for FakeApi {
         self.call(format!("delete patch {file}"));
         self.unmerged.borrow_mut().retain(|patch| patch.file != file);
         now(Ok(()))
+    }
+    fn guide_status(&self, folder: &str) -> Reply<Result<GuideStatus, String>> {
+        self.folder_calls.borrow_mut().push(format!("guide {folder}"));
+        now(self.guide.borrow().clone().ok_or_else(|| "읽지 못했어요".into()))
+    }
+    fn set_guide_mode(&self, _: &str, mode: &str) -> Reply<Result<(), String>> {
+        self.folder_calls.borrow_mut().push(format!("mode {mode}"));
+        now(if self.guide_locked.get() { Err("저장하지 못했어요".into()) } else { Ok(()) })
+    }
+    fn migrate_scan(&self, folder: &str) -> Reply<Result<MigrateScan, String>> {
+        self.folder_calls.borrow_mut().push(format!("scan {folder}"));
+        now(Ok(MigrateScan { candidates: self.old_places.borrow().clone() }))
+    }
+    fn migrate_apply(&self, old_path: &str, _: &str) -> Reply<Result<MigrateSummary, String>> {
+        self.folder_calls.borrow_mut().push(format!("move {old_path}"));
+        if self.move_fails.get() {
+            return now(Err("백업하지 못했어요".into()));
+        }
+        now(Ok(MigrateSummary { baton_chats: 2, claude_sessions: 3, ..MigrateSummary::default() }))
     }
     fn list_profiles(&self) -> Vec<Profile> {
         self.profiles.borrow().clone()
@@ -1155,7 +1188,7 @@ fn an_import_brings_chats_accounts_teams_and_folders(cx: &mut TestAppContext) {
     put_imported(&api, "new", "가져온 말", 5);
     api.files.borrow_mut().get_mut("claude:new").unwrap()["cwd"] = json!(other);
     api.teams.borrow_mut().push(team("t1", "가져온 팀"));
-    api.profiles.borrow_mut().push(Profile { id: "p1".into(), agent_id: "claude".into(), name: "회사".into() });
+    api.profiles.borrow_mut().push(Profile { id: "p1".into(), agent_id: "claude".into(), name: "회사".into(), home: None });
     let folders = vec![counted(&other, 1, 0, 0), counted("/없는/폴더", 0, 0, 2)];
     let done = Imported { folders, accounts: 1, teams: 1, changed_keys: vec!["claude:new".into()], failed: vec![] };
     give_import(&api, done, cx);
