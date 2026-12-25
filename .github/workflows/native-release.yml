@@ -290,60 +290,19 @@ jobs:
           gh release upload "$TAG" dist/* --clobber
 
   # The shipping edition has to replace the Tauri app that its updater installs it over. Also in runs that
-  # publish nothing. A platform named in allow_missing may lack its files.
+  # publish nothing.
   upgrade:
     needs: [prepare, build]
     if: >-
       !cancelled() && needs.prepare.outputs.edition == 'shipping' && needs.prepare.outputs.skip != 'true'
       && needs.build.result != 'skipped'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macos-latest
-            os: macos
-            key: macos-aarch64
-            old: Baton_aarch64.app.tar.gz
-          - platform: windows-latest
-            os: windows
-            key: windows-x86_64
-            old: Baton_0.2.20_x64-setup.exe
-          - platform: ubuntu-22.04
-            os: linux
-            key: linux-x86_64
-            old: Baton_0.2.20_amd64.deb
-    runs-on: ${{ matrix.platform }}
-    timeout-minutes: 30
-    env:
-      VERSION: ${{ needs.prepare.outputs.version }}
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      GH_REPO: ${{ github.repository }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        id: new
-        continue-on-error: ${{ contains(inputs.allow_missing, matrix.key) }}
-        with:
-          name: baton-shipping-${{ matrix.os }}
-          path: new
-
-      - name: Download the old app
-        if: steps.new.outcome == 'success'
-        run: gh release download v0.2.20 --pattern '${{ matrix.old }}' --dir old
-
-      - name: Upgrade (macOS)
-        if: matrix.os == 'macos' && steps.new.outcome == 'success'
-        run: scripts/native-upgrade-test.sh macos "old/${{ matrix.old }}" new/Baton_aarch64.app.tar.gz "$VERSION"
-
-      - name: Upgrade (Linux)
-        if: matrix.os == 'linux' && steps.new.outcome == 'success'
-        run: scripts/native-upgrade-test.sh linux "old/${{ matrix.old }}" new "$VERSION"
-
-      - name: Upgrade (Windows)
-        if: matrix.os == 'windows' && steps.new.outcome == 'success'
-        shell: pwsh
-        run: scripts/native-upgrade-test.ps1 -Old "old/${{ matrix.old }}" -New "new/Baton_${env:VERSION}_x64-setup.exe" -Version $env:VERSION
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/native-upgrade.yml
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      allow_missing: ${{ inputs.allow_missing || '' }}
 
   # Runs even when a platform failed: the script refuses a manifest with a platform missing
   # unless allow_missing names it. Without latest.json no app updates, so a failed upgrade test ends here.

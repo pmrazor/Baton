@@ -156,7 +156,7 @@ Tauri 앱을 대신할 정식 빌드에만 있어요. Baton Preview에서는 실
 
 - 0.2.x 앱의 업데이트가 읽는 `releases/latest`의 `latest.json`에 네이티브 앱을 올려요. 기존 앱은 macOS를 `darwin-aarch64`, 네이티브 앱은 `macos-aarch64`로 찾아서 같은 파일을 두 키로 적어요. deb·rpm·Arch로 설치한 사람에게는 릴리스 페이지 링크만 보여요.
 - Windows에서는 레지스트리 키와 설치 폴더가 기존 앱과 같아서 덮어써져요. 이미 설치된 앱 위에 설치할 때는 바로 가기를 새로 만들지 않아요(`packaging/shipping.nsh`). 이게 없으면 시작 메뉴에 Baton이 두 개 생겨요.
-- 워크플로의 `upgrade` 작업이 0.2.20 위에 새 파일을 올려 봐요(`scripts/native-upgrade-test.ps1`, `.sh`). Windows는 실제로 설치하고, macOS는 앱 폴더를 바꿔 보고, Linux는 패키지 내용만 봐요. 앱은 실행하지 않아요.
+- 워크플로의 `upgrade` 작업(`native-upgrade.yml`)이 0.2.21 위에 새 파일을 올려 봐요(`scripts/native-upgrade-test.ps1`, `.sh`). Windows는 실제로 설치하고, macOS는 앱 폴더를 바꿔 보고, Linux는 패키지 내용만 봐요. 앱은 실행하지 않아요. `v0.2.21` 릴리즈를 받아서 쓰니 지우면 안 돼요. 이 검사만 다시 하려면 Actions → Native Upgrade Test에 버전과 파일이 있는 Native Release 실행 번호를 넣어요.
 - `scripts/fixtures/native-shipping-latest.json`은 매니페스트 예시예요. 스크립트 테스트와 `src-tauri` 테스트가 함께 써서, 기존 앱이 읽지 못하는 모양으로 바뀌면 실패해요.
 
 ### 릴리스 만들기

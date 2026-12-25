@@ -1,0 +1,91 @@
+# Puts a build of the shipping edition ("Baton") over the last Tauri app, as that app's updater does, and checks
+# that one working app is left (scripts/native-upgrade-test.*). A job of native-release.yml; run it from the
+# Actions tab to try the scripts again on the files of an earlier Native Release run, without building.
+#
+# It downloads the release v0.2.21, so that one must stay.
+
+name: Native Upgrade Test
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+      allow_missing:
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      version:
+        description: version of the build, as in native/Cargo.toml (0.3.0)
+        type: string
+        required: true
+      run_id:
+        description: "the Native Release run with the files: the number in its address, .../actions/runs/<number>"
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            os: macos
+            key: macos-aarch64
+            old: Baton_aarch64.app.tar.gz
+          - platform: windows-latest
+            os: windows
+            key: windows-x86_64
+            old: Baton_0.2.21_x64-setup.exe
+          - platform: ubuntu-22.04
+            os: linux
+            key: linux-x86_64
+            old: Baton_0.2.21_amd64.deb
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ inputs.version }}
+      OLD: ${{ matrix.old }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # A platform named in allow_missing may lack its files.
+      - uses: actions/download-artifact@v4
+        id: new
+        continue-on-error: ${{ contains(inputs.allow_missing, matrix.key) }}
+        with:
+          name: baton-shipping-${{ matrix.os }}
+          path: new
+          run-id: ${{ inputs.run_id || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download the old app
+        if: steps.new.outcome == 'success'
+        run: gh release download v0.2.21 --pattern "$OLD" --dir old
+
+      - name: Upgrade (macOS)
+        if: matrix.os == 'macos' && steps.new.outcome == 'success'
+        run: scripts/native-upgrade-test.sh macos "old/$OLD" new/Baton_aarch64.app.tar.gz "$VERSION"
+
+      - name: Upgrade (Linux)
+        if: matrix.os == 'linux' && steps.new.outcome == 'success'
+        run: scripts/native-upgrade-test.sh linux "old/$OLD" new "$VERSION"
+
+      - name: Upgrade (Windows)
+        if: matrix.os == 'windows' && steps.new.outcome == 'success'
+        shell: pwsh
+        run: scripts/native-upgrade-test.ps1 -Old "old/$env:OLD" -New "new/Baton_${env:VERSION}_x64-setup.exe" -Version $env:VERSION
