@@ -12,7 +12,7 @@
 //!   - `task-brief`       the lead sent a follow-up instruction to a task
 //!   - `inbox-delivered`  queued user messages were delivered in a tool result
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,6 +41,8 @@ const MAX_RESULT_CHARS: usize = 8000;
 const MAX_TASK_ATTACHMENTS: usize = 10;
 /// How long a member stays out after a limit error whose reset time is unknown.
 const LIMIT_BACKOFF: Duration = Duration::from_secs(30 * 60);
+/// Most time `list_agents`/`delegate` wait when re-reading blocked accounts' usage.
+const RECHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// Most times one task moves to another member after hitting a limit.
 const MAX_REASSIGN: usize = 2;
 /// A running task with no session update for this long is flagged as stalled.
@@ -305,8 +307,9 @@ pub struct Orchestra {
     by_session: Mutex<HashMap<(String, String), String>>,
     inbox: Inbox,
     write_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Unix seconds until which an (agent, profile, model) can't run, from
-    /// limit errors: plan-limit reports can lag behind.
+    /// Unix seconds until which an (agent, profile, model) can't run after a
+    /// limit error whose reset time was unknown. Known future resets live only
+    /// in the hub's quota report, so an earlier reset lifts the block.
     limits: Mutex<HashMap<(String, String, String), u64>>,
     next_task: AtomicU64,
     /// Per-run prefix for task ids. Leads keep their task lists across restarts,
@@ -759,7 +762,7 @@ impl Orchestra {
     }
 
     /// Until when `m` can't run (Unix seconds, 0 if unknown), from its plan
-    /// limits or a limit error seen earlier; None if it can run now.
+    /// limits or an unknown-reset backoff recorded earlier; None if it can run now.
     fn limited_until(&self, hub: &Hub, m: &Member) -> Option<u64> {
         let now = now_secs();
         let seen = {
@@ -771,17 +774,68 @@ impl Orchestra {
         seen.max(reported)
     }
 
-    /// Keep `m` out after a limit error: until its reported reset, or for
-    /// LIMIT_BACKOFF when none is known. Returns the time recorded.
+    /// Keep `m` out after a limit error: return its reported future reset
+    /// without recording it (the quota report itself blocks `m`, so an earlier
+    /// reset lifts the block), or record and return `now + LIMIT_BACKOFF` when
+    /// no future reset is known.
     fn record_limit(&self, hub: &Hub, m: &Member) -> u64 {
         let now = now_secs();
-        let until = hub
-            .quota(&m.agent_id, &m.profile_id)
-            .and_then(|q| limit_state(&q, member_model(m), now))
-            .filter(|&u| u > now)
-            .unwrap_or(now + LIMIT_BACKOFF.as_secs());
-        self.limits.lock().unwrap().insert(limit_key(m), until);
+        let reported = hub.quota(&m.agent_id, &m.profile_id).and_then(|q| limit_state(&q, member_model(m), now));
+        let (until, backoff) = limit_on_error(reported, now);
+        if let Some(backoff) = backoff {
+            self.limits.lock().unwrap().insert(limit_key(m), backoff);
+        }
         until
+    }
+
+    /// Re-read the plan limits of blocked, installed accounts among `members`
+    /// whose agent has a usage reader (concurrently, waiting at most
+    /// `RECHECK_TIMEOUT`; slow reads keep running in the background).
+    async fn recheck_limits(&self, members: &[Member]) {
+        let accounts = {
+            let hub = self.app.state::<Hub>();
+            accounts_to_recheck(
+                members,
+                |m| self.limited_until(&hub, m).is_some(),
+                |agent| hub.has_usage_reader(agent) && installed(&hub, agent),
+            )
+        };
+        if accounts.is_empty() {
+            return;
+        }
+        let handles: Vec<_> = accounts
+            .into_iter()
+            .map(|(agent_id, launch)| {
+                let app = self.app.clone();
+                self.app.spawn(async move { app.state::<Hub>().read_usage(&agent_id, &launch).await })
+            })
+            .collect();
+        let _ = tokio::time::timeout(RECHECK_TIMEOUT, async {
+            for handle in handles {
+                let _ = handle.await;
+            }
+        })
+        .await;
+    }
+
+    /// Member that a `delegate` call targets (including via `continue_from`),
+    /// if it can be resolved without failing validation later.
+    fn delegate_target(&self, lead: &Lead, args: &Value) -> Option<Member> {
+        let member_id = match args.get("continue_from").and_then(Value::as_str) {
+            Some(old_id) => {
+                let lead_session = lead.session_id.as_deref()?;
+                let tasks = self.tasks.lock().unwrap();
+                let old = tasks.get(old_id)?;
+                if old.info.lead_session_id != lead_session
+                    || args.get("member").and_then(Value::as_str).is_some_and(|m| m != old.info.member_id)
+                {
+                    return None;
+                }
+                old.info.member_id.clone()
+            }
+            None => args.get("member").and_then(Value::as_str)?.to_string(),
+        };
+        self.app.state::<Teams>().get(&lead.team_id).members.into_iter().find(|m| m.id == member_id)
     }
 
     /// Who could take `member`'s work now (see `pick_fallback`).
@@ -1179,8 +1233,17 @@ impl Orchestra {
 
     async fn call_tool(&self, token: &str, lead: &Lead, name: &str, args: &Value) -> Result<Value, String> {
         let mut res = match name {
-            "list_agents" => Ok(self.list_agents(lead)),
-            "delegate" => self.delegate(token, lead, args),
+            "list_agents" => {
+                let team = self.app.state::<Teams>().get(&lead.team_id);
+                self.recheck_limits(&team.members).await;
+                Ok(self.list_agents(lead))
+            }
+            "delegate" => {
+                if let Some(member) = self.delegate_target(lead, args) {
+                    self.recheck_limits(&[member]).await;
+                }
+                self.delegate(token, lead, args)
+            }
             "wait" => Ok(self.wait(lead, args).await),
             "get_result" => {
                 let id = args.get("task_id").and_then(Value::as_str).ok_or("task_id is required")?;
@@ -1847,8 +1910,7 @@ async fn start_session(
 ) -> Result<(), String> {
     let orch = app.state::<Orchestra>();
     let hub = app.state::<Hub>();
-    let mut launch: Launch = member.launch.clone();
-    launch.insert(PROFILE_KEY.into(), member.profile_id.clone());
+    let launch = member_launch(member);
     let session = hub
         .new_session(&member.agent_id, cwd, &launch, json!([]), &member.config, Value::Null)
         .await
@@ -1889,8 +1951,7 @@ fn continue_session(
     attachments: &[String],
 ) -> Result<(), String> {
     let orch = app.state::<Orchestra>();
-    let mut launch: Launch = member.launch.clone();
-    launch.insert(PROFILE_KEY.into(), member.profile_id.clone());
+    let launch = member_launch(member);
     let info = orch.tasks.lock().unwrap().get(task_id).map(|t| t.info.clone()).ok_or("task is gone")?;
     let session_id = info.session_id.clone().ok_or("task has no session")?;
     orch.by_session.lock().unwrap().insert((member.agent_id.clone(), session_id.clone()), task_id.to_string());
@@ -2102,6 +2163,45 @@ fn member_model(m: &Member) -> Option<&str> {
 
 fn limit_key(m: &Member) -> (String, String, String) {
     (m.agent_id.clone(), m.profile_id.clone(), member_model(m).unwrap_or_default().to_string())
+}
+
+fn member_launch(m: &Member) -> Launch {
+    let mut launch: Launch = m.launch.clone();
+    launch.insert(PROFILE_KEY.into(), m.profile_id.clone());
+    launch
+}
+
+/// Decide what to return and what (if anything) to store in `limits` after a
+/// limit error: a known future reset is returned without recording so an
+/// earlier reset report can lift the block; otherwise return and record
+/// `now + LIMIT_BACKOFF`.
+fn limit_on_error(reported: Option<u64>, now: u64) -> (u64, Option<u64>) {
+    if let Some(until) = reported.filter(|&u| u > now) {
+        (until, None)
+    } else {
+        let backoff = now + LIMIT_BACKOFF.as_secs();
+        (backoff, Some(backoff))
+    }
+}
+
+/// Distinct `(agent_id, launch)` accounts to re-read for blocked members
+/// whose agent has a usage reader.
+fn accounts_to_recheck(
+    members: &[Member],
+    is_blocked: impl Fn(&Member) -> bool,
+    can_read: impl Fn(&str) -> bool,
+) -> Vec<(String, Launch)> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for m in members {
+        if !is_blocked(m) || !can_read(&m.agent_id) {
+            continue;
+        }
+        if seen.insert((m.agent_id.as_str(), m.profile_id.as_str())) {
+            out.push((m.agent_id.clone(), member_launch(m)));
+        }
+    }
+    out
 }
 
 /// When a member can't run now because of its plan limits: Some(reset in
@@ -2590,6 +2690,112 @@ mod tests {
         ]}]});
         assert_eq!(limit_state(&codex, Some("gpt-5.5-codex"), now), Some(0));
         assert_eq!(limit_state(&json!({ "groups": [] }), None, now), None);
+    }
+
+    #[test]
+    fn known_reset_is_not_recorded_and_free_report_lifts_block() {
+        let now = 1_000_000;
+        let reset = now + 3600;
+        let agy_spent = json!({ "groups": [
+            { "name": "Gemini Models", "buckets": [{ "remaining_fraction": 0.0, "resets_at": reset }] },
+        ]});
+        let claude_spent = json!({ "unifiedWindows": {
+            "five_hour": { "status": "rejected", "utilization": 1.0, "resetsAt": reset },
+        }});
+        for (spent, model, free) in [
+            (
+                agy_spent,
+                Some("gemini-3-pro"),
+                json!({ "groups": [{ "name": "Gemini Models", "buckets": [{ "remaining_fraction": 1.0 }] }] }),
+            ),
+            (
+                claude_spent,
+                Some("sonnet"),
+                json!({ "unifiedWindows": { "five_hour": { "status": "allowed", "utilization": 0.0 } } }),
+            ),
+        ] {
+            let mut limits: HashMap<(String, String, String), u64> = HashMap::new();
+            let key = ("agent".to_string(), DEFAULT_PROFILE.to_string(), model.unwrap_or_default().to_string());
+            let reported = limit_state(&spent, model, now);
+            let (until, backoff) = limit_on_error(reported, now);
+            assert_eq!(until, reset);
+            assert_eq!(backoff, None);
+            if let Some(b) = backoff {
+                limits.insert(key.clone(), b);
+            }
+            assert!(limits.is_empty());
+            // The spent report itself keeps the member blocked.
+            assert_eq!(limits.get(&key).copied().max(reported), Some(reset));
+            // A later "free" report lifts the block immediately.
+            let after = limit_state(&free, model, now + 10);
+            assert_eq!(limits.get(&key).copied().max(after), None);
+        }
+    }
+
+    #[test]
+    fn unknown_reset_records_backoff_and_free_report_does_not_lift_it() {
+        let now = 1_000_000;
+        let expected_backoff = now + LIMIT_BACKOFF.as_secs();
+        for reported in [Some(0), None, Some(now)] {
+            let mut limits: HashMap<(String, String, String), u64> = HashMap::new();
+            let key = ("codex".to_string(), DEFAULT_PROFILE.to_string(), String::new());
+            let (until, backoff) = limit_on_error(reported, now);
+            assert_eq!(until, expected_backoff);
+            assert_eq!(backoff, Some(expected_backoff));
+            if let Some(b) = backoff {
+                limits.insert(key.clone(), b);
+            }
+            // A "free" report before the backoff expires does not lift the block.
+            let free = json!({ "groups": [{ "name": "codex", "buckets": [{ "remaining_fraction": 1.0 }] }] });
+            let after = limit_state(&free, None, now + 60);
+            assert_eq!(after, None);
+            limits.retain(|_, u| *u > now + 60);
+            assert_eq!(limits.get(&key).copied().max(after), Some(expected_backoff));
+            // Once the backoff expires, the block lifts.
+            limits.retain(|_, u| *u > expected_backoff);
+            assert_eq!(limits.get(&key).copied().max(after), None);
+        }
+    }
+
+    #[test]
+    fn accounts_to_recheck_picks_distinct_blocked_readable_accounts() {
+        let make = |id: &str, agent: &str, profile: &str, launch: Value| -> Member {
+            serde_json::from_value(json!({
+                "id": id,
+                "name": id,
+                "agentId": agent,
+                "profileId": profile,
+                "launch": launch,
+            }))
+            .unwrap()
+        };
+        let members = vec![
+            make("agy-free", "antigravity", DEFAULT_PROFILE, json!({ "mode": "fast" })),
+            make("agy-blocked-1", "antigravity", DEFAULT_PROFILE, json!({ "mode": "plan" })),
+            make("agy-blocked-2", "antigravity", DEFAULT_PROFILE, json!({ "mode": "dup" })),
+            make("agy-work", "antigravity", "work", json!({ "mode": "work" })),
+            make("codex-blocked", "codex", DEFAULT_PROFILE, json!({})),
+            make("codex-free", "codex", "work", json!({})),
+            make("claude-blocked", "claude", DEFAULT_PROFILE, json!({})),
+            make("missing-blocked", "missing", DEFAULT_PROFILE, json!({})),
+        ];
+        let blocked = ["agy-blocked-1", "agy-blocked-2", "agy-work", "codex-blocked", "claude-blocked", "missing-blocked"];
+        let accounts = accounts_to_recheck(
+            &members,
+            |m| blocked.contains(&m.id.as_str()),
+            |agent| matches!(agent, "antigravity" | "codex"),
+        );
+        assert_eq!(accounts.len(), 3);
+        assert_eq!(accounts[0].0, "antigravity");
+        assert_eq!(accounts[0].1.get(PROFILE_KEY).map(String::as_str), Some(DEFAULT_PROFILE));
+        assert_eq!(accounts[0].1.get("mode").map(String::as_str), Some("plan"));
+        assert_eq!(accounts[1].0, "antigravity");
+        assert_eq!(accounts[1].1.get(PROFILE_KEY).map(String::as_str), Some("work"));
+        assert_eq!(accounts[1].1.get("mode").map(String::as_str), Some("work"));
+        assert_eq!(accounts[2].0, "codex");
+        assert_eq!(accounts[2].1.get(PROFILE_KEY).map(String::as_str), Some(DEFAULT_PROFILE));
+
+        assert!(accounts_to_recheck(&members, |_| false, |_| true).is_empty());
     }
 
     #[test]

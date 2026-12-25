@@ -698,20 +698,41 @@ impl Hub {
     }
 
     /// Re-read the account's plan limits in the background (agents with
-    /// `usageArgs` only); stored for the orchestrator and sent to the UI.
+    /// `usageArgs` or `usageAppServer` only); stored for the orchestrator and
+    /// sent to the UI.
     pub fn refresh_usage(&self, agent_id: &str, launch: &Launch) {
-        let Ok(def) = self.def(agent_id) else { return };
+        let _ = self.start_usage_read(agent_id, launch);
+    }
+
+    /// Re-read the account's plan limits and wait for the result. Returns true
+    /// if a fresh report was stored; a failed read keeps the old quota.
+    /// Dropping the future (e.g. on timeout) leaves the read running in the
+    /// background so it still stores its result.
+    pub async fn read_usage(&self, agent_id: &str, launch: &Launch) -> bool {
+        match self.start_usage_read(agent_id, launch) {
+            Some(handle) => handle.await.unwrap_or(false),
+            None => false,
+        }
+    }
+
+    /// Whether this agent has a usage reader configured.
+    pub fn has_usage_reader(&self, agent_id: &str) -> bool {
+        self.def(agent_id).is_ok_and(has_usage_reader_def)
+    }
+
+    fn start_usage_read(&self, agent_id: &str, launch: &Launch) -> Option<tokio::task::JoinHandle<bool>> {
+        let def = self.def(agent_id).ok()?;
         let codex = !def.usage_app_server.is_empty();
         let args = if codex { &def.usage_app_server } else { &def.usage_args };
         if args.is_empty() {
-            return;
+            return None;
         }
         let profile_id = self.profile_of(def, launch);
         let account = (agent_id.to_string(), profile_id.clone());
         {
             let mut checked = self.usage_checked.lock().unwrap();
             if checked.get(&account).is_some_and(|t| t.elapsed() < USAGE_INTERVAL) {
-                return;
+                return None;
             }
             checked.insert(account, std::time::Instant::now());
         }
@@ -725,17 +746,21 @@ impl Hub {
         }
         let app = self.app.clone();
         let agent_id = agent_id.to_string();
-        tokio::spawn(async move {
+        Some(self.app.spawn(async move {
             let version = app.version().to_string();
-            let read = tokio::task::spawn_blocking(move || {
-                if codex { crate::usage::read_codex_app_server(cmd, &version) } else { crate::usage::read_print(cmd) }
-            })
-            .await
-            .unwrap_or_else(|e| Err(e.to_string()));
+            let read = app
+                .spawn_blocking(move || {
+                    if codex { crate::usage::read_codex_app_server(cmd, &version) } else { crate::usage::read_print(cmd) }
+                })
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
             let hub = app.state::<Hub>();
             let usage = match read {
                 Ok(usage) => usage,
-                Err(e) => return hub.emit_log(&agent_id, &format!("[hub] 사용량을 읽지 못했어요: {e}")),
+                Err(e) => {
+                    hub.emit_log(&agent_id, &format!("[hub] 사용량을 읽지 못했어요: {e}"));
+                    return false;
+                }
             };
             let count: usize = usage["groups"].as_array().map_or(0, |g| {
                 g.iter().map(|g| g["buckets"].as_array().map_or(0, Vec::len)).sum()
@@ -743,7 +768,8 @@ impl Hub {
             hub.emit_log(&agent_id, &format!("[hub] 사용량 갱신: 한도 {count}개"));
             hub.store_quota(&agent_id, &profile_id, usage.clone());
             let _ = app.emit("account-usage", json!({ "agentId": agent_id, "profileId": profile_id, "usage": usage }));
-        });
+            true
+        }))
     }
 
     pub async fn cancel(&self, agent_id: &str, session_id: &str) -> Result<(), HubError> {
@@ -1179,15 +1205,28 @@ fn agent_default_env(agent_id: &str) -> &'static [(&'static str, &'static str)] 
     }
 }
 
+fn has_usage_reader_def(def: &AgentDef) -> bool {
+    !def.usage_app_server.is_empty() || !def.usage_args.is_empty()
+}
+
 fn permission_cancelled() -> Value {
     json!({ "outcome": { "outcome": "cancelled" } })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_default_env, elicitation_result, is_form_elicitation, same_request, take_where};
+    use super::{
+        agent_default_env, elicitation_result, has_usage_reader_def, is_form_elicitation, same_request, take_where,
+        Hub, Launch,
+    };
+    use crate::agents::AgentDef;
+    use crate::context::{tests::Recorder, Core, Dirs, Options};
+    use crate::mcp::McpStore;
+    use crate::profiles::{Profiles, DEFAULT_PROFILE};
     use serde_json::json;
     use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::time::Instant;
 
     #[test]
     fn only_form_elicitations_with_properties() {
@@ -1236,5 +1275,61 @@ mod tests {
         assert!(claude.contains(&("MCP_TOOL_TIMEOUT", "330000")));
         assert!(claude.contains(&("CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS", "0")));
         assert!(agent_default_env("codex").is_empty());
+    }
+
+    fn test_def(id: &str, usage_args: &[&str], usage_app_server: &[&str]) -> AgentDef {
+        serde_json::from_value(json!({
+            "id": id,
+            "name": id,
+            "command": "nonexistent-baton-test-agent",
+            "usageArgs": usage_args,
+            "usageAppServer": usage_app_server,
+        }))
+        .unwrap()
+    }
+
+    fn test_hub(name: &str, defs: Vec<AgentDef>) -> (tokio::runtime::Runtime, std::path::PathBuf, Hub) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let dir = std::env::temp_dir().join(format!("baton-hub-{name}-{}", std::process::id()));
+        let dirs = Dirs { config: dir.clone(), data: dir.clone() };
+        let core = Core::new(dirs, "0.0.0", Arc::new(Recorder::default()), rt.handle().clone(), Options::default());
+        let profiles = Arc::new(Profiles::load(&dir, &dir));
+        let mcp = Arc::new(McpStore::load(&dir));
+        let hub = Hub::new(core, defs, profiles, mcp, dir.join("options.json"));
+        (rt, dir, hub)
+    }
+
+    #[test]
+    fn has_usage_reader_checks_usage_args_and_app_server() {
+        let none = test_def("claude", &[], &[]);
+        let print = test_def("antigravity", &["-p", "/usage"], &[]);
+        let app_server = test_def("codex", &[], &["app-server"]);
+        assert!(!has_usage_reader_def(&none));
+        assert!(has_usage_reader_def(&print));
+        assert!(has_usage_reader_def(&app_server));
+
+        let (_rt, dir, hub) = test_hub("reader", vec![none, print, app_server]);
+        assert!(!hub.has_usage_reader("claude"));
+        assert!(hub.has_usage_reader("antigravity"));
+        assert!(hub.has_usage_reader("codex"));
+        assert!(!hub.has_usage_reader("unknown"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_usage_skips_agents_without_reader_and_respects_throttle() {
+        let defs = vec![test_def("claude", &[], &[]), test_def("antigravity", &["-p", "/usage"], &[])];
+        let (rt, dir, hub) = test_hub("throttle", defs);
+        let old_claude = json!({ "status": "rejected" });
+        let old_agy = json!({ "groups": [] });
+        hub.store_quota("claude", DEFAULT_PROFILE, old_claude.clone());
+        hub.store_quota("antigravity", DEFAULT_PROFILE, old_agy.clone());
+        hub.usage_checked.lock().unwrap().insert(("antigravity".into(), DEFAULT_PROFILE.into()), Instant::now());
+
+        assert!(!rt.block_on(hub.read_usage("claude", &Launch::new())));
+        assert_eq!(hub.quota("claude", DEFAULT_PROFILE), Some(old_claude));
+        assert!(!rt.block_on(hub.read_usage("antigravity", &Launch::new())));
+        assert_eq!(hub.quota("antigravity", DEFAULT_PROFILE), Some(old_agy));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
