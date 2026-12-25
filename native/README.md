@@ -166,7 +166,7 @@ CI=true cargo packager --release --formats app,dmg   # macOS(CI=true: Finder로 
 # Windows: --formats nsis   ·   Linux: --formats deb,appimage
 ```
 
-처음에는 패키징 도구를 GitHub에서 내려받아요. `--out-dir`을 줄 때는 절대 경로를 써요. 서명하려면 `CARGO_PACKAGER_SIGN_PRIVATE_KEY`와 `..._PASSWORD`(암호가 없으면 빈 값)를 줘요. 시험할 때는 `cargo packager signer generate`로 만든 임시 키를 써요.
+처음에는 패키징 도구를 GitHub에서 내려받아요. `--out-dir`을 줄 때는 절대 경로를 써요. 서명은 `scripts/native-collect.sh`로 모은 파일에 `scripts/native-sign.sh`가 Tauri CLI로 해요(`cargo-packager`는 Tauri CLI가 빈 암호로 만든 키를 열지 못해요). 시험할 때는 `npx tauri signer generate`로 만든 임시 키를 `TAURI_SIGNING_PRIVATE_KEY`에 줘요.
 
 ### 처음 실행할 때 나오는 경고
 

@@ -159,7 +159,7 @@ Bundle targets (`src-tauri/tauri.conf.json`): app, dmg, nsis, deb, rpm, appimage
 Baton Preview (native app; installs next to Baton): `cargo-packager` 0.11.8 configured in `native/Cargo.toml`
 (`[package.metadata.packager]`; app/dmg, nsis, deb/appimage), `native/build.rs` (Windows icon/version; GPUI embeds the manifest),
 `native/packaging/main.desktop` (`StartupWMClass` = the window's `app_id`), `packaging/arch/PKGBUILD-preview.in`.
-`.github/workflows/native-release.yml` (tags `native-v*`: draft pre-release; `scripts/native-collect.sh` names the files,
+`.github/workflows/native-release.yml` (tags `native-v*`: draft pre-release; `scripts/native-collect.sh` names the files, `scripts/native-sign.sh` signs them with the Tauri CLI,
 `scripts/native-manifest.mjs` writes `latest.json`) and `native-latest.yml` (on publish: copies it to the `native-latest`
 release). A native release must never become "latest" (the Tauri updater reads `releases/latest`). Steps: `native/README.md` 배포.
 
