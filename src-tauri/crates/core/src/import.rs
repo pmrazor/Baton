@@ -321,10 +321,9 @@ fn discover_folders(source: &Source, roots: &Roots, known: &[String]) -> (Vec<(S
     }
 
     let src_wt = source.data.join("worktrees").to_string_lossy().into_owned();
-    let roots_wt = roots.worktrees.to_string_lossy().into_owned();
     let mut seen = BTreeMap::new();
     for path in candidates {
-        if migrate::under(&path, &src_wt) || migrate::under(&path, &roots_wt) {
+        if migrate::under(&path, &src_wt) || roots.in_worktree(&path) {
             continue;
         }
         let norm = migrate::normalize_path(&path);

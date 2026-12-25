@@ -120,15 +120,15 @@ fn collect_cwds(v: &Value, out: &mut Vec<String>) {
     }
 }
 
-/// Rewrites `cwd` strings under `old` to `new`; values under `skip_root` are left alone.
-fn rewrite_cwds(v: &mut Value, old: &str, new: &str, skip_root: Option<&str>) -> usize {
+/// Rewrites `cwd` strings under `old` to `new`; values for which `skip` is true are left alone.
+fn rewrite_cwds(v: &mut Value, old: &str, new: &str, skip: Option<&dyn Fn(&str) -> bool>) -> usize {
     let mut n = 0;
     match v {
         Value::Object(m) => {
             for (k, val) in m.iter_mut() {
                 if k == "cwd" {
                     if let Value::String(s) = val {
-                        if skip_root.is_some_and(|r| under(s, r)) {
+                        if skip.is_some_and(|f| f(s)) {
                             continue;
                         }
                         if let Some(r) = rewrite_path(s, old, new) {
@@ -140,12 +140,12 @@ fn rewrite_cwds(v: &mut Value, old: &str, new: &str, skip_root: Option<&str>) ->
                         continue;
                     }
                 }
-                n += rewrite_cwds(val, old, new, skip_root);
+                n += rewrite_cwds(val, old, new, skip);
             }
         }
         Value::Array(a) => {
             for x in a {
-                n += rewrite_cwds(x, old, new, skip_root);
+                n += rewrite_cwds(x, old, new, skip);
             }
         }
         _ => {}
@@ -334,12 +334,15 @@ pub struct ClaudeRoot {
 pub struct Roots {
     pub claude: Vec<ClaudeRoot>,
     pub codex: Vec<PathBuf>,
-    /// Baton's task worktrees (`<app data>/worktrees`); paths below are never migrated.
-    pub worktrees: PathBuf,
+    /// Task worktrees of this and the sibling Baton apps (`<app data>/worktrees`); paths below are never migrated.
+    pub worktrees: Vec<PathBuf>,
     pub backups: PathBuf,
     /// Subfolder under `<workspace>/.baton/` where chat transcripts live.
     pub sessions_dir: &'static str,
 }
+
+/// Data folders of the Baton apps, which sit side by side (old Agent Hub, Tauri app, native app).
+const SIBLING_APPS: [&str; 3] = ["app.baton.desktop", "app.baton.native", "app.agenthub.desktop"];
 
 impl Roots {
     pub(crate) fn detect(data: &Path, profiles: &Profiles, sessions_dir: &'static str, home: Option<&Path>) -> Self {
@@ -360,7 +363,21 @@ impl Roots {
                 _ => {}
             }
         }
-        Self { claude, codex, worktrees: data.join("worktrees"), backups: data.join("migrate-backups"), sessions_dir }
+        let mut worktrees = vec![data.join("worktrees")];
+        if let Some(parent) = data.parent() {
+            for app in SIBLING_APPS {
+                let sibling = parent.join(app);
+                if sibling != data {
+                    worktrees.push(sibling.join("worktrees"));
+                }
+            }
+        }
+        Self { claude, codex, worktrees, backups: data.join("migrate-backups"), sessions_dir }
+    }
+
+    /// Whether `path` lies in a task worktree of any Baton app.
+    pub(crate) fn in_worktree(&self, path: &str) -> bool {
+        self.worktrees.iter().any(|w| under(path, &w.to_string_lossy()))
     }
 }
 
@@ -490,13 +507,24 @@ fn session_cwds(path: &Path) -> Vec<String> {
     c
 }
 
+/// The cwds of a chat file, or `None` for a task chat (non-null top-level `parent`):
+/// its folder is a worktree of a run that is gone, never a moved project.
+fn project_chat_cwds(path: &Path) -> Option<Vec<String>> {
+    let v = std::fs::read(path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok())?;
+    if v.get("parent").is_some_and(|p| !p.is_null()) {
+        return None;
+    }
+    let mut c = Vec::new();
+    collect_cwds(&v, &mut c);
+    Some(c)
+}
+
 pub fn scan(roots: &Roots, workspace: &str) -> ScanResult {
-    let wt = roots.worktrees.to_string_lossy().into_owned();
-    let per_file: Vec<Vec<String>> = baton_files(workspace, roots.sessions_dir).iter().map(|p| session_cwds(p)).collect();
+    let per_file: Vec<Vec<String>> = baton_files(workspace, roots.sessions_dir).iter().filter_map(|p| project_chat_cwds(p)).collect();
     let mut cwds: Vec<String> = per_file
         .iter()
         .flatten()
-        .filter(|c| !c.trim().is_empty() && !under(c, workspace) && !under(c, &wt) && !Path::new(c.as_str()).is_dir())
+        .filter(|c| !c.trim().is_empty() && !under(c, workspace) && !roots.in_worktree(c) && !Path::new(c.as_str()).is_dir())
         .cloned()
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -539,12 +567,11 @@ pub fn scan(roots: &Roots, workspace: &str) -> ScanResult {
 }
 
 pub fn orphans(roots: &Roots) -> Vec<Orphan> {
-    let wt = roots.worktrees.to_string_lossy().into_owned();
     let mut by_path: BTreeMap<String, Orphan> = BTreeMap::new();
     for root in &roots.claude {
         for f in claude_folders(root) {
             let Some(cwd) = f.cwd else { continue };
-            if cwd.trim().is_empty() || under(&cwd, &wt) || Path::new(&cwd).is_dir() {
+            if cwd.trim().is_empty() || roots.in_worktree(&cwd) || Path::new(&cwd).is_dir() {
                 continue;
             }
             let files = top_level_jsonl(&f.path);
@@ -605,14 +632,13 @@ pub fn apply(roots: &Roots, old: &str, new: &str, workspace: Option<&str>, now_m
     if normalize_path(old) == normalize_path(new) {
         return Err(FsError::invalid_path("예전 경로와 새 경로가 같아요."));
     }
-    let wt = roots.worktrees.to_string_lossy().into_owned();
     let mut notes = Vec::new();
 
     // ---- plan
     let ws = workspace.unwrap_or(new);
     let baton: Vec<PathBuf> = baton_files(ws, roots.sessions_dir)
         .into_iter()
-        .filter(|p| session_cwds(p).iter().any(|c| under(c, old) && !under(c, &wt)))
+        .filter(|p| session_cwds(p).iter().any(|c| under(c, old) && !roots.in_worktree(c)))
         .collect();
     let mut folder_moves: Vec<FolderMove> = Vec::new();
     let mut claude_in_place: Vec<PathBuf> = Vec::new();
@@ -665,7 +691,7 @@ pub fn apply(roots: &Roots, old: &str, new: &str, workspace: Option<&str>, now_m
     // ---- apply
     for p in &baton {
         let Some(mut v) = std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
-        if rewrite_cwds(&mut v, old, new, Some(&wt)) > 0 {
+        if rewrite_cwds(&mut v, old, new, Some(&|c| roots.in_worktree(c))) > 0 {
             write_atomic(p, &serde_json::to_vec(&v).map_err(|e| FsError::io(e.to_string()))?)?;
             summary.baton_chats += 1;
         }
@@ -790,7 +816,7 @@ mod tests {
         let roots = Roots {
             claude: vec![ClaudeRoot { dir: base.join("home/.claude"), settings: base.join("home/.claude.json") }],
             codex: vec![base.join("home/.codex")],
-            worktrees: base.join("data/worktrees"),
+            worktrees: vec![base.join("data/worktrees"), base.join("app.baton.desktop/worktrees")],
             backups: base.join("data/migrate-backups"),
             sessions_dir: "sessions",
         };
@@ -855,7 +881,7 @@ mod tests {
     #[test]
     fn applies_to_baton_chats_skipping_worktrees() {
         let e = env("baton");
-        let wt = e.roots.worktrees.join("run1/task");
+        let wt = e.roots.worktrees[0].join("run1/task");
         let ws = e.new.to_string_lossy().into_owned();
         write(&sessions_dir(&ws, "sessions").join("a.json"), &json!({"key":"a","cwd":"/old/p","tasks":[{"cwd": wt.to_string_lossy()}]}).to_string());
         write(&sessions_dir(&ws, "sessions").join("b.json"), &json!({"key":"b","cwd":"/elsewhere"}).to_string());
@@ -874,6 +900,51 @@ mod tests {
         // original kept in the backup
         let backed = mirror_path(Path::new(&s.backup_dir), &sessions_dir(&ws, "sessions").join("a.json"));
         assert!(std::fs::read_to_string(backed).unwrap().contains("/old/p"));
+        let _ = std::fs::remove_dir_all(&e.base);
+    }
+
+    #[test]
+    fn detect_lists_sibling_app_worktrees() {
+        let base = temp("detect_wt");
+        let data = base.join("app.baton.native");
+        let profiles = Profiles::load(&base.join("config"), &data);
+        let r = Roots::detect(&data, &profiles, "sessions", Some(&base.join("home")));
+        assert_eq!(r.worktrees[0], data.join("worktrees"));
+        assert!(r.worktrees.contains(&base.join("app.baton.desktop/worktrees")));
+        assert!(r.worktrees.contains(&base.join("app.agenthub.desktop/worktrees")));
+        assert_eq!(r.worktrees.iter().filter(|w| **w == data.join("worktrees")).count(), 1);
+        assert!(r.in_worktree(&base.join("app.baton.desktop/worktrees/run/task").to_string_lossy()));
+        assert!(!r.in_worktree(&base.join("elsewhere/run").to_string_lossy()));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sibling_worktrees_and_task_chats_are_never_offered() {
+        let e = env("sibling_wt");
+        let ws = e.new.to_string_lossy().into_owned();
+        let sibling = e.base.join("app.baton.desktop/worktrees/run1/task").to_string_lossy().into_owned();
+        let dir = sessions_dir(&ws, "sessions");
+        // (a) task chat in a vanished sibling worktree, and in a vanished folder of its own
+        write(&dir.join("t.json"), &json!({"key":"t","parent":"lead","cwd":sibling}).to_string());
+        write(&dir.join("t2.json"), &json!({"key":"t2","parent":{"key":"lead"},"cwd":"/gone/task-only"}).to_string());
+        // (b) ordinary chat whose cwd is in the sibling worktrees
+        write(&dir.join("n.json"), &json!({"key":"n","parent":null,"cwd":sibling}).to_string());
+        assert!(scan(&e.roots, &ws).candidates.is_empty());
+
+        // (c) a Claude record in the sibling worktrees is no orphan; a moved project still is
+        let projects = e.roots.claude[0].dir.join("projects");
+        write(&projects.join(claude_project_dir_name(&sibling)).join("s.jsonl"), &jsonl(&sibling));
+        write(&projects.join("-old-p").join("s.jsonl"), &jsonl("/old/p"));
+        let o = orphans(&e.roots);
+        assert_eq!(o.len(), 1);
+        assert_eq!(o[0].old_path, "/old/p");
+
+        // (d) a normal moved folder still gives a candidate, counted without the task chat
+        write(&dir.join("a.json"), &json!({"key":"a","cwd":"/old/p"}).to_string());
+        write(&dir.join("t3.json"), &json!({"key":"t3","parent":"lead","cwd":"/old/p"}).to_string());
+        let c = scan(&e.roots, &ws).candidates;
+        assert_eq!(c.len(), 1);
+        assert_eq!((c[0].old_path.as_str(), c[0].baton_chats), ("/old/p", 1));
         let _ = std::fs::remove_dir_all(&e.base);
     }
 

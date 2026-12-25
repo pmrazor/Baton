@@ -51,7 +51,7 @@ Core modules:
 - `attachments.rs` — attached files → ACP prompt content (image / embedded resource / resource_link).
 - `extensions.rs` — downloadable data-only extensions: registry fetch over https/local path, sha256-checked install into
   app data, `state.json`.
-- `migrate.rs` — "대화 이전하기": rewrites an old project path to the new one in `.baton/sessions`, Claude `projects/*` (+`.claude.json`) and Codex sessions (only `cwd` keys), backups first to `<app data>/migrate-backups/<ms>/`; verifies Claude's folder-name encoding at runtime; commands `migrate_scan/migrate_orphans/migrate_apply`.
+- `migrate.rs` — "대화 이전하기": rewrites an old project path to the new one in `.baton/sessions`, Claude `projects/*` (+`.claude.json`) and Codex sessions (only `cwd` keys), backups first to `<app data>/migrate-backups/<ms>/`; verifies Claude's folder-name encoding at runtime; never offers worktrees of any Baton app (`Roots::worktrees`: this data dir and its sibling app dirs) or task chats (non-null `parent`); commands `migrate_scan/migrate_orphans/migrate_apply`.
 - `import.rs` — read-only import from another Baton app (e.g. `app.baton.desktop` into `app.baton.native`): previews/copies chats with `importedAt` tracking, adopts accounts by referencing existing homes, and merges missing user teams (`import_preview`/`import_apply`).
 - `ui_settings.rs` — `ui-settings.json` in the config dir: the React app's localStorage choices as raw strings (`{version, savedAt, values}`, `baton.` keys, ≤ 1 MB, written only on change), for the native app to read.
 - `move_in.rs` — first start of the app that replaces another Baton app: `copy_config` (agents, options, MCP, extensions; only what the target lacks; before `start`),
