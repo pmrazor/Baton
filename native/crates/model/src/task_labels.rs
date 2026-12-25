@@ -449,6 +449,7 @@ mod tests {
             name: "자동".to_owned(),
             max_parallel: 3,
             isolation: "worktree".to_owned(),
+            rules: String::new(),
             members: vec![
                 member("claude-opus-5-5", "Claude · Opus", "claude"),
                 member("antigravity-claude-opus-5-5", "Antigravity · Opus", "antigravity"),

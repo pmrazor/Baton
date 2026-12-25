@@ -103,9 +103,12 @@ struct Editor {
     /// As it was opened.
     original: Team,
     name: Entity<InputState>,
+    /// The team's 팀 사용 수칙.
+    rules: Entity<InputState>,
     /// The role input of each member, in their order.
     roles: Vec<(Entity<InputState>, Subscription)>,
     _name: Subscription,
+    _rules: Subscription,
 }
 
 /// One `<select>` of the editor.
@@ -348,6 +351,23 @@ impl TeamsPanel {
         (input, typed)
     }
 
+    /// Text past the limit stays as typed; saving says so (`team_edit::invalid`).
+    fn rules_input(text: &str, window: &mut Window, cx: &mut Context<Self>) -> (Entity<InputState>, Subscription) {
+        let text = text.to_owned();
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("예: Gemini를 먼저 쓰고, Opus는 어려운 작업에만 써 주세요")
+                .default_value(text)
+        });
+        let typed = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
+            if let (InputEvent::Change, View::Edit(editor)) = (event, &mut this.view) {
+                editor.team.rules = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+        (input, typed)
+    }
+
     fn edit(&mut self, team: Team, window: &mut Window, cx: &mut Context<Self>) {
         // Shipped teams are only copied.
         if team.builtin {
@@ -360,9 +380,10 @@ impl TeamsPanel {
                 cx.notify();
             }
         });
+        let (rules, rules_typed) = Self::rules_input(&team.rules, window, cx);
         let roles = team.members.iter().map(|m| self.role(&m.role, window, cx)).collect();
         self.notice = None;
-        let editor = Editor { original: team.clone(), team, name, roles, _name: typed };
+        let editor = Editor { original: team.clone(), team, name, rules, roles, _name: typed, _rules: rules_typed };
         self.show(View::Edit(Box::new(editor)), window, cx);
     }
 
@@ -777,12 +798,16 @@ impl TeamsPanel {
                 |team, v| team.max_parallel = v.parse().unwrap_or(team.max_parallel),
                 cx,
             )));
+        let rules = field("팀 사용 수칙 (선택)")
+            .child(div().debug_selector(|| "team-rules".into()).child(Input::new(&editor.rules).small()))
+            .child(settings::note("총괄이 일을 맡길 멤버를 고를 때 따라요. 다음 메시지부터 적용돼요.", cx));
         let members: Vec<_> = (0..team.members.len()).map(|at| self.member(at, editor, cx)).collect();
         let add = self.button("member-add", cx, Self::add_member).small().icon(IconName::Plus).label("멤버 추가");
         let save = self.button("team-save", cx, Self::save).label("저장").disabled(self.busy);
         let mut parts = vec![
             self.back_link(cx),
             fields.into_any_element(),
+            rules.into_any_element(),
             settings::note("멤버", cx).mt(px(4.)).into_any_element(),
             div().flex().flex_col().gap(px(8.)).children(members).into_any_element(),
             div().flex().child(add).into_any_element(),

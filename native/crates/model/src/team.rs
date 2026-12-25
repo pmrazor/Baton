@@ -195,6 +195,8 @@ pub struct Team {
     pub max_parallel: u32,
     /// "worktree" or "shared".
     pub isolation: String,
+    /// The user's one-line 팀 사용 수칙 for the lead; empty when unset.
+    pub rules: String,
     pub builtin: bool,
 }
 

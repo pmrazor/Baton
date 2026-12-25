@@ -168,6 +168,7 @@ fn a_new_team_is_checked_saved_and_given_to_the_store(cx: &mut TestAppContext) {
     click("team-save", cx);
     assert!(drawn("team-error", cx) && app.api.calls.borrow().is_empty(), "it has no name");
     type_into("team-name", "새 팀", cx);
+    type_into("team-rules", "Gemini를 먼저 써 주세요", cx);
     click("team-save", cx);
     assert!(app.api.calls.borrow().is_empty(), "nor members");
 
@@ -182,6 +183,38 @@ fn a_new_team_is_checked_saved_and_given_to_the_store(cx: &mut TestAppContext) {
     let saved = app.api.teams.borrow().last().unwrap().clone();
     assert_eq!((saved.members[0].id.as_str(), saved.members[0].name.as_str()), ("claude-default", "Claude Code · 기본 모델"));
     assert_eq!(saved.members[0].role, "테스트 작성");
+    assert_eq!(saved.rules, "Gemini를 먼저 써 주세요");
+}
+
+#[gpui::test]
+fn team_rules_are_shown_limited_and_count_as_a_change(cx: &mut TestAppContext) {
+    let (app, cx) = show(cx);
+    let mut teams = app.api.teams.borrow().clone();
+    teams[1].rules = "가".repeat(team_edit::MAX_RULES - 1);
+    cx.update(|_, cx| app.store.update(cx, |store, cx| store.set_teams(teams, cx)));
+    click("team-edit-0", cx);
+    let shown = |app: &Shown, cx: &mut VisualTestContext| {
+        app.panel.read_with(cx, |panel, cx| match &panel.view {
+            View::Edit(editor) => editor.rules.read(cx).value().to_string(),
+            _ => panic!("not editing"),
+        })
+    };
+    assert_eq!(shown(&app, cx), "가".repeat(team_edit::MAX_RULES - 1));
+    keys("escape", cx);
+    assert!(app.in_list(cx), "opening it changes nothing");
+
+    click("team-edit-0", cx);
+    type_into("team-rules", "나", cx);
+    type_into("team-rules", "다", cx);
+    let rules = app.draft(cx).unwrap().rules;
+    assert_eq!(rules, shown(&app, cx));
+    assert_eq!(rules.chars().count(), team_edit::MAX_RULES + 1, "a long text isn't dropped");
+    click("team-save", cx);
+    assert!(drawn("team-error", cx) && app.api.calls.borrow().is_empty(), "but it can't be saved");
+    keys("escape", cx);
+    assert!(app.draft(cx).is_some(), "it asks first");
+    keys("enter", cx);
+    assert!(app.in_list(cx) && app.api.calls.borrow().is_empty());
 }
 
 #[gpui::test]
@@ -270,7 +303,8 @@ fn the_keyboard_reaches_fields_and_buttons(cx: &mut TestAppContext) {
     keys("tab", cx);
     keys("tab", cx);
     keys("tab", cx);
-    // Past the two menus: "멤버 추가". A button is pressed when its key comes up.
+    keys("tab", cx);
+    // Past the two menus and the rules: "멤버 추가". A button is pressed when its key comes up.
     keys("enter", cx);
     cx.simulate_event(KeyUpEvent { keystroke: Keystroke::parse("enter").unwrap() });
     settle(cx);

@@ -388,6 +388,8 @@ export interface Team {
   maxParallel: number;
   /** How file-writing tasks share a git workspace. */
   isolation: "worktree" | "shared";
+  /** The user's one-line 팀 사용 수칙 for the lead (edited in the native app); absent when empty. */
+  rules?: string;
   /** Shipped with the app (auto + one per service): copy it to change it. */
   builtin?: boolean;
 }

@@ -13,6 +13,9 @@ pub type Options = HashMap<String, Vec<ConfigOption>>;
 /// Default name of a new team file in the save dialog.
 pub const TEAM_FILE_NAME: &str = "baton-teams.baton-team.json";
 
+/// Longest 팀 사용 수칙 in characters; the backend's `teams::MAX_RULES`.
+pub const MAX_RULES: usize = 300;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
     pub value: String,
@@ -115,6 +118,8 @@ pub fn invalid(team: &Team) -> Option<&'static str> {
         Some("팀 이름을 입력해 주세요")
     } else if team.members.is_empty() {
         Some("멤버를 한 명 이상 추가해 주세요")
+    } else if team.rules.trim().chars().count() > MAX_RULES {
+        Some("팀 사용 수칙은 300자까지 쓸 수 있어요")
     } else {
         None
     }
@@ -231,6 +236,10 @@ fn import_issues(team: &Team, agents: &[AgentInfo], profiles: &[Profile]) -> Vec
         if let Some(to) = member.fallback.as_deref().filter(|to| !to.is_empty() && !ids.contains(to)) {
             add(format!("대체 멤버 '{to}'가 팀에 없어서 자동으로 바꿔요"));
         }
+    }
+    // Someone else's words that will steer the user's lead: shown before importing.
+    if !team.rules.is_empty() {
+        add(format!("사용 수칙이 들어 있어요: “{}”", team.rules));
     }
     issues
 }
@@ -412,5 +421,15 @@ mod tests {
         assert_eq!(over[0].id, "mine");
         assert_eq!((over[1].id.as_str(), over[1].name.as_str()), ("n1", "새 것"));
         assert_eq!(default_export_ids(&existing), ["mine"]);
+    }
+
+    #[test]
+    fn team_rules_are_shown_on_import_and_kept_by_copies() {
+        let mut ruled = team("x", "셋", json!([{ "id": "c", "agentId": "claude", "profileId": "default" }]));
+        ruled.rules = "Gemini를 먼저 써 주세요".into();
+        assert_eq!(copy_of(&ruled, "t1".into()).rules, ruled.rules);
+        let items = import_items(vec![ruled.clone()], &[], &agents(), &profiles());
+        assert_eq!(items[0].issues, ["사용 수칙이 들어 있어요: “Gemini를 먼저 써 주세요”"]);
+        assert_eq!(plan_import(&items, &[ImportChoice::Copy], |_| "n".into())[0].rules, ruled.rules);
     }
 }

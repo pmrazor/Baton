@@ -53,9 +53,24 @@ pub struct Team {
     /// own copy, merged back on request) or "shared" (one at a time in place).
     #[serde(default = "default_isolation")]
     pub isolation: String,
+    /// The user's one-line 팀 사용 수칙: which members the lead should use and
+    /// when. Empty by default; see `clean_rules`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rules: String,
     /// Shipped with the app: can be copied, not edited. Never stored.
     #[serde(default, skip_deserializing)]
     pub builtin: bool,
+}
+
+/// Longest team rule, in characters.
+pub const MAX_RULES: usize = 300;
+
+/// A team rule as one line: whitespace and control characters (line breaks
+/// included) collapse to single spaces, and it is cut to `MAX_RULES` characters.
+pub fn clean_rules(text: &str) -> String {
+    let words = text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty());
+    let line = words.collect::<Vec<_>>().join(" ");
+    line.chars().take(MAX_RULES).collect::<String>().trim_end().to_string()
 }
 
 fn default_isolation() -> String {
@@ -80,7 +95,7 @@ fn member(id: &str, name: &str, agent: &str, config: Value, role: &str) -> Membe
 }
 
 fn builtin(id: &str, name: &str, members: Vec<Member>) -> Team {
-    Team { id: id.into(), name: name.into(), members, max_parallel: 3, isolation: default_isolation(), builtin: true }
+    Team { id: id.into(), name: name.into(), members, max_parallel: 3, isolation: default_isolation(), rules: String::new(), builtin: true }
 }
 
 /// Teams shipped with the app: the mixed auto team, then one per service
@@ -162,6 +177,7 @@ pub fn auto_team() -> Team {
         name: "자동".into(),
         max_parallel: 3,
         isolation: default_isolation(),
+        rules: String::new(),
         builtin: true,
         members: vec![
             member(
@@ -293,7 +309,7 @@ impl Teams {
         if builtin_teams().iter().any(|t| t.id == team.id) {
             return Err("기본 제공 팀은 바꿀 수 없어요. 복제해서 새 팀으로 만들어 주세요.".into());
         }
-        let team = Team { builtin: false, ..team };
+        let team = Team { builtin: false, rules: clean_rules(&team.rules), ..team };
         let mut list = self.list.lock().unwrap();
         match list.iter_mut().find(|t| t.id == team.id) {
             Some(existing) => *existing = team.clone(),
@@ -407,6 +423,7 @@ fn check_team(value: &Value) -> Result<Team, String> {
     if team.isolation != "worktree" && team.isolation != "shared" {
         team.isolation = default_isolation();
     }
+    team.rules = clean_rules(&team.rules);
     Ok(team)
 }
 
@@ -452,6 +469,7 @@ mod tests {
             ],
             max_parallel: 2,
             isolation: "shared".into(),
+            rules: String::new(),
             builtin: false,
         }
     }
@@ -615,6 +633,44 @@ mod tests {
         assert_eq!(team.isolation, "worktree");
         assert_eq!(team.members[0].profile_id, "default");
         assert_eq!(team.members[0].fallback, None);
+        assert_eq!(team.rules, "");
+        assert!(serde_json::to_value(&team).unwrap().get("rules").is_none(), "an empty rule isn't stored");
+    }
+
+    #[test]
+    fn team_rules_round_trip_through_saving_and_team_files() {
+        let dir = temp_dir("rules");
+        let teams = Teams::load(&dir);
+        let typed = Team { rules: "  Gemini를 먼저 쓰고,\r\n\tOpus는 어려운 작업에만  ".into(), ..user_team() };
+        let saved = teams.save_team(typed).unwrap();
+        assert_eq!(saved.rules, "Gemini를 먼저 쓰고, Opus는 어려운 작업에만");
+        assert_eq!(Teams::load(&dir).get("mine").rules, saved.rules);
+
+        let bytes = team_file_bytes(std::slice::from_ref(&saved), "2026-12-26T00:00:00Z").unwrap();
+        assert_eq!(parse_team_file(&bytes).unwrap()[0].rules, saved.rules);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn team_rules_are_one_line_of_limited_length() {
+        assert_eq!(clean_rules(" \n\t "), "");
+        assert_eq!(clean_rules("a\u{0}\u{7}b\u{2028}\n\nc"), "a b c");
+        assert_eq!(clean_rules(&"가".repeat(MAX_RULES + 50)), "가".repeat(MAX_RULES), "characters, not bytes");
+        let cut_at_a_space = format!("{} 나", "가".repeat(MAX_RULES - 1));
+        assert_eq!(clean_rules(&cut_at_a_space), "가".repeat(MAX_RULES - 1));
+    }
+
+    #[test]
+    fn imported_team_rules_are_cleaned_and_type_checked() {
+        let file = |rules: Value| {
+            let team = json!({ "name": "T", "rules": rules, "members": [{ "id": "m", "name": "M", "agentId": "claude" }] });
+            parse_team_file(json!({ "format": "baton-team", "version": 1, "teams": [team] }).to_string().as_bytes())
+        };
+        let long = format!("첫 줄\n{}", "가".repeat(MAX_RULES));
+        let rules = file(json!(long)).unwrap().remove(0).rules;
+        assert!(rules.starts_with("첫 줄 가"));
+        assert_eq!(rules.chars().count(), MAX_RULES);
+        assert!(file(json!(["x"])).unwrap_err().contains("'T' 팀"));
     }
 
     #[test]
