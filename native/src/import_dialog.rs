@@ -141,6 +141,18 @@ pub fn outcome(done: &Imported) -> (String, Vec<String>) {
     (title, more)
 }
 
+/// The toast about an import that ended.
+pub fn note(result: &Result<Imported, String>) -> Notification {
+    match result {
+        Ok(done) if done.failed.is_empty() => Notification::success(outcome(done).0),
+        Ok(done) => {
+            let failed = done.failed.len();
+            Notification::warning(format!("{} 가져오지 못한 항목이 {failed}개 있어요.", outcome(done).0))
+        }
+        Err(error) => Notification::error(error.clone()),
+    }
+}
+
 impl ImportDialog {
     fn new(frame: Entity<Frame>, cx: &mut Context<Self>) -> Self {
         Self {
@@ -302,18 +314,7 @@ impl ImportDialog {
             let result = work.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.dialog.is_none() {
-                    toast::push(
-                        window,
-                        match &result {
-                            Ok(done) if done.failed.is_empty() => Notification::success(outcome(done).0),
-                            Ok(done) => {
-                                let failed = done.failed.len();
-                                Notification::warning(format!("{} 가져오지 못한 항목이 {failed}개 있어요.", outcome(done).0))
-                            }
-                            Err(error) => Notification::error(error.clone()),
-                        },
-                        cx,
-                    );
+                    toast::push(window, note(&result), cx);
                 }
                 this.enter(result.map_or_else(Stage::Failed, Stage::Done), window, cx);
             });

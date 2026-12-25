@@ -10,7 +10,7 @@ use baton_model::{Action, Changes, Session};
 use gpui::{Context, Task};
 
 use super::Store;
-use crate::store_api::Reply;
+use crate::{import_offer, store_api::Reply};
 
 /// How often to look whether everything is saved, and for how long before going on without.
 const SETTLE_STEP: Duration = Duration::from_millis(20);
@@ -36,6 +36,15 @@ impl Store {
         Box::pin(async move { if source.await { preview.await.map(Some) } else { Ok(None) } })
     }
 
+    /// How many chats of this folder were never imported. `None` without a backend.
+    pub fn import_count_new(&self, folder: &str) -> Option<Reply<Result<usize, String>>> {
+        Some(self.api.as_ref()?.import_count_new(folder))
+    }
+
+    pub fn is_importing(&self) -> bool {
+        self.importing.is_some()
+    }
+
     /// Imports the chats of these folders, and all accounts and teams. `shown` conversations stay as they are.
     /// The task must not be dropped before it ends.
     pub fn import_chats(
@@ -48,6 +57,7 @@ impl Store {
             return Task::ready(Err("지금은 가져올 수 없어요.".into()));
         }
         self.importing = Some(Importing::default());
+        cx.notify();
         let mut open = shown;
         open.extend(self.state.sessions.iter().filter(|s| s.in_use()).map(|s| s.key.clone()));
         open.extend(self.state.active_key.iter().chain(&self.attaching).cloned());
@@ -76,6 +86,9 @@ impl Store {
             let folders = result.iter().flat_map(|done| &done.folders);
             let got: Vec<String> = folders.filter(|f| f.new + f.updated > 0).map(|f| f.path.clone()).collect();
             let loading = this.update(cx, |this, cx| {
+                if let Ok(done) = &result {
+                    import_offer::mark_imported(done, cx);
+                }
                 let api = this.api.clone()?;
                 let mut changes = this.state.apply(Action::Profiles { profiles: api.list_profiles() });
                 changes.merge(this.state.apply(Action::Teams { teams: api.list_teams() }));

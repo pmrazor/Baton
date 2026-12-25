@@ -99,6 +99,8 @@ pub struct FakeApi {
     pub source: Cell<bool>,
     pub previews: RefCell<Vec<(Vec<String>, Asked<Preview>)>>,
     pub imports: RefCell<Vec<ImportCall>>,
+    /// How many chats that were never imported any folder has; counting fails while there is none.
+    pub not_imported: Cell<Option<usize>>,
 }
 
 fn now<T: Send + 'static>(value: T) -> Reply<T> {
@@ -329,6 +331,10 @@ impl Api for FakeApi {
         let reply = Later::new();
         self.previews.borrow_mut().push((known, reply.clone()));
         Box::pin(reply)
+    }
+    fn import_count_new(&self, folder: &str) -> Reply<Result<usize, String>> {
+        self.folder_calls.borrow_mut().push(format!("count {folder}"));
+        now(self.not_imported.get().ok_or_else(|| "읽지 못했어요".into()))
     }
     fn import_apply(&self, folders: Vec<String>, open: Vec<String>) -> Reply<Result<Imported, String>> {
         let reply = Later::new();
@@ -1190,7 +1196,7 @@ fn an_import_brings_chats_accounts_teams_and_folders(cx: &mut TestAppContext) {
     api.teams.borrow_mut().push(team("t1", "가져온 팀"));
     api.profiles.borrow_mut().push(Profile { id: "p1".into(), agent_id: "claude".into(), name: "회사".into(), home: None });
     let folders = vec![counted(&other, 1, 0, 0), counted("/없는/폴더", 0, 0, 2)];
-    let done = Imported { folders, accounts: 1, teams: 1, changed_keys: vec!["claude:new".into()], failed: vec![] };
+    let done = Imported { folders, accounts: 1, teams: 1, changed_keys: vec!["claude:new".into()], ..Imported::default() };
     give_import(&api, done, cx);
 
     let folder = api.folder();

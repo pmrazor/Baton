@@ -380,6 +380,22 @@ impl Backend {
         })
     }
 
+    /// How many chats of this folder were never imported from the shipping desktop app (read-only).
+    pub fn import_count_new(&self, folder: String) -> impl Future<Output = Result<usize, String>> + Send + 'static {
+        self.import_count_new_from(desktop_source(), folder)
+    }
+
+    fn import_count_new_from(
+        &self,
+        source: Option<Source>,
+        folder: String,
+    ) -> impl Future<Output = Result<usize, String>> + Send + 'static {
+        self.spawn_str(move |core| async move {
+            let Some(source) = source else { return Ok(0) };
+            import::import_count_new(&core, source, folder).await
+        })
+    }
+
     /// Import chats, accounts, and teams from the shipping desktop app (read-only source).
     pub fn import_apply(
         &self,
@@ -894,6 +910,8 @@ mod tests {
         let preview = futures_executor::block_on(backend.import_preview_from(Some(src.clone()), Vec::new())).unwrap();
         assert_eq!(preview.folders, vec![FolderPreview { path: ws_str.clone(), new: 1, updated: 0, diverged: 0 }]);
         assert_eq!((preview.accounts, preview.teams), (1, 1));
+        let count = |source| futures_executor::block_on(backend.import_count_new_from(source, ws_str.clone())).unwrap();
+        assert_eq!((count(None), count(Some(src.clone()))), (0, 1));
 
         let applied = futures_executor::block_on(backend.import_apply_from(Some(src), vec![ws_str.clone()], Vec::new()))
             .unwrap();

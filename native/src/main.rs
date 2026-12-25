@@ -30,6 +30,7 @@ mod git_graph;
 mod git_model;
 mod git_panel;
 mod import_dialog;
+mod import_offer;
 mod korean;
 mod mcp_edit;
 mod move_in;

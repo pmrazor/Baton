@@ -22,7 +22,7 @@ use gpui_component::{Sizable as _, WindowExt as _, notification::Notification, s
 use serde_json::{Map, Value};
 
 use crate::{
-    edition, import_dialog, move_in_ui, recent_folders,
+    edition, import_dialog, import_offer, move_in_ui, recent_folders,
     shell_frame::Frame,
     store::Store,
     theme::{text, tokens},
@@ -112,16 +112,19 @@ async fn run(frame: Entity<Frame>, store: Entity<Store>, config: PathBuf, cx: &m
     let folder = config.clone();
     let marker = cx.background_spawn(async move { Marker::read(&folder) }).await;
     if marker.chats_done() {
-        return Ok(());
+        return cx.update(|_, cx| import_offer::start(&frame, cx));
     }
     while !cx.update(|_, cx| store.read(cx).is_loaded())? {
         cx.background_executor().timer(LOAD_STEP).await;
     }
     // Folders that were closed may hold chats too.
-    let (search, shown_first) = cx.update(|_, cx| {
+    let (search, shown_first, had_imports) = cx.update(|_, cx| {
         let recent = recent_folders::read(cx).unwrap_or_default();
         let store = store.read(cx);
-        (store.import_preview(&recent), store.state.active_key.clone())
+        // Imported by Baton Preview: with nothing new since, the search leaves these folders out.
+        let imported = store.state.sessions.iter().filter(|s| s.parent.is_none() && s.extra.contains_key("importedAt"));
+        let had_imports: Vec<_> = imported.map(|s| s.cwd.clone()).collect();
+        (store.import_preview(&recent), store.state.active_key.clone(), had_imports)
     })?;
     let found = match search.await {
         Ok(Some(found)) => found,
@@ -144,10 +147,17 @@ async fn run(frame: Entity<Frame>, store: Entity<Store>, config: PathBuf, cx: &m
         // Chats that went on in both apps are all there is to tell about.
         Ok(Imported { folders: found.folders, ..Imported::default() })
     };
-    if result.is_ok() {
+    if let Ok(done) = &result {
+        cx.update(|_, cx| {
+            import_offer::mark_handled(&had_imports, cx);
+            import_offer::mark_imported(done, cx);
+        })?;
         finish(config, cx).await;
     }
     cx.update(|window, cx| {
+        if result.is_ok() {
+            import_offer::start(&frame, cx);
+        }
         go_to(&opened, &frame, cx);
         tell(&result, window, cx);
     })

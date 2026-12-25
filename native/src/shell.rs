@@ -25,6 +25,7 @@ use crate::{
     file_tree::FileTree,
     git_panel::GitPanel,
     import_dialog,
+    import_offer,
     move_in,
     notify,
     prefs::Prefs,
@@ -145,7 +146,7 @@ struct Shell {
     panes: HashMap<String, Entity<ChatPane>>,
     content: Content,
     auth: Option<(AuthPrompt, DialogId)>,
-    _subscriptions: [Subscription; 9],
+    _subscriptions: [Subscription; 10],
 }
 
 impl Shell {
@@ -159,6 +160,7 @@ impl Shell {
         let terminals = frame.read(cx).terminals.clone();
         let code = frame.read(cx).code.clone();
         let updates = frame.read(cx).updates.clone();
+        let import_offer = frame.read(cx).import_offer.clone();
         let closing = frame.downgrade();
         window.on_window_should_close(cx, move |window, cx| {
             closing.upgrade().is_none_or(|frame| shell_menu::may_discard(&frame, None, window, cx, |cx| cx.quit()))
@@ -185,6 +187,7 @@ impl Shell {
                 toast::push(window, Notification::error(message.clone()), cx);
             }),
             cx.observe(&updates, |_, _, cx| cx.notify()),
+            cx.observe(&import_offer, |_, _, cx| cx.notify()),
             cx.subscribe_in(&updates, window, |this, _, event, window, cx| update::on_event(&this.frame, event, window, cx)),
             cx.observe_window_bounds(window, |this, window, cx| {
                 let bounds = window.window_bounds();
@@ -866,6 +869,7 @@ impl Render for Shell {
                                     .relative()
                                     .gap(GAP)
                                     .children(update::card(&self.frame, cx))
+                                    .children(import_offer::card(&self.frame, cx).filter(|_| !blocked))
                                     .child(
                                         card()
                                             .flex_1()

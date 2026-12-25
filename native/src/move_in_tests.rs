@@ -313,6 +313,51 @@ fn the_folder_opens_when_its_chat_is_gone_unless_the_user_went_on(cx: &mut TestA
 }
 
 #[gpui::test]
+fn folders_that_moved_in_are_never_offered_and_others_are(cx: &mut TestAppContext) {
+    for (moved, failed) in [(true, false), (false, false), (true, true)] {
+        let api = api_with(Opened::default());
+        api.not_imported.set(Some(1));
+        let store = open_store(&api, None, cx);
+        let (app, cx) = App::new(api, store, cx);
+        let offered = |cx: &mut VisualTestContext| cx.debug_bounds("import-offer").is_some();
+        let folder = if moved { app.api.folder() } else { "/other".into() };
+        app.move_in(cx);
+        app.find(found(vec![counted(&folder, 1, 0, 0)]), cx);
+        assert!(!offered(cx));
+        let folders = if failed { vec![] } else { vec![counted(&folder, 1, 0, 0)] };
+        app.finish(Ok(Imported { folders, ..Imported::default() }), cx);
+        assert_eq!(offered(cx), !moved || failed, "moved: {moved}, failed: {failed}");
+    }
+}
+
+#[gpui::test]
+fn folders_that_had_nothing_new_are_never_offered(cx: &mut TestAppContext) {
+    let api = api_with(Opened::default());
+    api.not_imported.set(Some(1));
+    put(&api, "before", json!({ "importedAt": 1 }));
+    let store = open_store(&api, None, cx);
+    let (app, cx) = App::new(api, store, cx);
+    app.move_in(cx);
+    app.find(found(vec![counted("/a", 0, 0, 0)]), cx);
+    assert!(app.marker().chats_done() && app.api.folder_calls.borrow().iter().all(|call| !call.starts_with("count")));
+    assert_eq!(cx.update(|_, cx| Prefs::get("importedFolders", cx)), json!([app.api.folder(), "/a"]));
+}
+
+#[gpui::test]
+fn the_offer_waits_for_the_move_in_and_is_there_at_the_next_start(cx: &mut TestAppContext) {
+    let api = api_with(Opened::default());
+    api.not_imported.set(Some(1));
+    let store = open_store(&api, None, cx);
+    let (app, cx) = App::new(api, store, cx);
+    app.move_in(cx);
+    app.find(Err("읽지 못했어요.".into()), cx);
+    assert!(cx.debug_bounds("import-offer").is_none(), "the next start moves everything");
+    Marker::finish_chats(Path::new(&app.api.folder())).unwrap();
+    app.move_in(cx);
+    assert!(cx.debug_bounds("import-offer").is_some());
+}
+
+#[gpui::test]
 fn only_the_shipping_build_moves_chats(cx: &mut TestAppContext) {
     let api = api_with(Opened::default());
     let store = open_store(&api, None, cx);

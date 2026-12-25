@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::{
     code::Code,
+    import_offer::ImportOffer,
     recent_folders,
     shell_saved::{Saved, Writer},
     shell_tabs::{Tabs, home, parent_key},
@@ -128,6 +129,8 @@ pub struct Frame {
     pub code: Entity<Code>,
     /// A newer version of the app. Looks for one once `shell::run` has connected it.
     pub updates: Entity<Updates>,
+    /// Chats of the open folder that are still only in the other app. Looks for them once `move_in` is done.
+    pub import_offer: Entity<ImportOffer>,
     /// What the settings change with. `None` in the demo and in tests.
     pub admin: Option<Admin>,
     /// Whether the bottom panel is shown.
@@ -207,6 +210,7 @@ impl Frame {
         ];
         let to_save = saved.to_json();
         let mut this = Self {
+            import_offer: cx.new(|cx| ImportOffer::new(store.clone(), cx)),
             store,
             tabs: Tabs::new(saved.tabs, saved.last_shown),
             terminals: cx.new(|_| Terminals::default()),

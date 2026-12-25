@@ -66,6 +66,8 @@ pub trait Api {
     fn has_import_source(&self) -> Reply<bool>;
     /// Also looks in the `known` folders.
     fn import_preview(&self, known: Vec<String>) -> Reply<Result<Preview, String>>;
+    /// How many chats of this folder were never imported.
+    fn import_count_new(&self, folder: &str) -> Reply<Result<usize, String>>;
     /// Leaves the files of the `open` conversations alone.
     fn import_apply(&self, folders: Vec<String>, open: Vec<String>) -> Reply<Result<Imported, String>>;
 }
@@ -286,6 +288,10 @@ impl Api for Backend {
 
     fn import_preview(&self, known: Vec<String>) -> Reply<Result<Preview, String>> {
         Box::pin(Backend::import_preview(self, known))
+    }
+
+    fn import_count_new(&self, folder: &str) -> Reply<Result<usize, String>> {
+        Box::pin(Backend::import_count_new(self, folder.to_owned()))
     }
 
     fn import_apply(&self, folders: Vec<String>, open: Vec<String>) -> Reply<Result<Imported, String>> {

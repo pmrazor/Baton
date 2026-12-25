@@ -56,6 +56,8 @@ pub struct Imported {
     pub teams: usize,
     pub changed_keys: Vec<String>,
     pub failed: Vec<String>,
+    /// Those of `folders` where a chat couldn't be copied, unlike a broken file, which never can be.
+    pub incomplete: Vec<String>,
 }
 
 #[derive(Default)]
@@ -64,6 +66,7 @@ struct ChatHeader {
     updated_at: Option<u64>,
     created_at: Option<u64>,
     imported_at: Option<u64>,
+    is_task: bool,
 }
 
 impl ChatHeader {
@@ -98,6 +101,7 @@ impl<'de> Deserialize<'de> for ChatHeader {
                         "updatedAt" => out.updated_at = value_as_ts(&map.next_value::<Value>()?),
                         "createdAt" => out.created_at = value_as_ts(&map.next_value::<Value>()?),
                         "importedAt" => out.imported_at = value_as_ts(&map.next_value::<Value>()?),
+                        "parent" => out.is_task = map.next_value::<Option<IgnoredAny>>()?.is_some(),
                         _ => {
                             let _ = map.next_value::<IgnoredAny>()?;
                         }
@@ -141,6 +145,8 @@ enum TargetMeta {
 struct Classified {
     key: String,
     source_ts: u64,
+    /// The chat of a task that a lead handed out.
+    is_task: bool,
     decision: Decision,
 }
 
@@ -172,12 +178,12 @@ fn classify(source_ts: u64, target: TargetMeta, is_open: bool) -> Decision {
     }
 }
 
-fn read_source_header(path: &Path) -> Result<(String, u64), String> {
+fn read_source_header(path: &Path) -> Result<(String, ChatHeader), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("파일을 읽지 못했어요 ({e})"))?;
     let header: ChatHeader = serde_json::from_reader(BufReader::new(file))
         .map_err(|_| "올바른 대화 JSON 파일이 아니에요.".to_string())?;
     let key = header.key.clone().ok_or_else(|| "대화 키가 비어 있어요.".to_string())?;
-    Ok((key, header.effective_updated_at()))
+    Ok((key, header))
 }
 
 fn read_target_meta(path: &Path) -> TargetMeta {
@@ -200,11 +206,12 @@ fn classify_source(
     target_dir_path: &Path,
     is_open: impl FnOnce(&str) -> bool,
 ) -> Result<Classified, String> {
-    let (key, source_ts) = read_source_header(src_path)?;
+    let (key, header) = read_source_header(src_path)?;
+    let source_ts = header.effective_updated_at();
     let target_path = target_dir_path.join(history::file_name(&key));
     let target = read_target_meta(&target_path);
     let decision = classify(source_ts, target, is_open(&key));
-    Ok(Classified { key, source_ts, decision })
+    Ok(Classified { key, source_ts, is_task: header.is_task, decision })
 }
 
 fn clean_native_path(raw: &str) -> Option<String> {
@@ -332,6 +339,20 @@ fn discover_folders(source: &Source, roots: &Roots, known: &[String]) -> (Vec<(S
     (seen.into_iter().collect(), known_norm)
 }
 
+/// The readable chats the other app has in this folder; `None` without any file. Reads only.
+fn classify_folder(path: &str, source_dir: &str, target_dir: &str) -> Option<Vec<Classified>> {
+    let files = list_source_json(&history::sessions_dir(path, source_dir)).ok().filter(|files| !files.is_empty())?;
+    let target = history::sessions_dir(path, target_dir);
+    Some(files.iter().filter_map(|file| classify_source(file, &target, |_| false).ok()).collect())
+}
+
+/// How many chats of this one folder were never imported, not counting those of tasks.
+fn count_new(folder: &str, source_dir: &str, target_dir: &str) -> usize {
+    let Some(path) = clean_native_path(folder).filter(|_| source_dir != target_dir) else { return 0 };
+    let chats = classify_folder(&path, source_dir, target_dir).unwrap_or_default();
+    chats.iter().filter(|chat| chat.decision == Decision::New && !chat.is_task).count()
+}
+
 pub fn preview(
     source: &Source,
     roots: &Roots,
@@ -349,16 +370,10 @@ pub fn preview(
     let (discovered, known_norm) = discover_folders(source, roots, known);
     let mut folders = Vec::new();
     for (norm, path) in discovered {
-        let src_dir = history::sessions_dir(&path, source.sessions_dir);
-        let Ok(files) = list_source_json(&src_dir) else { continue };
-        if files.is_empty() {
-            continue;
-        }
-        let target_dir_path = history::sessions_dir(&path, target_dir);
+        let Some(chats) = classify_folder(&path, source.sessions_dir, target_dir) else { continue };
         let mut fp = FolderPreview { path, ..Default::default() };
-        for file in files {
-            let Ok(c) = classify_source(&file, &target_dir_path, |_| false) else { continue };
-            match c.decision {
+        for chat in chats {
+            match chat.decision {
                 Decision::New => fp.new += 1,
                 Decision::Updated => fp.updated += 1,
                 Decision::Diverged => fp.diverged += 1,
@@ -425,6 +440,7 @@ pub fn apply(
             };
             let target_dir_path = history::sessions_dir(&ws, target_dir);
             let mut fp = FolderPreview { path: ws.clone(), ..Default::default() };
+            let mut copied_all = true;
             for src_path in files {
                 // Hold the history lock per file so saves/deletes in other chats aren't blocked.
                 let _guard = history::sessions_guard();
@@ -441,6 +457,7 @@ pub fn apply(
                     Decision::New | Decision::Updated => {
                         if let Err(reason) = copy_chat(&ws, target_dir, &src_path, &classified.key, classified.source_ts) {
                             out.failed.push(format!("{}: {reason}", src_path.display()));
+                            copied_all = false;
                             continue;
                         }
                         if classified.decision == Decision::New {
@@ -453,6 +470,9 @@ pub fn apply(
                         }
                     }
                 }
+            }
+            if !copied_all {
+                out.incomplete.push(ws);
             }
             out.folders.push(fp);
         }
@@ -488,6 +508,14 @@ pub async fn import_preview(core: &Core, source: Source, known: Vec<String>) -> 
     })
     .await
     .map_err(|e| format!("미리보기를 불러오지 못했어요: {e}"))
+}
+
+/// The number of chats of this folder that [`import_apply`] would bring for the first time, without tasks' chats.
+pub async fn import_count_new(core: &Core, source: Source, folder: String) -> Result<usize, String> {
+    let target_dir = core.options().sessions_dir;
+    core.spawn_blocking(move || count_new(&folder, source.sessions_dir, target_dir))
+        .await
+        .map_err(|e| format!("대화를 세지 못했어요: {e}"))
 }
 
 pub async fn import_apply(
@@ -761,6 +789,50 @@ mod tests {
         expected_task["importedAt"] = json!(5678);
         let got_task: Value = serde_json::from_slice(&std::fs::read(dst.join("dsh_task1.json")).unwrap()).unwrap();
         assert_eq!(got_task, expected_task);
+    }
+
+    #[test]
+    fn new_chats_of_one_folder_are_counted_without_touching_it() {
+        let env = Env::new("count");
+        let ws = env.tmp.tmp_path("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_s = clean(&ws);
+        let count = |folder: &str| count_new(folder, "sessions", "native-sessions");
+        assert_eq!((count(&ws_s), count(&clean(&env.tmp.tmp_path("gone"))), count("")), (0, 0, 0));
+        assert!(!ws.join(".baton").exists() && !env.tmp.tmp_path("gone").exists());
+
+        let src = history::sessions_dir(&ws_s, "sessions");
+        write_json(&src.join("a.json"), &json!({ "key": "dsh:a", "updatedAt": 1, "parent": null }));
+        write_json(&src.join("b.json"), &json!({ "key": "dsh:b", "updatedAt": 2 }));
+        let parent = json!({ "key": "dsh:a", "taskId": "t1" });
+        write_json(&src.join("task.json"), &json!({ "key": "dsh:task", "updatedAt": 2, "parent": parent }));
+        write_bytes(&src.join("broken.json"), b"{");
+        let before = snapshot_tree(&ws);
+        assert_eq!((count(&ws_s), count(&format!("{ws_s}/"))), (2, 2));
+        assert_eq!(count_new(&ws_s, "sessions", "sessions"), 0);
+        assert_eq!(snapshot_tree(&ws), before);
+        assert!(!history::sessions_dir(&ws_s, "native-sessions").exists());
+
+        // Imported, even if it went on in the other app since.
+        let dst = history::sessions_dir(&ws_s, "native-sessions");
+        write_json(&dst.join("dsh_b.json"), &json!({ "key": "dsh:b", "updatedAt": 1, "importedAt": 1 }));
+        assert_eq!(count(&ws_s), 1);
+        let done = apply(&env.source, &[ws_s.clone()], &[], &env.target_profiles, &env.target_teams, "native-sessions");
+        assert_eq!((done.failed.len(), done.incomplete.len()), (1, 0), "the broken file never works");
+        assert_eq!(count(&ws_s), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_could_not_be_written_is_incomplete() {
+        let env = Env::new("incomplete");
+        let ws = env.tmp.tmp_path("ws");
+        let ws_s = clean(&ws);
+        write_json(&history::sessions_dir(&ws_s, "sessions").join("a.json"), &json!({ "key": "dsh:a", "updatedAt": 1 }));
+        // Nothing is there, and nothing can be made there.
+        std::os::unix::fs::symlink(env.tmp.tmp_path("none/none"), history::sessions_dir(&ws_s, "native-sessions")).unwrap();
+        let done = apply(&env.source, &[ws_s.clone()], &[], &env.target_profiles, &env.target_teams, "native-sessions");
+        assert_eq!((done.incomplete, done.failed.len()), (vec![ws_s], 1));
     }
 
     #[test]
