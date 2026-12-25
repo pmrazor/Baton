@@ -62,9 +62,12 @@ pub fn turn_rows(ix: usize, turn: &Turn, running: bool, open: bool, tasks: bool,
             rows.extend(turn.process.iter().map(|&item| Row::Step(ix, item)));
         }
     }
+    // A notice sits where it happened: those before the answer (an answered question, say) come before it.
+    let before = |item: &usize| turn.answer.is_none_or(|answer| *item < answer);
+    rows.extend(turn.notices.iter().filter(|item| before(item)).map(|&item| Row::Notice(ix, item)));
     rows.extend(tasks.then_some(Row::Tasks(ix)));
     rows.extend(turn.answer.map(|_| Row::Answer(ix)));
-    rows.extend(turn.notices.iter().map(|&item| Row::Notice(ix, item)));
+    rows.extend(turn.notices.iter().filter(|item| !before(item)).map(|&item| Row::Notice(ix, item)));
     // A running turn shows that something happens even before its first step, unless a card waits.
     rows.extend((running && !waiting && turn.process.is_empty() && turn.answer.is_none()).then_some(Row::Typing(ix)));
     rows
@@ -104,6 +107,29 @@ mod tests {
         let expected =
             [Row::User(0), Row::ProcessHead(0), Row::Step(0, 1), Row::Tasks(0), Row::Answer(0), Row::Notice(0, 3)];
         assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn a_notice_stays_on_its_side_of_the_answer() {
+        let turn = Turn { user: Some(0), process: vec![1, 3], answer: Some(4), notices: vec![2, 5], ..Turn::default() };
+        let rows = turn_rows(0, &turn, false, true, false, false);
+        let expected = [
+            Row::User(0),
+            Row::ProcessHead(0),
+            Row::Step(0, 1),
+            Row::Step(0, 3),
+            Row::Notice(0, 2),
+            Row::Answer(0),
+            Row::Notice(0, 5),
+        ];
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn a_notice_of_a_turn_without_an_answer_comes_before_the_card_and_keeps_typing_away() {
+        let turn = Turn { user: Some(0), notices: vec![1], ..Turn::default() };
+        assert_eq!(turn_rows(0, &turn, true, true, true, false), [Row::User(0), Row::Notice(0, 1), Row::Tasks(0), Row::Typing(0)]);
+        assert_eq!(turn_rows(0, &turn, false, true, false, false), [Row::User(0), Row::Notice(0, 1)]);
     }
 
     #[test]

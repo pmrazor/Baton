@@ -21,7 +21,7 @@ pub struct Turn {
     pub process: Vec<usize>,
     /// Index of the trailing `Assistant` item in this turn, if any.
     pub answer: Option<usize>,
-    /// Indices of `Notice` items shown after the answer.
+    /// Indices of `Notice` items; shown where they happened: before the answer when their index is lower.
     pub notices: Vec<usize>,
 }
 
