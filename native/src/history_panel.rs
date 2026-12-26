@@ -352,8 +352,10 @@ mod tests {
 
     #[test]
     fn groups_entries_under_day_headings() {
-        let today = local_datetime(1_766_707_200_000).date;
-        let same_day = 1_766_707_200_000;
+        // Around noon wherever this runs, so that a minute earlier is the same day.
+        let some_time = 1_766_707_200_000;
+        let same_day = some_time + 12 * 3_600_000 - u64::from(local_datetime(some_time).hour) * 3_600_000;
+        let today = local_datetime(same_day).date;
         let day_before = same_day - 86_400_000;
         let entries = vec![
             EditEntry {
