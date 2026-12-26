@@ -431,15 +431,13 @@ fn join_stderr(tail: &Arc<Mutex<VecDeque<String>>>) -> String {
     guard.iter().cloned().collect::<Vec<_>>().join("\n")
 }
 
+/// Not through the `kill` program: that of procps 3.3.17 (Ubuntu 22.04) reads `kill -9 -<group>` as
+/// group 0, which is our own, and so ends this app and whatever started it.
 #[cfg(unix)]
 fn kill_process_tree(pid: u32) {
-    // Negative PID signals the entire process group created via `process_group(0)`.
-    let _ = std::process::Command::new("kill")
-        .args(["-9", &format!("-{pid}")])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let Some(group) = libc::pid_t::try_from(pid).ok().filter(|&group| group > 1) else { return };
+    // SAFETY: takes no pointers. The group is the one made via `process_group(0)`.
+    unsafe { libc::kill(-group, libc::SIGKILL) };
 }
 
 #[cfg(windows)]
