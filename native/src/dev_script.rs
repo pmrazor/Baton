@@ -4,7 +4,7 @@
 //! One step per line: `open <folder>`, `show <chat key>`, `new <agent id>`, `type <text>`, `key <keystroke>`,
 //! `mode <id>`, `config <option> <value>`, `team <id>` (agent mode with that team), `chat` (back to a plain chat),
 //! `lead` / `task` (show the first lead or task chat), `merge` (the first task with changes), `allow` (first option of the first permission request), `idle` (until no agent works or one asks something),
-//! `panel terminal|activity|logs`, `side files|search|git`, `file <path>`, `diff <path>` (unstaged changes), `front` (closes the front document),
+//! `panel terminal|activity|logs`, `side files|search|git|history`, `file <path>`, `diff <path>` (unstaged changes), `front` (closes the front document),
 //! `wait <ms>`, `gap <ms>` (waits and prints how long the main thread was blocked at most), `click <x> <y>`,
 //! `right <x> <y>` (right click), `drag <x> <y> <to x> <to y>` (keeps holding), `drop <x> <y>`, `about` (the settings' last tab), `settings <tab>` (ids in `settings.rs`), `import` (the import dialog), `snap <file.png>`, `quit`.
 
@@ -102,7 +102,7 @@ async fn run_step(frame: &Entity<Frame>, step: &str, arg: &str, cx: &mut AsyncWi
             }
         },
         "side" => {
-            let view = SideView::from_id(arg).ok_or("files, search or git")?;
+            let view = SideView::from_id(arg).ok_or("files, search, git or history")?;
             cx.update(|_, cx| frame.update(cx, |frame, cx| frame.reveal_side(view, cx)))?;
         }
         "panel" => {

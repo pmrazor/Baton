@@ -12,6 +12,25 @@ use similar::{Algorithm, DiffTag, capture_diff_slices_deadline, group_diff_ops};
 /// From this many lines on, the patch leaves out unchanged parts instead of letting them unfold.
 const WHOLE_FILE_LINES: usize = 20_000;
 
+/// Added and removed line counts between `old` and `new`, with a short deadline.
+pub fn line_counts(old: &str, new: &str) -> (u32, u32) {
+    if old == new {
+        return (0, 0);
+    }
+    let a: Vec<&str> = old.split_inclusive('\n').collect();
+    let b: Vec<&str> = new.split_inclusive('\n').collect();
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let ops = capture_diff_slices_deadline(Algorithm::Myers, &a, &b, Some(deadline));
+    let (mut added, mut removed) = (0u32, 0u32);
+    for op in ops {
+        if op.tag() != DiffTag::Equal {
+            removed = removed.saturating_add(op.old_range().len() as u32);
+            added = added.saturating_add(op.new_range().len() as u32);
+        }
+    }
+    (added, removed)
+}
+
 /// The patch and what the view shows of it, or what to say instead.
 pub fn compare(path: &str, orig_path: Option<&str>, texts: &GitDiffTexts) -> Result<(String, Vec<DiffFile>), String> {
     if texts.binary {

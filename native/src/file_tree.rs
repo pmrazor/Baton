@@ -399,7 +399,14 @@ impl FileTree {
                     cx.notify();
                 }
             }
-            CodeEvent::Goto { .. } | CodeEvent::AskClose { .. } | CodeEvent::Save | CodeEvent::ToggleBlame | CodeEvent::Problem(_) => {}
+            CodeEvent::Goto { .. }
+            | CodeEvent::AskClose { .. }
+            | CodeEvent::Saved { .. }
+            | CodeEvent::Save
+            | CodeEvent::ToggleBlame
+            | CodeEvent::Edit(_)
+            | CodeEvent::ToggleWrap
+            | CodeEvent::Problem(_) => {}
         }
     }
 

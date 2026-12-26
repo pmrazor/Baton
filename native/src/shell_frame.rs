@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::{
     code::Code,
+    history::History,
     import_offer::ImportOffer,
     recent_folders,
     shell_saved::{Saved, Writer},
@@ -46,10 +47,11 @@ pub enum SideView {
     Files,
     Search,
     Git,
+    History,
 }
 
 impl SideView {
-    pub const ALL: [Self; 3] = [Self::Files, Self::Search, Self::Git];
+    pub const ALL: [Self; 4] = [Self::Files, Self::Search, Self::Git, Self::History];
 
     /// Its name in `shell.json`.
     pub fn id(self) -> &'static str {
@@ -57,12 +59,29 @@ impl SideView {
             Self::Files => "files",
             Self::Search => "search",
             Self::Git => "git",
+            Self::History => "history",
         }
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|view| view.id() == id)
     }
+}
+
+/// Moves `view` to `to`'s place in `order`, shifting the views between them.
+pub(crate) fn move_side_order(order: &mut [SideView; 4], view: SideView, to: SideView) -> bool {
+    if view == to {
+        return false;
+    }
+    let (Some(from), Some(to)) = (order.iter().position(|v| *v == view), order.iter().position(|v| *v == to)) else {
+        return false;
+    };
+    if from < to {
+        order[from..=to].rotate_left(1);
+    } else {
+        order[to..=from].rotate_right(1);
+    }
+    true
 }
 
 /// What the bottom panel shows.
@@ -127,6 +146,8 @@ pub struct Frame {
     pub terminals: Entity<Terminals>,
     /// The open files and diffs. Its commands run in place until `shell::run` gives it the backend's.
     pub code: Entity<Code>,
+    /// Per-folder edit history (editor saves, agent edits, merged tasks, shell changes).
+    pub history: Entity<History>,
     /// A newer version of the app. Looks for one once `shell::run` has connected it.
     pub updates: Entity<Updates>,
     /// Chats of the open folder that are still only in the other app. Looks for them once `move_in` is done.
@@ -145,6 +166,8 @@ pub struct Frame {
     last_side: SideView,
     /// The width the user gave it; less is shown in a narrow window.
     pub side_width: Pixels,
+    /// The order of the side view icons in the left bar.
+    pub side_order: [SideView; 4],
     /// Whether the conversation is shown beside a document, if the window is wide enough.
     pub chat_beside: bool,
     /// Whether the window is at least [`DOCK_WINDOW`] wide.
@@ -193,6 +216,7 @@ fn matters(changes: &Changes) -> bool {
 impl Frame {
     pub fn new(store: Entity<Store>, saved: Saved, writer: Option<Writer>, cx: &mut Context<Self>) -> Self {
         let code = cx.new(|_| Code::default());
+        let history = cx.new(|cx| History::new(store.clone(), code.clone(), writer.is_some(), cx));
         let subscriptions = [
             cx.observe(&code, |this, _, cx| this.changed(cx)),
             cx.subscribe(&store, |this, _, event: &StoreEvent, cx| {
@@ -215,6 +239,7 @@ impl Frame {
             tabs: Tabs::new(saved.tabs, saved.last_shown),
             terminals: cx.new(|_| Terminals::default()),
             code,
+            history,
             updates: cx.new(|_| Updates::default()),
             admin: None,
             panel_open: saved.panel_open,
@@ -223,6 +248,7 @@ impl Frame {
             side: saved.side,
             last_side: saved.last_side,
             side_width: saved.side_width.unwrap_or(SIDE_WIDTH),
+            side_order: saved.side_order,
             chat_beside: saved.chat_beside,
             wide: false,
             focus_chat: false,
@@ -256,7 +282,8 @@ impl Frame {
         if folder != self.folder {
             self.folder = folder.clone();
             recent_folders::record(&workspaces, folder.as_deref(), cx);
-            self.code.update(cx, |code, cx| code.set_folder(folder, cx));
+            self.code.update(cx, |code, cx| code.set_folder(folder.clone(), cx));
+            self.history.update(cx, |history, cx| history.set_folder(folder, cx));
             if self.is_split() {
                 self.code.update(cx, Code::show_doc);
             }
@@ -472,6 +499,13 @@ impl Frame {
         self.save(cx);
     }
 
+    /// Moves a side view icon to another icon's place in the left bar.
+    pub fn move_side(&mut self, view: SideView, to: SideView, cx: &mut Context<Self>) {
+        if move_side_order(&mut self.side_order, view, to) {
+            self.changed(cx);
+        }
+    }
+
     pub fn toggle_chat_beside(&mut self, cx: &mut Context<Self>) {
         self.chat_beside = !self.chat_beside;
         if self.is_split() {
@@ -630,6 +664,7 @@ impl Frame {
             side: self.side,
             last_side: self.last_side,
             side_width: Some(self.side_width).filter(|width| *width != SIDE_WIDTH),
+            side_order: self.side_order,
             chat_beside: self.chat_beside,
             dock_width: Some(self.dock_width).filter(|width| *width != DOCK_WIDTH),
         };
@@ -669,8 +704,12 @@ impl Frame {
     /// installer replaces it. `shell.json` is written once the future has ended.
     pub fn shutdown(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
         let saved = self.flush(cx);
+        let history_saved = self.history.update(cx, |history, cx| history.flush(cx));
         self.store.update(cx, |store, _| store.shutdown());
-        saved
+        async move {
+            saved.await;
+            history_saved.await;
+        }
     }
 
     /// Writes changes that are still waiting.
@@ -684,5 +723,29 @@ impl Frame {
                 pending.await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn move_side_order_shifts_views_down_and_up_and_ignores_same_target() {
+        let mut order = SideView::ALL;
+        assert!(!move_side_order(&mut order, SideView::Files, SideView::Files));
+        assert_eq!(order, SideView::ALL);
+
+        assert!(move_side_order(&mut order, SideView::Files, SideView::Git));
+        assert_eq!(order, [SideView::Search, SideView::Git, SideView::Files, SideView::History]);
+
+        assert!(move_side_order(&mut order, SideView::History, SideView::Search));
+        assert_eq!(order, [SideView::History, SideView::Search, SideView::Git, SideView::Files]);
+
+        assert!(move_side_order(&mut order, SideView::Git, SideView::Files));
+        assert_eq!(order, [SideView::History, SideView::Search, SideView::Files, SideView::Git]);
+
+        assert!(move_side_order(&mut order, SideView::Files, SideView::Search));
+        assert_eq!(order, [SideView::History, SideView::Files, SideView::Search, SideView::Git]);
     }
 }

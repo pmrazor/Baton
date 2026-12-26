@@ -8,6 +8,7 @@ pub mod agents;
 pub mod atomic;
 pub mod attachments;
 pub mod context;
+pub mod edit_history;
 pub mod extensions;
 pub mod files;
 pub mod git;

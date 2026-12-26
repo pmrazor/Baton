@@ -33,6 +33,7 @@ pub use terminals::{LoginRequest, TermEvent, TerminalBackend};
 pub use updater::{Channel, Download, Downloading, InstallKind, Release, Updater};
 pub use work::Work;
 
+pub use baton_core::edit_history::{EditEntry, EditKind, LoadedHistory};
 pub use baton_core::files::{FileContent, FsEntry, FsError};
 pub use baton_core::git::{Branch, Commit, CommitFile, GitStatus, StatusFile};
 pub use baton_core::gitblame::BlameHunk;

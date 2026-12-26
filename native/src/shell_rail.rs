@@ -25,6 +25,44 @@ pub const WIDTH: Pixels = px(48.);
 /// How many finished tasks a lead lists before "이전 작업 N개 더 보기".
 const RECENT_DONE: usize = 10;
 
+#[derive(Clone)]
+struct DragSide {
+    view: SideView,
+    /// Position of the dragged icon in the bar, to pick top vs bottom drop line.
+    index: usize,
+}
+
+struct DragSideGhost {
+    icon: IconName,
+}
+
+impl Render for DragSideGhost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(34.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface)
+            .shadow_md()
+            .text_color(t.text)
+            .child(Icon::new(self.icon).size(px(18.)))
+    }
+}
+
+fn side_icon(view: SideView) -> IconName {
+    match view {
+        SideView::Files => IconName::Folder,
+        SideView::Search => IconName::Search,
+        SideView::Git => IconName::GitBranch,
+        SideView::History => IconName::Clock,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fold {
     /// All finished tasks of a lead.
@@ -136,6 +174,7 @@ pub struct Rail {
     /// A conversation in another folder waits for an answer.
     others_wait: bool,
     side: Option<SideView>,
+    side_order: [SideView; 4],
     unfolded: Unfolded,
     /// The row under the pointer, whose name is shown beside it.
     hovered: Option<usize>,
@@ -153,6 +192,7 @@ impl Rail {
             has_folder: false,
             others_wait: false,
             side: None,
+            side_order: SideView::ALL,
             unfolded: Unfolded::new(),
             hovered: None,
             #[cfg(test)]
@@ -171,11 +211,15 @@ impl Rail {
         let others = state.workspaces.iter().filter(|path| state.workspace.as_ref() != Some(path));
         let others_wait = others.into_iter().any(|path| folder_waits(path, state));
         let side = frame.side;
-        if (&rows, has_folder, others_wait, side) != (&self.rows, self.has_folder, self.others_wait, self.side) {
+        let side_order = frame.side_order;
+        if (&rows, has_folder, others_wait, side, side_order)
+            != (&self.rows, self.has_folder, self.others_wait, self.side, self.side_order)
+        {
             if rows.len() != self.rows.len() {
                 self.hovered = None;
             }
-            (self.rows, self.has_folder, self.others_wait, self.side) = (rows, has_folder, others_wait, side);
+            (self.rows, self.has_folder, self.others_wait, self.side, self.side_order) =
+                (rows, has_folder, others_wait, side, side_order);
             cx.notify();
         }
     }
@@ -193,14 +237,15 @@ impl Rail {
         self.refresh(cx);
     }
 
-    fn side_button(&self, view: SideView, cx: &App) -> impl IntoElement + use<> {
-        let (t, frame, shown) = (tokens(cx), self.frame.clone(), self.side == Some(view));
-        let (id, icon) = match view {
-            SideView::Files => ("side-files", IconName::Folder),
-            SideView::Search => ("side-search", IconName::Search),
-            SideView::Git => ("side-git", IconName::GitBranch),
+    fn side_button(&self, index: usize, view: SideView, cx: &App) -> impl IntoElement + use<> {
+        let (t, frame, drop_frame, shown) = (tokens(cx), self.frame.clone(), self.frame.clone(), self.side == Some(view));
+        let id = match view {
+            SideView::Files => "side-files",
+            SideView::Search => "side-search",
+            SideView::Git => "side-git",
+            SideView::History => "side-history",
         };
-        icon_button(id, icon, 18., 34., cx)
+        icon_button(id, side_icon(view), 18., 34., cx)
             .relative()
             .rounded(px(9.))
             .cursor_pointer()
@@ -209,6 +254,33 @@ impl Rail {
             .when(shown, |d| d.bg(t.surface_3).text_color(t.text).border_1().border_color(t.border))
             .when(view == SideView::Files && self.others_wait, |d| d.child(others_wait_mark(t)))
             .on_click(move |_, _, cx| frame.update(cx, |frame, cx| frame.show_side(view, cx)))
+            .on_drag(DragSide { view, index }, |drag, _, _, cx| cx.new(|_| DragSideGhost { icon: side_icon(drag.view) }))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .top(px(-2.))
+                    .bottom(px(-2.))
+                    .can_drop(move |value, _, _| value.downcast_ref::<DragSide>().is_some_and(|drag| drag.view != view))
+                    .on_drop(move |drag: &DragSide, _, cx| {
+                        if drag.view != view {
+                            cx.stop_propagation();
+                            drop_frame.update(cx, |frame, cx| frame.move_side(drag.view, view, cx));
+                        }
+                    })
+                    .drag_over::<DragSide>(move |style, drag, _, _| {
+                        if drag.view != view {
+                            if drag.index < index {
+                                style.border_b_2().border_color(t.accent)
+                            } else {
+                                style.border_t_2().border_color(t.accent)
+                            }
+                        } else {
+                            style
+                        }
+                    }),
+            )
     }
 
     fn row(&self, at: usize, row: &Row, cx: &mut Context<Self>) -> AnyElement {
@@ -368,7 +440,13 @@ impl Render for Rail {
                 .when(self.others_wait, |d| d.child(others_wait_mark(t)))
                 .dropdown_menu(move |menu, window, cx| folder_menu(&folders, menu.min_w(px(220.)), window, cx))
         });
-        let sides: Vec<_> = SideView::ALL.into_iter().filter(|_| self.has_folder).map(|view| self.side_button(view, cx)).collect();
+        let sides: Vec<_> = self
+            .side_order
+            .into_iter()
+            .enumerate()
+            .filter(|_| self.has_folder)
+            .map(|(index, view)| self.side_button(index, view, cx))
+            .collect();
         let rows: Vec<_> = self.rows.iter().enumerate().map(|(at, row)| self.row(at, row, cx)).collect();
         let add_chat = self.has_folder.then(|| {
             div().flex_none().child(

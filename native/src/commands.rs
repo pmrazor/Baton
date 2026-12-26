@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::{
     about::REPO_URL,
     code::CodeEvent,
+    code_edit::EditCommand,
     fuzzy,
     import_dialog,
     prefs::Prefs,
@@ -181,6 +182,9 @@ fn all(frame: &Frame, cx: &App) -> Vec<Command> {
             .words("git source control scm diff")
             .keys("⌘⇧G", "Ctrl+Shift+G")
             .when(has_folder),
+        on_frame("view.history", "보기", "히스토리 보기", |frame, cx| frame.go_to_side(SideView::History, cx))
+            .words("history modified recent edits 히스토리 수정 기록")
+            .when(has_folder),
         on_frame("view.toggleSidebar", "보기", "사이드바 토글", Frame::toggle_side)
             .words("sidebar toggle 사이드바")
             .keys("⌘B", "Ctrl+B")
@@ -222,7 +226,28 @@ fn all(frame: &Frame, cx: &App) -> Vec<Command> {
         .words("stop cancel abort")
         .when(|frame, cx| active(frame, cx).is_some_and(|session| session.busy)),
         in_editor("editor.toggleBlame", "Blame 보기 토글", CodeEvent::ToggleBlame).words("git blame blame gutter"),
+        in_editor("editor.toggleWrap", "자동 줄바꿈 켜기/끄기", CodeEvent::ToggleWrap)
+            .words("soft word wrap line 자동 줄바꿈")
+            .keys("⌥Z", "Alt+Z"),
         in_editor("editor.save", "저장", CodeEvent::Save).words("save file").keys("⌘S", "Ctrl+S"),
+        in_editor("editor.toggleComment", "줄 주석 토글", CodeEvent::Edit(EditCommand::ToggleComment))
+            .words("comment toggle line 주석")
+            .keys("⌘/", "Ctrl+/"),
+        in_editor("editor.selectNextOccurrence", "같은 단어 다음 것 선택", CodeEvent::Edit(EditCommand::SelectNextOccurrence))
+            .words("select next occurrence word match 선택 단어")
+            .keys("⌘D", "Ctrl+D"),
+        in_editor("editor.moveLinesUp", "줄 위로 옮기기", CodeEvent::Edit(EditCommand::MoveLinesUp))
+            .words("move line up 줄 이동 위로")
+            .keys("⌥↑", "Alt+↑"),
+        in_editor("editor.moveLinesDown", "줄 아래로 옮기기", CodeEvent::Edit(EditCommand::MoveLinesDown))
+            .words("move line down 줄 이동 아래로")
+            .keys("⌥↓", "Alt+↓"),
+        in_editor("editor.copyLinesUp", "줄 위로 복사", CodeEvent::Edit(EditCommand::CopyLinesUp))
+            .words("copy duplicate line up 줄 복사 위로")
+            .keys("⇧⌥↑", "Shift+Alt+↑"),
+        in_editor("editor.copyLinesDown", "줄 아래로 복사", CodeEvent::Edit(EditCommand::CopyLinesDown))
+            .words("copy duplicate line down 줄 복사 아래로")
+            .keys("⇧⌥↓", "Shift+Alt+↓"),
         Command::new("window.close", "화면", "창 닫기", |_, _, cx| cx.dispatch_action(&Quit))
             .words("close window quit")
             .keys("", "Alt+F4")

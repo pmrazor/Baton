@@ -21,7 +21,6 @@ pub const MIN_SIZE: Size<Pixels> = size(px(860.), px(560.));
 /// How much of the title bar must be on a screen for the window to be reachable.
 const REACHABLE: Pixels = px(80.);
 
-#[derive(Default)]
 pub struct Saved {
     pub tabs: BTreeMap<String, Vec<String>>,
     pub last_shown: BTreeMap<String, String>,
@@ -35,10 +34,31 @@ pub struct Saved {
     pub last_side: SideView,
     /// `None`: the default width.
     pub side_width: Option<Pixels>,
+    /// The order of the side view icons in the left bar.
+    pub side_order: [SideView; 4],
     /// Whether the conversation is shown beside a document.
     pub chat_beside: bool,
     /// `None`: the default width.
     pub dock_width: Option<Pixels>,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Self {
+            tabs: BTreeMap::new(),
+            last_shown: BTreeMap::new(),
+            window: None,
+            panel_open: false,
+            panel_tab: PanelTab::default(),
+            panel_height: None,
+            side: None,
+            last_side: SideView::default(),
+            side_width: None,
+            side_order: SideView::ALL,
+            chat_beside: false,
+            dock_width: None,
+        }
+    }
 }
 
 impl Saved {
@@ -75,6 +95,7 @@ impl Saved {
             side: view("view"),
             last_side: view("last").or(view("view")).unwrap_or_default(),
             side_width: length(side("width")).map(|width| width.clamp(SIDE_MIN, SIDE_MAX)),
+            side_order: parse_side_order(side("order")),
             chat_beside: chat("beside").and_then(Value::as_bool).unwrap_or(false),
             dock_width: length(chat("width")).map(|width| width.clamp(DOCK_MIN, DOCK_MAX)),
         }
@@ -96,6 +117,9 @@ impl Saved {
         side.insert("last".into(), json!(self.last_side.id()));
         if let Some(width) = self.side_width {
             side.insert("width".into(), json!(f64::from(width).round()));
+        }
+        if self.side_order != SideView::ALL {
+            side.insert("order".into(), json!(self.side_order.map(SideView::id)));
         }
         out.insert("side".into(), Value::Object(side));
         let mut chat = Map::new();
@@ -119,6 +143,26 @@ impl Saved {
         }
         Value::Object(out)
     }
+}
+
+/// Parses `side.order`: ignores unknown or duplicate ids and appends missing views in default order.
+fn parse_side_order(value: Option<&Value>) -> [SideView; 4] {
+    let mut order = SideView::ALL;
+    let Some(items) = value.and_then(Value::as_array) else { return order };
+    let mut len = 0;
+    for view in items.iter().filter_map(Value::as_str).filter_map(SideView::from_id) {
+        if !order[..len].contains(&view) {
+            order[len] = view;
+            len += 1;
+        }
+    }
+    for view in SideView::ALL {
+        if !order[..len].contains(&view) {
+            order[len] = view;
+            len += 1;
+        }
+    }
+    order
 }
 
 fn parse_window(value: &Value) -> Option<WindowBounds> {
@@ -201,20 +245,46 @@ mod tests {
             side: None,
             last_side: SideView::Git,
             side_width: Some(px(300.)),
+            side_order: [SideView::Git, SideView::Files, SideView::History, SideView::Search],
             chat_beside: true,
             dock_width: Some(px(420.)),
         };
-        let read = Saved::parse(&saved.to_json());
+        let encoded = saved.to_json();
+        assert_eq!(encoded["side"]["order"], json!(["git", "files", "history", "search"]));
+        let read = Saved::parse(&encoded);
         assert_eq!((read.tabs, read.last_shown), (saved.tabs, saved.last_shown));
         assert_eq!(read.window, saved.window);
         assert_eq!((read.panel_open, read.panel_tab, read.panel_height), (true, PanelTab::Logs, Some(px(312.))));
-        assert_eq!((read.side, read.last_side, read.side_width), (None, SideView::Git, Some(px(300.))));
+        assert_eq!(
+            (read.side, read.last_side, read.side_width, read.side_order),
+            (None, SideView::Git, Some(px(300.)), saved.side_order)
+        );
         assert_eq!((read.chat_beside, read.dock_width), (true, Some(px(420.))));
         for view in SideView::ALL {
             let saved = Saved { side: Some(view), last_side: view, ..Saved::default() };
             let read = Saved::parse(&saved.to_json());
-            assert_eq!((read.side, read.last_side, read.side_width), (Some(view), view, None));
+            assert_eq!((read.side, read.last_side, read.side_width, read.side_order), (Some(view), view, None, SideView::ALL));
         }
+    }
+
+    #[test]
+    fn side_order_ignores_unknowns_duplicates_and_appends_missing_views() {
+        assert_eq!(parse_side_order(None), SideView::ALL);
+        for bad in [json!(null), json!("git"), json!(42), json!({}), json!([])] {
+            assert_eq!(parse_side_order(Some(&bad)), SideView::ALL, "{bad}");
+        }
+        assert_eq!(
+            parse_side_order(Some(&json!(["history", "git", "search", "files"]))),
+            [SideView::History, SideView::Git, SideView::Search, SideView::Files]
+        );
+        assert_eq!(
+            parse_side_order(Some(&json!(["git", "mail", 3, null, "git", "files"]))),
+            [SideView::Git, SideView::Files, SideView::Search, SideView::History]
+        );
+        assert_eq!(
+            parse_side_order(Some(&json!(["search", "files", "git"]))),
+            [SideView::Search, SideView::Files, SideView::Git, SideView::History]
+        );
     }
 
     #[test]

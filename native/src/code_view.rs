@@ -15,33 +15,96 @@ use baton_core::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Icon, Selectable as _, Sizable as _, WindowExt as _,
+    Icon, Selectable as _, Sizable as _, Theme, WindowExt as _,
     button::{Button, ButtonVariants as _},
     diff::{Diff, DiffFile, DiffMode, DiffState},
-    input::{Editor, EditorState, InputEvent, LineDecoration, LineDecorationProvider, Rope, RopeExt as _},
+    input::{
+        Editor, EditorState, InputEvent, LineDecoration, LineDecorationProvider, RangeDecoration,
+        RangeDecorationCollection, RangeDecorationStyle, Rope, RopeExt as _, TabSize,
+    },
 };
+#[cfg(target_os = "macos")]
+use gpui_component::input::Replace;
 use gpui_kit_assets::IconName;
 
 use crate::{
     code::{Code, CodeEvent, Doc, DocKind, Place, is_within},
+    code_brackets::{self, Pair},
     code_diff,
+    code_edit::{self, EditCommand, Selection},
+    code_indent,
     code_text::{self, Mark, MarkKind, blame_line, from_disk, language, marks_in, offset_of, to_disk},
+    code_words,
+    prefs::Prefs,
     shell_menu::{Trigger, icon_button},
     theme::{Tokens, text, tokens},
 };
+#[cfg(target_os = "macos")]
+use crate::shell_menu::ShowSearch;
 
 const KEY_CONTEXT: &str = "CodeView";
+const EDITOR_CONTEXT: &str = "CodeView > Input && !SearchPanel";
 const COMPARE_DELAY: Duration = Duration::from_millis(150);
 const MARKS_DELAY: Duration = Duration::from_millis(300);
+const WORDS_DELAY: Duration = Duration::from_millis(150);
+const WRAP_PREF: &str = "codeWrap";
+/// Files larger than this skip bracket pair highlighting.
+const MAX_BRACKET_BYTES: usize = 2 * 1024 * 1024;
 /// How long a reload may look for where the cursor's text went.
 const FOLLOW_TIME: Duration = Duration::from_millis(100);
 
-actions!(baton_code_view, [Save]);
+actions!(
+    baton_code_view,
+    [Save, ToggleComment, SelectNextOccurrence, MoveLinesUp, MoveLinesDown, CopyLinesUp, CopyLinesDown, ToggleWrap]
+);
 
 /// Registers the editor's shortcuts. Must come after the app's own bindings.
 pub fn bind_keys(cx: &mut App) {
-    let save = if cfg!(target_os = "macos") { "cmd-s" } else { "ctrl-s" };
-    cx.bind_keys([KeyBinding::new(save, Save, Some(KEY_CONTEXT))]);
+    let (save, comment, next) = if cfg!(target_os = "macos") {
+        ("cmd-s", "cmd-/", "cmd-d")
+    } else {
+        ("ctrl-s", "ctrl-/", "ctrl-d")
+    };
+    cx.bind_keys([
+        KeyBinding::new(save, Save, Some(KEY_CONTEXT)),
+        KeyBinding::new(comment, ToggleComment, Some(EDITOR_CONTEXT)),
+        KeyBinding::new(next, SelectNextOccurrence, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("alt-up", MoveLinesUp, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("alt-down", MoveLinesDown, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("shift-alt-up", CopyLinesUp, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("shift-alt-down", CopyLinesDown, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("alt-z", ToggleWrap, Some(KEY_CONTEXT)),
+    ]);
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        // gpui-base binds cmd-shift-f to Replace in Input; let ⇧⌘F open workspace search instead.
+        KeyBinding::new("cmd-shift-f", ShowSearch, Some("CodeView > Input")),
+        KeyBinding::new("cmd-alt-f", Replace, Some("CodeView > Input")),
+    ]);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WrapPrefs {
+    markdown: bool,
+    code: bool,
+}
+
+impl WrapPrefs {
+    fn read(cx: &App) -> Self {
+        let value = Prefs::get(WRAP_PREF, cx);
+        Self {
+            markdown: value.get("markdown").and_then(serde_json::Value::as_bool).unwrap_or(true),
+            code: value.get("code").and_then(serde_json::Value::as_bool).unwrap_or(false),
+        }
+    }
+
+    fn for_path(self, path: &str) -> bool {
+        if language(path) == "markdown" { self.markdown } else { self.code }
+    }
+
+    fn save(self, cx: &mut App) {
+        Prefs::set(WRAP_PREF, serde_json::json!({ "markdown": self.markdown, "code": self.code }), cx);
+    }
 }
 
 /// Why the file on disk and the text need the user's decision.
@@ -85,9 +148,24 @@ struct Buffer {
     reveal: u8,
     /// The cursor's line, from 0.
     line: usize,
+    /// Selections last set by a whole-word `SelectNextOccurrence` sequence; cleared on any other change.
+    select_next_whole_word: Option<Vec<Selection>>,
     /// The text in Git's index, which the marks compare with.
     base: Option<Arc<str>>,
     marks: Marks,
+    /// Matched bracket pairs for `brackets_edits`, sorted by opening offset.
+    brackets: Vec<Pair>,
+    brackets_edits: Option<u64>,
+    bracket_shown: Option<Pair>,
+    bracket_color: Option<Rgba>,
+    bracket_marks: Option<RangeDecorationCollection>,
+    soft_wrap: bool,
+    /// Same-word / same-selection highlights.
+    word_target: Option<code_words::Target>,
+    word_edits: Option<u64>,
+    word_ranges: Vec<Range<usize>>,
+    word_color: Option<Rgba>,
+    word_marks: Option<RangeDecorationCollection>,
     /// The answer of `git blame`, or why there is none.
     blame: Option<Result<Vec<BlameHunk>, String>>,
     /// `base` and `blame` have to be read again when the file is shown.
@@ -96,6 +174,8 @@ struct Buffer {
     read_task: Task<()>,
     compare_task: Task<()>,
     marks_task: Task<()>,
+    brackets_task: Task<()>,
+    words_task: Task<()>,
     base_task: Task<()>,
     blame_task: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -124,13 +204,27 @@ impl Buffer {
             goto: None,
             reveal: 0,
             line: 0,
+            select_next_whole_word: None,
             base: None,
             marks: Marks::default(),
+            brackets: Vec::new(),
+            brackets_edits: None,
+            bracket_shown: None,
+            bracket_color: None,
+            bracket_marks: None,
+            soft_wrap: false,
+            word_target: None,
+            word_edits: None,
+            word_ranges: Vec::new(),
+            word_color: None,
+            word_marks: None,
             blame: None,
             git_stale: true,
             read_task: Task::ready(()),
             compare_task: Task::ready(()),
             marks_task: Task::ready(()),
+            brackets_task: Task::ready(()),
+            words_task: Task::ready(()),
             base_task: Task::ready(()),
             blame_task: Task::ready(()),
             _subscriptions: Vec::new(),
@@ -197,6 +291,47 @@ fn reload(
     }
     editor.set_scroll_offset(scroll, cx);
     scroll
+}
+
+/// Builds the fill and two bracket frames for a matched pair.
+fn bracket_decorations(pair: Pair, accent: Rgba) -> Vec<RangeDecoration> {
+    let accent = Hsla::from(accent);
+    let fill = accent.opacity(0.05);
+    let frame = accent.opacity(0.55);
+    vec![
+        RangeDecoration::new(pair.open..pair.close + 1).with_style(RangeDecorationStyle::Fill).with_color(fill),
+        RangeDecoration::new(pair.open..pair.open + 1).with_style(RangeDecorationStyle::Frame).with_color(frame),
+        RangeDecoration::new(pair.close..pair.close + 1).with_style(RangeDecorationStyle::Frame).with_color(frame),
+    ]
+}
+
+/// Builds neutral fills for matching word/selection occurrences.
+fn word_decorations(ranges: &[Range<usize>], text: Rgba) -> Vec<RangeDecoration> {
+    let fill = Hsla::from(text).opacity(0.10);
+    ranges
+        .iter()
+        .cloned()
+        .map(|range| RangeDecoration::new(range).with_style(RangeDecorationStyle::Fill).with_color(fill))
+        .collect()
+}
+
+fn word_target(editor: &EditorState) -> Option<code_words::Target> {
+    let text = editor.text();
+    if text.len() > code_words::MAX_BYTES {
+        return None;
+    }
+    let selections = editor.selections();
+    if selections.len() != 1 {
+        return None;
+    }
+    let range = selections[0].0.clone();
+    let start = text.offset_to_point(range.start);
+    if !range.is_empty() && text.offset_to_point(range.end).row != start.row {
+        return None;
+    }
+    let line_start = text.line_start_offset(start.row);
+    let line = text.slice_line(start.row).to_string();
+    code_words::target_on_line(&line, line_start, range)
 }
 
 /// Compares without copying the text.
@@ -275,6 +410,14 @@ impl CodeView {
         let subscriptions = vec![
             cx.observe_in(&code, window, |this, _, window, cx| this.sync(window, cx)),
             cx.subscribe_in(&code, window, |this, _, event, window, cx| this.on_code(event, window, cx)),
+            cx.observe_global::<Theme>(|this, cx| {
+                let ids: Vec<u64> = this.buffers.iter().map(|buffer| buffer.id).collect();
+                for id in ids {
+                    this.sync_brackets(id, false, cx);
+                    this.recolor_words(id, cx);
+                }
+            }),
+            cx.observe_global_in::<Prefs>(window, |this, window, cx| this.sync_wrap(window, cx)),
         ];
         let mut this = Self {
             code,
@@ -391,25 +534,46 @@ impl CodeView {
             CodeEvent::Moved { folder, from, to } => self.follow(folder, from, to, window, cx),
             CodeEvent::Save => self.save_shown(&Save, window, cx),
             CodeEvent::ToggleBlame => self.toggle_blame(window, cx),
-            CodeEvent::RevealInTree { .. } | CodeEvent::Problem(_) => {}
+            CodeEvent::Edit(command) => self.run_edit(*command, window, cx),
+            CodeEvent::ToggleWrap => self.toggle_wrap(window, cx),
+            CodeEvent::RevealInTree { .. } | CodeEvent::Saved { .. } | CodeEvent::Problem(_) => {}
         }
     }
 
     fn follow(&mut self, folder: &str, from: &str, to: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let mut unread = Vec::new();
+        let wrap = WrapPrefs::read(cx);
+        let (mut unread, mut rebracket) = (Vec::new(), Vec::new());
         for buffer in self.buffers.iter_mut().filter(|b| b.folder == folder && is_within(&b.path, from)) {
             let path = format!("{to}{}", &buffer.path[from.len()..]);
             let old = std::mem::replace(&mut buffer.path, path);
             buffer.git_stale = true;
+            let lang_changed = language(&old) != language(&buffer.path);
+            let default_changed = code_indent::default_for(&old) != code_indent::default_for(&buffer.path);
             match &buffer.editor {
-                Some(editor) if language(&old) != language(&buffer.path) => {
-                    editor.update(cx, |editor, cx| editor.set_highlighter(language(&buffer.path), cx));
+                Some(editor) => {
+                    if lang_changed {
+                        let next_wrap = wrap.for_path(&buffer.path);
+                        buffer.soft_wrap = next_wrap;
+                        editor.update(cx, |editor, cx| {
+                            editor.set_highlighter(language(&buffer.path), cx);
+                            editor.set_soft_wrap(next_wrap, window, cx);
+                        });
+                        buffer.brackets_edits = None;
+                        rebracket.push(buffer.id);
+                    }
+                    if lang_changed || default_changed {
+                        let text = editor.read(cx).text().to_string();
+                        let indent = code_indent::detect(&text, &buffer.path);
+                        editor.update(cx, |editor, cx| {
+                            editor.set_tab_size(TabSize { tab_size: indent.size, hard_tabs: indent.hard_tabs }, cx);
+                        });
+                    }
                 }
-                Some(_) => {}
                 None => unread.push(buffer.id),
             }
         }
         unread.into_iter().for_each(|id| self.read(id, false, window, cx));
+        rebracket.into_iter().for_each(|id| self.compute_brackets(id, cx));
         cx.notify();
     }
 
@@ -455,6 +619,7 @@ impl CodeView {
         };
         let (text, crlf) = from_disk(content.text);
         let retry = retry && text == buffer.saved && crlf == buffer.crlf;
+        let created = buffer.editor.is_none();
         if let Some(editor) = buffer.editor.clone() {
             let known = text == buffer.saved && crlf == buffer.crlf;
             if unsaved && !replace && !known && !same(editor.read(cx).text(), &text) {
@@ -464,6 +629,12 @@ impl CodeView {
             if (!unsaved || replace) && !same(editor.read(cx).text(), &text) {
                 let scroll = buffer.scroll;
                 buffer.scroll = Some(editor.update(cx, |editor, cx| reload(editor, &text, scroll, window, cx)));
+                if code_indent::detect_from_text(&buffer.saved).is_none() {
+                    let indent = code_indent::detect(&text, &buffer.path);
+                    editor.update(cx, |editor, cx| {
+                        editor.set_tab_size(TabSize { tab_size: indent.size, hard_tabs: indent.hard_tabs }, cx);
+                    });
+                }
                 // The change event marks the buffer as edited. This runs right after it.
                 cx.defer_in(window, move |this, _, cx| {
                     this.compare(id, cx);
@@ -471,11 +642,24 @@ impl CodeView {
             }
         } else {
             let language = language(&buffer.path);
+            let wrap = WrapPrefs::read(cx).for_path(&buffer.path);
+            let indent = code_indent::detect(&text, &buffer.path);
             let editor = cx.new(|cx| {
-                EditorState::new(window, cx).language(language).soft_wrap(false).default_value(text.clone())
+                let mut state = EditorState::new(window, cx).language(language).soft_wrap(wrap).default_value(text.clone());
+                state.set_tab_size(TabSize { tab_size: indent.size, hard_tabs: indent.hard_tabs }, cx);
+                state
             });
+            buffer.soft_wrap = wrap;
             let marks = Rc::new(buffer.marks.clone());
-            editor.update(cx, |editor, cx| editor.create_line_decorations_collection(marks, cx));
+            let (bracket_marks, word_marks) = editor.update(cx, |editor, cx| {
+                editor.create_line_decorations_collection(marks, cx);
+                (
+                    editor.create_range_decorations_collection(Vec::new(), cx),
+                    editor.create_range_decorations_collection(Vec::new(), cx),
+                )
+            });
+            buffer.bracket_marks = Some(bracket_marks);
+            buffer.word_marks = Some(word_marks);
             buffer._subscriptions = vec![
                 cx.subscribe_in(&editor, window, move |this, _, event: &InputEvent, _, cx| {
                     if let InputEvent::Change = event {
@@ -485,12 +669,19 @@ impl CodeView {
                 cx.observe(&editor, move |this, editor, cx| {
                     let line = editor.read(cx).cursor_position().line as usize;
                     let blame = this.blame;
-                    if let Some(buffer) = this.buffer(id).filter(|buffer| buffer.line != line) {
-                        buffer.line = line;
-                        if blame {
-                            cx.notify();
+                    if let Some(buffer) = this.buffer(id) {
+                        if buffer.select_next_whole_word.as_ref().is_some_and(|saved| *saved != editor.read(cx).selections()) {
+                            buffer.select_next_whole_word = None;
+                        }
+                        if buffer.line != line {
+                            buffer.line = line;
+                            if blame {
+                                cx.notify();
+                            }
                         }
                     }
+                    this.sync_brackets(id, false, cx);
+                    this.sync_words(id, cx);
                 }),
             ];
             buffer.editor = Some(editor);
@@ -502,8 +693,14 @@ impl CodeView {
         buffer.mtime = content.mtime;
         buffer.bar = None;
         buffer.git_stale = true;
+        if created {
+            self.compute_brackets(id, cx);
+        }
         self.compare(id, cx);
         self.go(id, cx);
+        if created {
+            self.sync_words(id, cx);
+        }
         self.refresh_front(window, cx);
         if retry {
             self.save(id, false, window, cx);
@@ -592,6 +789,7 @@ impl CodeView {
     fn on_edit(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(buffer) = self.buffer(id) else { return };
         buffer.edits += 1;
+        buffer.select_next_whole_word = None;
         // Only a text of the same length can be the saved one, which is worth a comparison after a pause.
         let len = buffer.editor.as_ref().map_or(0, |editor| editor.read(cx).text().len());
         buffer.compare_task = if len == buffer.saved.len() {
@@ -604,6 +802,8 @@ impl CodeView {
         };
         self.set_dirty(id, true, cx);
         self.compute_marks(id, MARKS_DELAY, cx);
+        self.compute_brackets(id, cx);
+        self.sync_words(id, cx);
     }
 
     /// Finds out whether there are unsaved changes.
@@ -625,6 +825,58 @@ impl CodeView {
         if let Some(at) = self.front_buffer(cx) {
             self.save(self.buffers[at].id, false, window, cx);
         }
+    }
+
+    fn run_edit(&mut self, command: EditCommand, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.front_buffer(cx) else { return };
+        let (id, path, editor, whole_word) = {
+            let buffer = &self.buffers[at];
+            let Some(editor) = buffer.editor.clone() else { return };
+            (buffer.id, buffer.path.clone(), editor, buffer.select_next_whole_word.clone())
+        };
+        if editor.read(cx).is_composing() {
+            return;
+        }
+        if command == EditCommand::SelectNextOccurrence {
+            let (text, selections) = {
+                let editor = editor.read(cx);
+                (editor.text().to_string(), editor.selections())
+            };
+            let whole_word = whole_word.as_ref() == Some(&selections);
+            let Some((next, next_whole_word)) = code_edit::select_next_occurrence(&text, &selections, whole_word) else {
+                return;
+            };
+            editor.update(cx, |editor, cx| editor.set_selections(next, cx));
+            let applied = editor.read(cx).selections();
+            if let Some(buffer) = self.buffer(id) {
+                buffer.select_next_whole_word = next_whole_word.then_some(applied);
+            }
+            return;
+        }
+        if !editor.read(cx).is_editable() {
+            return;
+        }
+        let (text, selections) = {
+            let editor = editor.read(cx);
+            (editor.text().to_string(), editor.selections())
+        };
+        let edit = match command {
+            EditCommand::ToggleComment => code_edit::toggle_comment(&text, &selections, language(&path), &path),
+            EditCommand::MoveLinesUp => code_edit::move_lines(&text, &selections, true),
+            EditCommand::MoveLinesDown => code_edit::move_lines(&text, &selections, false),
+            EditCommand::CopyLinesUp => code_edit::copy_lines(&text, &selections, false),
+            EditCommand::CopyLinesDown => code_edit::copy_lines(&text, &selections, true),
+            EditCommand::SelectNextOccurrence => unreachable!(),
+        };
+        let Some(edit) = edit else { return };
+        editor.update(cx, |editor, cx| {
+            // Break prior typing coalescing while keeping the pre-edit active selection for undo.
+            editor.set_selections(selections, cx);
+            let rope = editor.text();
+            let range = rope.offset_to_offset_utf16(edit.range.start)..rope.offset_to_offset_utf16(edit.range.end);
+            editor.replace_text_in_range(Some(range), &edit.text, window, cx);
+            editor.set_selections(edit.selections, cx);
+        });
     }
 
     /// `overwrite`: whatever is on disk now.
@@ -653,13 +905,23 @@ impl CodeView {
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
                     Ok(mtime) => {
-                        if let Some(buffer) = this.buffer(id) {
-                            buffer.saved = text;
+                        let saved = this.buffer(id).map(|buffer| {
+                            let old = std::mem::replace(&mut buffer.saved, text);
                             buffer.crlf = crlf;
                             buffer.was_crlf &= !crlf;
                             buffer.mtime = mtime;
                             buffer.bar = None;
                             buffer.saving = false;
+                            (buffer.path.clone(), old, buffer.saved.clone())
+                        });
+                        if let Some((path, old, new)) = saved {
+                            let (code, folder) = (this.code.clone(), folder.clone());
+                            cx.spawn(async move |_, cx| {
+                                let (added, removed) =
+                                    cx.background_spawn(async move { crate::code_diff::line_counts(&old, &new) }).await;
+                                code.update(cx, |code, cx| code.saved(&folder, &path, added, removed, cx));
+                            })
+                            .detach();
                         }
                         this.compare(id, cx);
                         this.finish_save(id, window, cx);
@@ -809,6 +1071,162 @@ impl CodeView {
         });
     }
 
+    fn compute_brackets(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffer(id) else { return };
+        let Some(editor) = &buffer.editor else { return };
+        let text = editor.read(cx).text().clone();
+        let edits = buffer.edits;
+        if text.len() > MAX_BRACKET_BYTES {
+            buffer.brackets_task = Task::ready(());
+            buffer.brackets.clear();
+            buffer.brackets_edits = Some(edits);
+            self.sync_brackets(id, true, cx);
+            return;
+        }
+        let lang = language(&buffer.path);
+        buffer.brackets_task = cx.spawn(async move |this, cx| {
+            let pairs = cx.background_spawn(async move { code_brackets::pairs(&text.to_string(), lang) }).await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(buffer) = this.buffer(id).filter(|buffer| buffer.edits == edits) else { return };
+                buffer.brackets = pairs;
+                buffer.brackets_edits = Some(edits);
+                this.sync_brackets(id, true, cx);
+            });
+        });
+    }
+
+    fn sync_brackets(&mut self, id: u64, force: bool, cx: &mut Context<Self>) {
+        let accent = tokens(cx).accent;
+        let Some(buffer) = self.buffer(id) else { return };
+        if buffer.brackets_edits != Some(buffer.edits) {
+            return;
+        }
+        let (Some(editor), Some(marks)) = (&buffer.editor, &buffer.bracket_marks) else { return };
+        let pair = {
+            let editor = editor.read(cx);
+            editor
+                .selected_range()
+                .is_empty()
+                .then(|| code_brackets::around(&buffer.brackets, editor.cursor()))
+                .flatten()
+        };
+        let color = pair.map(|_| accent);
+        if force && pair.is_none() && buffer.bracket_shown.is_none() {
+            return;
+        }
+        if !force && buffer.bracket_shown == pair && buffer.bracket_color == color {
+            return;
+        }
+        buffer.bracket_shown = pair;
+        buffer.bracket_color = color;
+        let marks = marks.clone();
+        let decorations = pair.map_or_else(Vec::new, |pair| bracket_decorations(pair, accent));
+        marks.set(decorations, cx);
+    }
+
+    fn sync_words(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffer(id) else { return };
+        let Some(editor) = &buffer.editor else { return };
+        let target = word_target(editor.read(cx));
+        let edits = buffer.edits;
+        if buffer.word_target == target && buffer.word_edits == Some(edits) {
+            return;
+        }
+        buffer.word_target = target.clone();
+        buffer.word_edits = Some(edits);
+        if !buffer.word_ranges.is_empty() {
+            buffer.word_ranges.clear();
+            buffer.word_color = None;
+            if let Some(marks) = buffer.word_marks.clone() {
+                marks.set(Vec::new(), cx);
+            }
+        }
+        let Some(target) = target else {
+            buffer.words_task = Task::ready(());
+            return;
+        };
+        let text = editor.read(cx).text().clone();
+        buffer.words_task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(WORDS_DELAY).await;
+            let search = target.clone();
+            let ranges = cx
+                .background_spawn(async move { code_words::find(&text.to_string(), &search, code_words::MAX_MATCHES) })
+                .await;
+            let _ = this.update(cx, |this, cx| this.apply_words(id, edits, &target, ranges, cx));
+        });
+    }
+
+    fn apply_words(
+        &mut self,
+        id: u64,
+        edits: u64,
+        target: &code_words::Target,
+        ranges: Vec<Range<usize>>,
+        cx: &mut Context<Self>,
+    ) {
+        let color = tokens(cx).text;
+        let Some(buffer) =
+            self.buffer(id).filter(|buffer| buffer.edits == edits && buffer.word_target.as_ref() == Some(target))
+        else {
+            return;
+        };
+        if buffer.word_ranges == ranges && (ranges.is_empty() || buffer.word_color == Some(color)) {
+            return;
+        }
+        buffer.word_ranges = ranges;
+        buffer.word_color = (!buffer.word_ranges.is_empty()).then_some(color);
+        if let Some(marks) = buffer.word_marks.clone() {
+            marks.set(word_decorations(&buffer.word_ranges, color), cx);
+        }
+    }
+
+    fn recolor_words(&mut self, id: u64, cx: &mut Context<Self>) {
+        let color = tokens(cx).text;
+        let Some(buffer) = self.buffer(id) else { return };
+        if buffer.word_ranges.is_empty() || buffer.word_color == Some(color) {
+            return;
+        }
+        buffer.word_color = Some(color);
+        if let Some(marks) = buffer.word_marks.clone() {
+            marks.set(word_decorations(&buffer.word_ranges, color), cx);
+        }
+    }
+
+    fn toggle_wrap_shown(&mut self, _: &ToggleWrap, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_wrap(window, cx);
+    }
+
+    fn toggle_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.front_buffer(cx) else { return };
+        let markdown = language(&self.buffers[at].path) == "markdown";
+        let mut prefs = WrapPrefs::read(cx);
+        if markdown {
+            prefs.markdown = !prefs.markdown;
+        } else {
+            prefs.code = !prefs.code;
+        }
+        prefs.save(cx);
+        self.sync_wrap(window, cx);
+    }
+
+    fn sync_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prefs = WrapPrefs::read(cx);
+        let mut changed = false;
+        for buffer in &mut self.buffers {
+            let wrap = prefs.for_path(&buffer.path);
+            if buffer.soft_wrap != wrap {
+                buffer.soft_wrap = wrap;
+                if let Some(editor) = &buffer.editor {
+                    editor.update(cx, |editor, cx| editor.set_soft_wrap(wrap, window, cx));
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     fn read_blame(&mut self, id: u64, cx: &mut Context<Self>) {
         let work = self.code.read(cx).work.clone();
         let Some(buffer) = self.buffer(id) else { return };
@@ -948,11 +1366,15 @@ impl CodeView {
             })
         };
         let buttons = if doc.is_file() {
+            let wrap = WrapPrefs::read(cx).for_path(&doc.path);
             vec![
                 button("code-compare", IconName::FileDiff, "변경 비교", cx).on_click(open(Doc::diff(&*doc.path, false))),
                 button("code-blame", IconName::User, "작성자 보기", cx)
                     .selected(self.blame)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_blame(window, cx))),
+                button("code-wrap", IconName::TextWrap, "자동 줄바꿈", cx)
+                    .selected(wrap)
+                    .on_click(cx.listener(|this, _, window, cx| this.toggle_wrap(window, cx))),
             ]
         } else {
             let (icon, label) =
@@ -1052,7 +1474,18 @@ impl Render for CodeView {
             .bg(t.bg)
             .text_color(t.text)
             .key_context(KEY_CONTEXT)
-            .on_action(cx.listener(Self::save_shown));
+            .on_action(cx.listener(Self::save_shown))
+            .on_action(cx.listener(|this, _: &ToggleComment, window, cx| this.run_edit(EditCommand::ToggleComment, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &SelectNextOccurrence, window, cx| {
+                    this.run_edit(EditCommand::SelectNextOccurrence, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &MoveLinesUp, window, cx| this.run_edit(EditCommand::MoveLinesUp, window, cx)))
+            .on_action(cx.listener(|this, _: &MoveLinesDown, window, cx| this.run_edit(EditCommand::MoveLinesDown, window, cx)))
+            .on_action(cx.listener(|this, _: &CopyLinesUp, window, cx| this.run_edit(EditCommand::CopyLinesUp, window, cx)))
+            .on_action(cx.listener(|this, _: &CopyLinesDown, window, cx| this.run_edit(EditCommand::CopyLinesDown, window, cx)))
+            .on_action(cx.listener(Self::toggle_wrap_shown));
         let Some((_, doc)) = self.front(cx) else { return root };
         let message = |text: String| {
             let text = div().max_w_full().px(px(24.)).text_size(crate::theme::text(13.)).text_color(t.muted).child(text);
@@ -1177,6 +1610,30 @@ mod tests {
 
         fn marks(&mut self) -> Vec<Mark> {
             self.view.read_with(self.cx, |view, cx| view.buffers[view.front_buffer(cx).unwrap()].marks.0.borrow().clone())
+        }
+
+        fn bracket_ranges(&mut self) -> Vec<Range<usize>> {
+            self.view.read_with(self.cx, |view, cx| {
+                view.buffers[view.front_buffer(cx).unwrap()]
+                    .bracket_marks
+                    .as_ref()
+                    .map_or_else(Vec::new, |marks| marks.get_ranges(cx))
+            })
+        }
+
+        fn word_ranges(&mut self) -> Vec<Range<usize>> {
+            self.view.read_with(self.cx, |view, cx| {
+                view.buffers[view.front_buffer(cx).unwrap()]
+                    .word_marks
+                    .as_ref()
+                    .map_or_else(Vec::new, |marks| marks.get_ranges(cx))
+            })
+        }
+
+        fn soft_wrap(&mut self, path: &str) -> bool {
+            self.view.read_with(self.cx, |view, _| {
+                view.buffers.iter().find(|buffer| buffer.path == path).unwrap().soft_wrap
+            })
         }
     }
 
@@ -1552,5 +2009,426 @@ mod tests {
         assert_eq!(w.text(), "one");
         w.cx.simulate_input("x");
         assert_eq!(w.text(), "xone", "got the keyboard when the text came");
+    }
+
+    #[gpui::test]
+    fn highlights_the_bracket_pair_around_the_cursor(cx: &mut TestAppContext) {
+        let code = "fn f(a: [i32; 2]) { let s = \"(\"; a[0] }\n";
+        let folder = TempFolder::new("edit-brackets", &[("a.rs", code)]);
+        let mut w = mount(&folder, cx);
+        let expect = |open: usize, close: usize| vec![open..close + 1, open..open + 1, close..close + 1];
+
+        // Cursor inside the outer `{ ... }` block (on `let`).
+        let brace_open = code.find('{').unwrap();
+        let brace_close = code.rfind('}').unwrap();
+        let inner_open = code.find("[0]").unwrap();
+        let inner_close = inner_open + 2;
+        w.open(Doc::file("a.rs"), Some(Place { line: 1, column: 22 }));
+        assert_eq!(w.bracket_ranges(), expect(brace_open, brace_close));
+        assert!(!w.dirty());
+
+        // Moving the cursor into `a[0]` switches to `[0]`, still clean and without touching undo.
+        let editor = w.editor();
+        editor.update(w.cx, |editor, cx| editor.set_selected_range(inner_open + 1..inner_open + 1, cx));
+        w.cx.run_until_parked();
+        assert_eq!(w.bracket_ranges(), expect(inner_open, inner_close));
+        assert!(!w.dirty());
+
+        // Non-empty selection clears bracket marks.
+        editor.update(w.cx, |editor, cx| editor.set_selected_range(inner_open..inner_close, cx));
+        w.cx.run_until_parked();
+        assert_eq!(w.bracket_ranges(), Vec::<Range<usize>>::new());
+
+        // Collapsing selection back inside `a[0]` restores marks; moving outside clears them.
+        editor.update(w.cx, |editor, cx| editor.set_selected_range(inner_open + 1..inner_open + 1, cx));
+        w.cx.run_until_parked();
+        assert_eq!(w.bracket_ranges(), expect(inner_open, inner_close));
+        editor.update(w.cx, |editor, cx| editor.set_selected_range(0..0, cx));
+        w.cx.run_until_parked();
+        assert_eq!(w.bracket_ranges(), Vec::<Range<usize>>::new());
+        assert!(!w.dirty());
+
+        // Editing updates bracket offsets after recomputation.
+        editor.update(w.cx, |editor, cx| editor.set_selected_range(inner_open + 1..inner_open + 1, cx));
+        w.cx.run_until_parked();
+        w.cx.simulate_input("12");
+        w.cx.run_until_parked();
+        assert_eq!(w.bracket_ranges(), expect(inner_open, inner_close + 2));
+
+        // Reloading from disk updates bracket pairs without dirtying the buffer.
+        w.save();
+        let reloaded = "fn g() { (1) }\n";
+        folder.write("a.rs", reloaded);
+        w.disk_changed(&folder);
+        let p_open = reloaded.find("(1)").unwrap();
+        editor.update(w.cx, |editor, cx| editor.set_selected_range(p_open + 1..p_open + 1, cx));
+        w.cx.run_until_parked();
+        assert_eq!(w.bracket_ranges(), expect(p_open, p_open + 2));
+        assert!(!w.dirty());
+    }
+
+    #[gpui::test]
+    fn skips_bracket_marks_for_files_over_two_megabytes(cx: &mut TestAppContext) {
+        let mut huge = String::with_capacity(MAX_BRACKET_BYTES + 16);
+        huge.push('(');
+        huge.push_str(&"a".repeat(MAX_BRACKET_BYTES));
+        huge.push(')');
+        let folder = TempFolder::new("edit-brackets-huge", &[("big.rs", &huge)]);
+        let mut w = mount(&folder, cx);
+        w.open(Doc::file("big.rs"), Some(Place { line: 1, column: 2 }));
+        assert_eq!(w.bracket_ranges(), Vec::<Range<usize>>::new());
+        assert!(!w.dirty());
+    }
+
+    #[gpui::test]
+    fn toggle_comment_shortcut_undoes_in_one_step_and_skips_ime(cx: &mut TestAppContext) {
+        let key = if cfg!(target_os = "macos") { "cmd-/" } else { "ctrl-/" };
+        let folder = TempFolder::new("edit-comment", &[("a.rs", "  one\n  two\n")]);
+        let mut w = mount(&folder, cx);
+        w.open(Doc::file("a.rs"), Some(Place { line: 1, column: 3 }));
+        w.cx.simulate_keystrokes("shift-down");
+        w.cx.simulate_keystrokes(key);
+        w.cx.run_until_parked();
+        assert_eq!(w.text(), "  // one\n  // two\n");
+
+        // Second press uncomments; one undo re-applies comments, another restores original.
+        w.cx.simulate_keystrokes(key);
+        w.cx.run_until_parked();
+        assert_eq!(w.text(), "  one\n  two\n");
+        w.undo();
+        assert_eq!(w.text(), "  // one\n  // two\n");
+        w.undo();
+        assert_eq!((w.text().as_str(), w.dirty()), ("  one\n  two\n", false));
+
+        // Typing right before toggle comment stays a separate undo step.
+        w.open(Doc::file("a.rs"), Some(Place { line: 1, column: 6 }));
+        w.cx.simulate_input("!");
+        w.cx.simulate_keystrokes(key);
+        w.cx.run_until_parked();
+        assert_eq!(w.text(), "  // one!\n  two\n");
+        w.undo();
+        assert_eq!(w.text(), "  one!\n  two\n");
+        w.undo();
+        assert_eq!(w.text(), "  one\n  two\n");
+
+        // IME composition blocks editing commands.
+        let editor = w.editor();
+        editor.update_in(w.cx, |editor, window, cx| {
+            editor.replace_and_mark_text_in_range(None, "ㅎ", None, window, cx);
+        });
+        let during_ime = w.text();
+        w.cx.simulate_keystrokes(key);
+        w.cx.run_until_parked();
+        assert_eq!(w.text(), during_ime);
+    }
+
+    #[gpui::test]
+    fn select_next_occurrence_shortcut_respects_whole_word_and_scrolls(cx: &mut TestAppContext) {
+        let key = if cfg!(target_os = "macos") { "cmd-d" } else { "ctrl-d" };
+        let mut long = String::from("foo foobar\n");
+        for n in 2..=300 {
+            long.push_str(&format!("line {n}\n"));
+        }
+        long.push_str("foo\n");
+        let folder = TempFolder::new("edit-select-next", &[("a.rs", &long)]);
+        let mut w = mount(&folder, cx);
+        w.open(Doc::file("a.rs"), Some(Place { line: 1, column: 2 }));
+
+        // First press selects word under cursor (`foo`), setting whole-word mode.
+        w.cx.simulate_keystrokes(key);
+        w.cx.run_until_parked();
+        let editor = w.editor();
+        assert_eq!(editor.read_with(w.cx, |editor, _| editor.selections()), vec![(0..3, false)]);
+
+        // Second press skips `foobar` and selects the `foo` on line 301, scrolling it into view.
+        w.cx.simulate_keystrokes(key);
+        w.cx.run_until_parked();
+        let last_foo = long.rfind("foo").unwrap();
+        let (sels, rows) = editor.read_with(w.cx, |editor, _| (editor.selections(), editor.visible_row_range().unwrap()));
+        assert_eq!(sels, vec![(last_foo..last_foo + 3, false), (0..3, false)]);
+        assert!(rows.contains(&300), "line 301 not visible in {rows:?}");
+
+        // Moving the cursor resets whole-word mode so manual selection matches inside `foobar`.
+        editor.update(w.cx, |editor, cx| editor.set_selected_range(0..3, cx));
+        w.cx.run_until_parked();
+        w.cx.simulate_keystrokes(key);
+        w.cx.run_until_parked();
+        assert_eq!(editor.read_with(w.cx, |editor, _| editor.selections()), vec![(4..7, false), (0..3, false)]);
+    }
+
+    #[gpui::test]
+    fn move_and_copy_lines_shortcuts_win_over_library_and_undo_in_one_step(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("edit-lines", &[("a.rs", "one\ntwo\nthree")]);
+        let mut w = mount(&folder, cx);
+        w.open(Doc::file("a.rs"), Some(Place { line: 2, column: 2 }));
+
+        // Move line down swaps with last line without creating a trailing newline.
+        w.cx.simulate_keystrokes("alt-down");
+        w.cx.run_until_parked();
+        assert_eq!((w.text().as_str(), w.place()), ("one\nthree\ntwo", Place { line: 3, column: 2 }));
+        w.undo();
+        assert_eq!((w.text().as_str(), w.place(), w.dirty()), ("one\ntwo\nthree", Place { line: 2, column: 2 }, false));
+
+        // Move line up.
+        w.cx.simulate_keystrokes("alt-up");
+        w.cx.run_until_parked();
+        assert_eq!((w.text().as_str(), w.place()), ("two\none\nthree", Place { line: 1, column: 2 }));
+        w.undo();
+        assert_eq!(w.text(), "one\ntwo\nthree");
+
+        // Shift+Alt+Down copies line rather than adding a cursor, placing selection on the lower copy.
+        w.cx.simulate_keystrokes("shift-alt-down");
+        w.cx.run_until_parked();
+        let editor = w.editor();
+        assert_eq!(w.text(), "one\ntwo\ntwo\nthree");
+        assert_eq!(editor.read_with(w.cx, |editor, _| editor.selections().len()), 1);
+        assert_eq!(w.place(), Place { line: 3, column: 2 });
+        w.undo();
+        assert_eq!((w.text().as_str(), w.place(), w.dirty()), ("one\ntwo\nthree", Place { line: 2, column: 2 }, false));
+
+        // Shift+Alt+Up copies line and keeps selection on the upper copy.
+        w.cx.simulate_keystrokes("shift-alt-up");
+        w.cx.run_until_parked();
+        assert_eq!(w.text(), "one\ntwo\ntwo\nthree");
+        assert_eq!(w.place(), Place { line: 2, column: 2 });
+        w.undo();
+        assert_eq!((w.text().as_str(), w.dirty()), ("one\ntwo\nthree", false));
+
+        // Palette event path works identically.
+        w.code.update(w.cx, |_, cx| cx.emit(CodeEvent::Edit(EditCommand::ToggleComment)));
+        w.cx.run_until_parked();
+        assert_eq!(w.text(), "one\n// two\nthree");
+    }
+
+    #[gpui::test]
+    fn indents_per_file_and_updates_on_rename_and_empty_reload(cx: &mut TestAppContext) {
+        let folder = TempFolder::new(
+            "edit-indent",
+            &[
+                ("four.rs", "fn f() {\n    a();\n}\n"),
+                ("two.rs", "fn f() {\n  a();\n}\n"),
+                ("main.go", "package main\n"),
+                ("empty.txt", ""),
+                ("plain.js", "const x = 1;\n"),
+            ],
+        );
+        let mut w = mount(&folder, cx);
+
+        // 4-space Rust file -> Tab inserts 4 spaces.
+        w.open(Doc::file("four.rs"), Some(Place { line: 1, column: 1 }));
+        w.cx.simulate_keystrokes("tab");
+        w.cx.run_until_parked();
+        assert!(w.text().starts_with("    fn f()"));
+
+        // 2-space Rust file -> Tab inserts 2 spaces.
+        w.open(Doc::file("two.rs"), Some(Place { line: 1, column: 1 }));
+        w.cx.simulate_keystrokes("tab");
+        w.cx.run_until_parked();
+        assert!(w.text().starts_with("  fn f()"));
+
+        // Go file with no indentation -> Tab inserts a literal tab.
+        w.open(Doc::file("main.go"), Some(Place { line: 1, column: 1 }));
+        w.cx.simulate_keystrokes("tab");
+        w.cx.run_until_parked();
+        assert!(w.text().starts_with("\tpackage main"));
+
+        // Empty `.txt` renamed to `.rs` picks up Rust's 4-space default.
+        w.open(Doc::file("empty.txt"), None);
+        std::fs::rename(folder.0.join("empty.txt"), folder.0.join("empty.rs")).unwrap();
+        w.code.update(w.cx, |code, cx| code.moved("empty.txt", "empty.rs", cx));
+        w.cx.run_until_parked();
+        w.view.update_in(w.cx, |view, window, cx| view.focus(window, cx));
+        w.cx.simulate_keystrokes("tab");
+        w.cx.run_until_parked();
+        assert_eq!(w.text(), "    ");
+
+        // Unindented `.js` reloaded with 4-space code adopts 4-space indentation.
+        w.open(Doc::file("plain.js"), Some(Place { line: 1, column: 1 }));
+        folder.write("plain.js", "function f() {\n    return 1;\n}\n");
+        w.disk_changed(&folder);
+        w.cx.simulate_keystrokes("tab");
+        w.cx.run_until_parked();
+        assert!(w.text().starts_with("    function f()"));
+    }
+
+    #[gpui::test]
+    fn soft_wrap_toggles_per_kind_and_never_marks_file_dirty(cx: &mut TestAppContext) {
+        let folder = TempFolder::new(
+            "edit-wrap",
+            &[("README.md", "# Title\nhello world\n"), ("a.rs", "let alpha = 1;\n"), ("b.rs", "let beta = 2;\n")],
+        );
+        let mut w = mount(&folder, cx);
+        w.open(Doc::file("README.md"), None);
+        w.open(Doc::file("b.rs"), None);
+        w.open(Doc::file("a.rs"), Some(Place { line: 1, column: 5 }));
+
+        assert!(w.soft_wrap("README.md"));
+        assert!(!w.soft_wrap("a.rs"));
+        assert!(!w.soft_wrap("b.rs"));
+
+        // Simulate macOS Option+Z carrying `key_char: Some("Ω")`: toggles wrap, does not insert Ω, keeps cursor & clean.
+        w.cx.update(|window, cx| {
+            window.dispatch_keystroke(
+                Keystroke { modifiers: Modifiers::alt(), key: "z".into(), key_char: Some("Ω".into()) },
+                cx,
+            );
+        });
+        w.cx.run_until_parked();
+        assert!(w.soft_wrap("a.rs"));
+        assert!(w.soft_wrap("b.rs"));
+        assert!(w.soft_wrap("README.md"));
+        assert_eq!(w.text(), "let alpha = 1;\n");
+        assert_eq!(w.place(), Place { line: 1, column: 5 });
+        assert!(!w.dirty());
+
+        // Plain `alt-z` toggles code files back off and saves Prefs.
+        w.cx.simulate_keystrokes("alt-z");
+        w.cx.run_until_parked();
+        assert!(!w.soft_wrap("a.rs"));
+        assert!(!w.soft_wrap("b.rs"));
+        assert!(w.soft_wrap("README.md"));
+        assert!(!w.dirty());
+        assert_eq!(
+            w.cx.read(|cx| Prefs::get(WRAP_PREF, cx)),
+            serde_json::json!({ "markdown": true, "code": false })
+        );
+
+        // Header button and palette event toggle markdown independently of code.
+        w.open(Doc::file("README.md"), Some(Place { line: 2, column: 3 }));
+        w.click("code-wrap");
+        assert!(!w.soft_wrap("README.md"));
+        assert!(!w.soft_wrap("a.rs"));
+        assert_eq!(w.place(), Place { line: 2, column: 3 });
+        assert!(!w.dirty());
+        w.code.update(w.cx, |_, cx| cx.emit(CodeEvent::ToggleWrap));
+        w.cx.run_until_parked();
+        assert!(w.soft_wrap("README.md"));
+        assert!(!w.dirty());
+    }
+
+    #[gpui::test]
+    fn highlights_same_word_and_selection_occurrences(cx: &mut TestAppContext) {
+        let initial = "foo bar foo 변수 (변수)\n";
+        let folder = TempFolder::new("edit-words", &[("a.rs", initial)]);
+        let mut w = mount(&folder, cx);
+        w.open(Doc::file("a.rs"), Some(Place { line: 1, column: 2 }));
+
+        // Debounced: empty before WORDS_DELAY, populated after.
+        assert_eq!(w.word_ranges(), Vec::<Range<usize>>::new());
+        w.wait(WORDS_DELAY * 2);
+        assert_eq!(w.word_ranges(), vec![0..3, 8..11]);
+        assert!(!w.dirty());
+
+        // Moving within the same word keeps marks immediately with no clear or redraw loop.
+        let editor = w.editor();
+        editor.update(w.cx, |editor, cx| editor.set_selected_range(2..2, cx));
+        w.cx.run_until_parked();
+        assert_eq!(w.word_ranges(), vec![0..3, 8..11]);
+
+        // Moving to a unique word clears marks at once and stays empty.
+        editor.update(w.cx, |editor, cx| editor.set_selected_range(5..5, cx));
+        w.cx.run_until_parked();
+        assert_eq!(w.word_ranges(), Vec::<Range<usize>>::new());
+        w.wait(WORDS_DELAY * 2);
+        assert_eq!(w.word_ranges(), Vec::<Range<usize>>::new());
+
+        // Moving to a Korean word highlights all whole-word byte ranges.
+        let kr1 = initial.find("변수").unwrap();
+        let kr2 = initial.rfind("변수").unwrap();
+        editor.update(w.cx, |editor, cx| editor.set_selected_range(kr1 + 3..kr1 + 3, cx));
+        w.cx.run_until_parked();
+        w.wait(WORDS_DELAY * 2);
+        assert_eq!(w.word_ranges(), vec![kr1..kr1 + 6, kr2..kr2 + 6]);
+
+        // Non-empty single-line selection marks only other exact occurrences.
+        editor.update(w.cx, |editor, cx| editor.set_selected_range(0..2, cx));
+        w.cx.run_until_parked();
+        assert_eq!(w.word_ranges(), Vec::<Range<usize>>::new(), "cleared immediately when target changed");
+        w.wait(WORDS_DELAY * 2);
+        assert_eq!(w.word_ranges(), vec![8..10]);
+
+        // Multiple cursors clear marks and skip highlighting.
+        editor.update(w.cx, |editor, cx| editor.add_selection(8..10, cx));
+        w.cx.run_until_parked();
+        assert_eq!(w.word_ranges(), Vec::<Range<usize>>::new());
+        w.wait(WORDS_DELAY * 2);
+        assert_eq!(w.word_ranges(), Vec::<Range<usize>>::new());
+
+        // Editing updates marks accurately (break `foo` -> empty, undo -> restored, prefix edit -> shifted).
+        editor.update(w.cx, |editor, cx| editor.set_selected_range(3..3, cx));
+        w.cx.run_until_parked();
+        w.wait(WORDS_DELAY * 2);
+        assert_eq!(w.word_ranges(), vec![0..3, 8..11]);
+
+        w.cx.simulate_input("x");
+        w.cx.run_until_parked();
+        assert_eq!(w.word_ranges(), Vec::<Range<usize>>::new());
+        w.wait(WORDS_DELAY * 2);
+        assert_eq!(w.word_ranges(), Vec::<Range<usize>>::new());
+
+        w.cx.simulate_keystrokes("backspace");
+        w.cx.run_until_parked();
+        w.wait(WORDS_DELAY * 2);
+        assert_eq!(w.word_ranges(), vec![0..3, 8..11]);
+
+        editor.update(w.cx, |editor, cx| editor.set_selected_range(0..0, cx));
+        w.cx.run_until_parked();
+        w.cx.simulate_input("ab ");
+        w.cx.run_until_parked();
+        w.wait(WORDS_DELAY * 2);
+        assert_eq!(w.word_ranges(), vec![3..6, 11..14]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn cmd_shift_f_opens_workspace_search_and_cmd_alt_f_opens_replace(cx: &mut TestAppContext) {
+        use gpui_component::input::{Textarea, TextareaState};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let folder = TempFolder::new("edit-search-keys", &[("a.rs", "hello world\n")]);
+        let search_hits = Arc::new(AtomicUsize::new(0));
+        let hits = search_hits.clone();
+        cx.update(|cx| {
+            cx.on_action(move |_: &ShowSearch, _| {
+                hits.fetch_add(1, Ordering::SeqCst);
+            });
+            cx.bind_keys([KeyBinding::new("cmd-shift-f", ShowSearch, None)]);
+        });
+        let mut w = mount(&folder, cx);
+        w.open(Doc::file("a.rs"), None);
+
+        // Inside the focused code editor: ⇧⌘F dispatches ShowSearch and does not open in-file Replace.
+        w.cx.simulate_keystrokes("cmd-shift-f");
+        w.cx.run_until_parked();
+        let editor = w.editor();
+        assert_eq!(search_hits.load(Ordering::SeqCst), 1);
+        assert!(!editor.read_with(w.cx, |e, _| e.search_session().open));
+
+        // ⌥⌘F opens in-file Replace in the code editor.
+        w.cx.simulate_keystrokes("cmd-alt-f");
+        w.cx.run_until_parked();
+        assert_eq!(search_hits.load(Ordering::SeqCst), 1);
+        assert!(editor.read_with(w.cx, |e, _| e.search_session().open && e.search_session().replace_mode));
+
+        // Other text inputs outside CodeView keep their library binding unchanged.
+        let mut plain = None;
+        let (_, other_cx) = cx.add_window_view(|window, cx| {
+            let state = cx.new(|cx| TextareaState::new(window, cx).searchable(true).replaceable(true));
+            plain = Some(state.clone());
+            Root::new(cx.new(|_| PlainInput(state)), window, cx)
+        });
+        struct PlainInput(Entity<TextareaState>);
+        impl Render for PlainInput {
+            fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+                Textarea::new(&self.0)
+            }
+        }
+        let plain = plain.unwrap();
+        plain.update_in(other_cx, |state, window, cx| state.focus(window, cx));
+        other_cx.run_until_parked();
+        other_cx.simulate_keystrokes("cmd-shift-f");
+        other_cx.run_until_parked();
+        assert_eq!(search_hits.load(Ordering::SeqCst), 1);
+        assert!(plain.read_with(other_cx, |s, _| s.search_session().open && s.search_session().replace_mode));
     }
 }

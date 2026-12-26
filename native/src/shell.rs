@@ -24,6 +24,7 @@ use crate::{
     edition,
     file_tree::FileTree,
     git_panel::GitPanel,
+    history_panel::HistoryPanel,
     import_dialog,
     import_offer,
     move_in,
@@ -134,6 +135,7 @@ struct Shell {
     files: Entity<FileTree>,
     search: Entity<SearchPanel>,
     git: Entity<GitPanel>,
+    history: Entity<HistoryPanel>,
     side: Option<SideView>,
     /// The conversation shown beside the document in front.
     dock: Option<Dock>,
@@ -164,6 +166,7 @@ impl Shell {
         frame.update(cx, |frame, cx| frame.set_wide(wide, cx));
         let terminals = frame.read(cx).terminals.clone();
         let code = frame.read(cx).code.clone();
+        let history = frame.read(cx).history.clone();
         let updates = frame.read(cx).updates.clone();
         let import_offer = frame.read(cx).import_offer.clone();
         let closing = frame.downgrade();
@@ -216,7 +219,8 @@ impl Shell {
             code: cx.new(|cx| CodeView::new(code.clone(), window, cx)),
             files: cx.new(|cx| FileTree::new(code.clone(), Some(frame.clone()), window, cx)),
             search: cx.new(|cx| SearchPanel::new(code.clone(), window, cx)),
-            git: cx.new(|cx| GitPanel::new(code, window, cx)),
+            git: cx.new(|cx| GitPanel::new(code.clone(), window, cx)),
+            history: cx.new(|cx| HistoryPanel::new(history, code, cx)),
             side: frame.read(cx).side,
             dock: None,
             dock_focus: cx.focus_handle(),
@@ -411,11 +415,13 @@ impl Shell {
     }
 
     fn focus_side(&self, view: SideView, window: &mut Window, cx: &mut Context<Self>) {
-        let (files, search, git) = (self.files.clone(), self.search.clone(), self.git.clone());
+        let (files, search, git, history) =
+            (self.files.clone(), self.search.clone(), self.git.clone(), self.history.clone());
         window.defer(cx, move |window, cx| match view {
             SideView::Files => files.update(cx, |files, cx| files.focus(window, cx)),
             SideView::Search => search.update(cx, |search, cx| search.focus(window, cx)),
             SideView::Git => git.update(cx, |git, cx| git.focus(window, cx)),
+            SideView::History => history.update(cx, |history, cx| history.focus(window, cx)),
         });
     }
 
@@ -591,6 +597,7 @@ impl Shell {
             SideView::Files => self.files.clone().into(),
             SideView::Search => self.search.clone().into(),
             SideView::Git => self.git.clone().into(),
+            SideView::History => self.history.clone().into(),
         };
         let t = tokens(cx);
         // Lines up with the tabs beside it, like `.pro-pane-head`.
@@ -611,6 +618,7 @@ impl Shell {
                 SideView::Files => "익스플로러",
                 SideView::Search => "찾기",
                 SideView::Git => "깃",
+                SideView::History => "히스토리",
             });
         let view = div().flex_1().min_h_0().child(shown.cached(StyleRefinement::default().size_full()));
         // Flexbox keeps the wanted width within what the content leaves.
@@ -2325,6 +2333,88 @@ mod tests {
         drag("tab-codex:2", "tab-antigravity:3", cx);
         assert_eq!(dock_strip.read_with(cx, |s, _| s.ids()), ["tab-antigravity:3", "tab-codex:2"]);
         assert_eq!(dock_strip.read_with(cx, |s, _| s.active()), ["tab-antigravity:3"]);
+    }
+
+    #[gpui::test]
+    fn dragging_side_views_reorders_and_keeps_clicks_working(cx: &mut TestAppContext) {
+        let (app, cx) = open(sample(), cx);
+        let order = |cx: &mut VisualTestContext| app.frame.read_with(cx, |frame, _| frame.side_order);
+        let side = |cx: &mut VisualTestContext| app.frame.read_with(cx, |frame, _| frame.side);
+        let drawn_order = |cx: &mut VisualTestContext| {
+            let mut pairs: Vec<_> = [
+                (SideView::Files, "side-files"),
+                (SideView::Search, "side-search"),
+                (SideView::Git, "side-git"),
+                (SideView::History, "side-history"),
+            ]
+            .into_iter()
+            .map(|(view, sel)| (cx.debug_bounds(sel).unwrap_or_else(|| panic!("{sel} is not drawn")).origin.y, view))
+            .collect();
+            pairs.sort_by(|a, b| f32::from(a.0).total_cmp(&f32::from(b.0)));
+            [pairs[0].1, pairs[1].1, pairs[2].1, pairs[3].1]
+        };
+        let drag = |from_sel: &'static str, to_sel: &'static str, cx: &mut VisualTestContext| {
+            let from = cx.debug_bounds(from_sel).unwrap_or_else(|| panic!("{from_sel} is not drawn")).center();
+            let to = cx.debug_bounds(to_sel).unwrap_or_else(|| panic!("{to_sel} is not drawn")).center();
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+            cx.run_until_parked();
+        };
+
+        assert_eq!(order(cx), SideView::ALL);
+        assert_eq!(drawn_order(cx), SideView::ALL);
+        assert_eq!(side(cx), None);
+
+        // Dragging down moves the icon to the target's place and does not open the view.
+        drag("side-files", "side-git", cx);
+        let after_down = [SideView::Search, SideView::Git, SideView::Files, SideView::History];
+        assert_eq!(order(cx), after_down);
+        assert_eq!(drawn_order(cx), after_down);
+        assert_eq!(side(cx), None);
+        assert_eq!(
+            app.frame.read_with(cx, |frame, _| frame.saved()["side"]["order"].clone()),
+            serde_json::json!(["search", "git", "files", "history"])
+        );
+
+        // Dragging up moves the icon above the target and does not open the view.
+        drag("side-history", "side-search", cx);
+        let after_up = [SideView::History, SideView::Search, SideView::Git, SideView::Files];
+        assert_eq!(order(cx), after_up);
+        assert_eq!(drawn_order(cx), after_up);
+        assert_eq!(side(cx), None);
+
+        // Dragging out and dropping back onto itself neither reorders nor clicks.
+        let from = cx.debug_bounds("side-git").unwrap().center();
+        let over = cx.debug_bounds("side-history").unwrap().center();
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(over, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(from, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(from, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(order(cx), after_up);
+        assert_eq!(side(cx), None);
+
+        // Dropping a side icon over the chat list or a tab changes nothing, and vice versa.
+        let tabs_before = app.tabs(cx);
+        drag("side-git", "chat-claude:4", cx);
+        assert_eq!(order(cx), after_up);
+        assert_eq!(side(cx), None);
+        assert_eq!(app.tabs(cx), tabs_before);
+        drag("side-files", "tab-codex:2", cx);
+        drag("tab-codex:2", "side-files", cx);
+        assert_eq!(order(cx), after_up);
+        assert_eq!(app.tabs(cx), tabs_before);
+
+        // A plain click still toggles the view, and a no-op move does not redraw the rail.
+        app.click("side-git", MouseButton::Left, cx);
+        assert_eq!(side(cx), Some(SideView::Git));
+        app.click("side-git", MouseButton::Left, cx);
+        assert_eq!(side(cx), None);
+        let renders_before = app.renders(cx);
+        app.frame.update(cx, |frame, cx| frame.move_side(SideView::Git, SideView::Git, cx));
+        cx.run_until_parked();
+        assert_eq!(app.renders(cx), renders_before);
     }
 
     #[gpui::test]

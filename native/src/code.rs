@@ -68,10 +68,16 @@ pub enum CodeEvent {
     DiskChanged { folder: String },
     /// Files moved from one path to another, or a folder with everything below it.
     Moved { folder: String, from: String, to: String },
+    /// The user saved a file in the editor.
+    Saved { folder: String, path: String, added: u32, removed: u32 },
     /// Save the file in front.
     Save,
     /// Show or hide who wrote the cursor's line.
     ToggleBlame,
+    /// Run a line or selection editing command on the file in front.
+    Edit(crate::code_edit::EditCommand),
+    /// Toggle soft wrap for the shown file's kind.
+    ToggleWrap,
     /// Something went wrong that the user should read; the window shows it.
     Problem(String),
 }
@@ -280,6 +286,11 @@ impl Code {
     /// Tells the views to look at the disk again.
     pub fn disk_changed(&mut self, folder: &str, cx: &mut Context<Self>) {
         cx.emit(CodeEvent::DiskChanged { folder: folder.to_owned() });
+    }
+
+    /// Announces that the user saved a file in the editor.
+    pub fn saved(&mut self, folder: &str, path: &str, added: u32, removed: u32, cx: &mut Context<Self>) {
+        cx.emit(CodeEvent::Saved { folder: folder.to_owned(), path: path.to_owned(), added, removed });
     }
 
     pub fn reveal_in_tree(&mut self, path: &str, cx: &mut Context<Self>) {

@@ -3,6 +3,7 @@
 use std::future::Future;
 
 use baton_core::attachments;
+use baton_core::edit_history::{self, EditEntry, LoadedHistory};
 use baton_core::files::{self, FileContent, FsEntry, FsError};
 use baton_core::git::{self, Branch, Commit, CommitFile, GitStatus};
 use baton_core::gitblame::{self, BlameHunk};
@@ -168,6 +169,25 @@ impl Work {
     ) -> impl Future<Output = Result<String, String>> + Send + use<> {
         let (root, name) = (root.to_owned(), name.to_owned());
         self.run(|message| message, move || attachments::save_attachment_bytes(&root, &name, &bytes))
+    }
+
+    /// Reads `<root>/.baton/edit-history.json`. Missing or malformed files yield an empty list.
+    pub fn load_edit_history(
+        &self,
+        root: &str,
+    ) -> impl Future<Output = Result<LoadedHistory, String>> + Send + use<> {
+        let root = root.to_owned();
+        self.run(|message| message, move || edit_history::load(&root))
+    }
+
+    /// Atomically writes `<root>/.baton/edit-history.json` unless a newer-version file exists.
+    pub fn save_edit_history(
+        &self,
+        root: &str,
+        entries: Vec<EditEntry>,
+    ) -> impl Future<Output = Result<(), String>> + Send + use<> {
+        let root = root.to_owned();
+        self.run(|message| message, move || edit_history::save(&root, &entries))
     }
 }
 
