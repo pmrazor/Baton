@@ -1384,7 +1384,9 @@ mod tests {
         // Linked worktree resolves git_dir and common_dir.
         let wt_parent = TempDir::new("wt-link");
         let wt_dir = wt_parent.path().join("wt");
-        main.git(&["worktree", "add", "-q", "-b", "wt-branch", wt_dir.to_str().unwrap()]);
+        // Git for Windows can't make folders at the `\\?\` paths that `canonicalize` gives.
+        let wt_arg = wt_dir.to_str().unwrap().trim_start_matches(r"\\?\");
+        main.git(&["worktree", "add", "-q", "-b", "wt-branch", wt_arg]);
         let wt_canon = fs::canonicalize(&wt_dir).unwrap();
         let wt_git = GitPaths::resolve(&wt_canon).unwrap();
         assert_eq!(wt_git.repo_root, wt_canon);
