@@ -58,7 +58,7 @@ describe("gen-licenses helpers", () => {
       mkdirSync(join(dir, "LICENSE-DIR")); // directory should be ignored
 
       const found = findLicenseFiles(manifest, "custom.txt");
-      expect(found.map((f) => f.slice(dir.length + 1))).toEqual([
+      expect(found.map((f) => f.slice(dir.length + 1).replaceAll("\\", "/"))).toEqual([
         "LICENSE-MIT",
         "LICENSES/Apache-2.0.txt",
         "NOTICE",
