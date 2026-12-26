@@ -21,8 +21,9 @@ use crate::{
     settings::OpenSettings,
     shell_frame::Frame,
     shell_menu::{
-        CheckUpdate, ClearRecentFolders, CloseTab, GoBack, GoForward, NewChat, OpenAppearance, OpenCommands, OpenFolder,
-        OpenGitHub, OpenRecentFolder, OpenTerminal, QuickOpen, Quit, SearchChats, ShowFiles, ShowGit, ShowExtensions, ShowSearch, TogglePanel, ToggleSide,
+        CheckUpdate, ClearRecentFolders, CloseTab, GoBack, GoForward, ManageRunCommands, NewChat, OpenAppearance,
+        OpenCommands, OpenFolder, OpenGitHub, OpenRecentFolder, OpenTerminal, QuickOpen, Quit, SearchChats,
+        ShowExtensions, ShowFiles, ShowGit, ShowSearch, TogglePanel, ToggleSide,
     },
     theme::{text, tokens},
 };
@@ -162,7 +163,12 @@ fn go_menu(state: &MenuState) -> Menu {
 }
 
 fn terminal_menu(state: &MenuState) -> Menu {
-    Menu::new("터미널").items([MenuItem::action("터미널 열기", OpenTerminal).disabled(!state.has_folder)])
+    Menu::new("터미널").items([
+        MenuItem::action("터미널 열기", OpenTerminal).disabled(!state.has_folder),
+        MenuItem::separator(),
+        MenuItem::action("실행", code_view::Run).disabled(!state.has_folder),
+        MenuItem::action("실행 명령 관리…", ManageRunCommands).disabled(!state.has_folder),
+    ])
 }
 
 fn help_menu(macos: bool) -> Menu {

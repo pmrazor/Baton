@@ -35,6 +35,7 @@ pub struct FakeApi {
     /// Changes that wait for an answer, oldest first.
     changes: RefCell<Vec<Done>>,
     pub installed: RefCell<Vec<InstalledExtension>>,
+    pub files: RefCell<std::collections::HashMap<(String, String), String>>,
     servers: RefCell<Vec<ServerStatus>>,
 }
 
@@ -71,6 +72,10 @@ impl ExtensionsApi for FakeApi {
     fn installed(&self) -> Reply<Result<Vec<InstalledExtension>, String>> {
         let list = self.installed.borrow().clone();
         Box::pin(async move { Ok(list) })
+    }
+    fn read_file(&self, id: String, path: String) -> Reply<Result<String, String>> {
+        let found = self.files.borrow().get(&(id, path)).cloned();
+        Box::pin(async move { found.ok_or_else(|| "파일을 찾을 수 없어요.".to_owned()) })
     }
     fn servers(&self) -> Reply<Result<Vec<ServerStatus>, String>> {
         let list = self.servers.borrow().clone();

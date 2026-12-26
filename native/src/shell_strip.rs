@@ -10,6 +10,7 @@ use gpui_kit_assets::IconName;
 
 use crate::{
     code::{Doc, DocKind, OpenDoc},
+    file_icons::{self, FileIcons},
     file_tree_rows::{FileIconKind, file_icon_kind},
     panes::{GroupId, Item, Kind, Zone},
     shell_frame::Frame,
@@ -156,12 +157,15 @@ pub struct TabStrip {
     scroll: ScrollHandle,
     #[cfg(test)]
     pub renders: usize,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl TabStrip {
     pub fn new(frame: Entity<Frame>, group: Option<GroupId>, cx: &mut Context<Self>) -> Self {
-        let subscription = cx.observe(&frame, |this, _, cx| this.refresh(cx));
+        let subscriptions = [
+            cx.observe(&frame, |this, _, cx| this.refresh(cx)),
+            cx.observe_global::<FileIcons>(|_, cx| cx.notify()),
+        ];
         let mut this = Self {
             frame,
             group,
@@ -174,7 +178,7 @@ impl TabStrip {
             scroll: ScrollHandle::new(),
             #[cfg(test)]
             renders: 0,
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         };
         this.refresh(cx);
         this
@@ -315,15 +319,58 @@ impl TabStrip {
         let (check_folder, check_item) = (self.folder.clone(), tab.item.clone());
         let (style_folder, style_item, style_group) = (self.folder.clone(), tab.item.clone(), self.group);
         let (drop_frame, drop_item) = (self.frame.clone(), tab.item.clone());
-        let icon = Icon::new(match &tab.item {
-            Item::Doc(doc) => doc_icon(doc),
-            Item::Chat(_) if tab.lead => IconName::Workflow,
-            Item::Chat(_) => IconName::MessageSquare,
-        });
         let icon_color = match (tab.lead, tab.active, self.group_active) {
             (true, _, _) => t.brand,
             (_, true, true) => t.text_2,
             _ => t.muted,
+        };
+        let icon_opacity = if tab.active && self.group_active { 1.0 } else { 0.7 };
+        let (icon_el, diff_badge) = match &tab.item {
+            Item::Doc(doc) => match doc.kind {
+                DocKind::File => {
+                    let fallback = doc_icon(doc);
+                    let el = file_icons::element(
+                        &doc.path,
+                        false,
+                        false,
+                        px(13.),
+                        icon_opacity,
+                        move || Icon::new(fallback).size(px(13.)).flex_none().text_color(icon_color).into_any_element(),
+                        cx,
+                    );
+                    (el, false)
+                }
+                DocKind::Diff { .. } => {
+                    let has_themed = file_icons::lookup_image(&doc.path, false, false, cx).is_some();
+                    if has_themed {
+                        let el = file_icons::element(
+                            &doc.path,
+                            false,
+                            false,
+                            px(13.),
+                            icon_opacity,
+                            move || {
+                                Icon::new(IconName::FileDiff)
+                                    .size(px(13.))
+                                    .flex_none()
+                                    .text_color(icon_color)
+                                    .into_any_element()
+                            },
+                            cx,
+                        );
+                        (el, true)
+                    } else {
+                        (Icon::new(IconName::FileDiff).size(px(13.)).flex_none().text_color(icon_color).into_any_element(), false)
+                    }
+                }
+                DocKind::Commit { .. } | DocKind::Extension => {
+                    (Icon::new(doc_icon(doc)).size(px(13.)).flex_none().text_color(icon_color).into_any_element(), false)
+                }
+            },
+            Item::Chat(_) => {
+                let icon = if tab.lead { IconName::Workflow } else { IconName::MessageSquare };
+                (Icon::new(icon).size(px(13.)).flex_none().text_color(icon_color).into_any_element(), false)
+            }
         };
         let front_text_color = if self.group_active { t.text } else { t.text_2 };
         let dirty = tab.mark == Mark::Dirty;
@@ -374,7 +421,10 @@ impl TabStrip {
                     });
                 }
             })
-            .child(icon.size(px(13.)).flex_none().text_color(icon_color))
+            .child(icon_el)
+            .when(diff_badge, |d| {
+                d.child(div().flex_none().text_size(text(10.5)).text_color(t.muted).child("±"))
+            })
             .child(div().min_w_0().truncate().child(tab.title.clone()))
             .children(tab.note.clone().map(|note| div().min_w_0().truncate().text_size(text(11.)).text_color(t.muted).child(note)))
             .when(tab.mark == Mark::Waiting, |d| d.child(Icon::new(IconName::Lock).size(px(11.)).flex_none().text_color(t.warn)))

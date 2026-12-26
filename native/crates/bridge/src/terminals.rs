@@ -39,11 +39,27 @@ impl TermEvent {
 }
 
 /// How to log an agent in: with `args`, one of its ACP `terminal` auth methods, else its own login command.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoginRequest {
     pub agent_id: String,
     pub profile_id: String,
     pub args: Option<Vec<String>>,
+}
+
+/// A user shell command to run inside a workspace folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunRequest {
+    pub command: String,
+    /// Relative to the workspace folder (`""` = workspace folder).
+    pub cwd: String,
+}
+
+/// What a terminal tab runs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TermKind {
+    Shell,
+    Login(LoginRequest),
+    Run(RunRequest),
 }
 
 /// Terminal commands; from [`crate::Backend::terminals`]. They fail once the backend has shut down.
@@ -52,6 +68,8 @@ pub struct TerminalBackend {
     pub(crate) core: Core,
     pub(crate) handle: tokio::runtime::Handle,
     pub(crate) events: async_channel::Receiver<TermEvent>,
+    #[cfg(test)]
+    pub(crate) test_shell: Option<(String, String)>,
 }
 
 impl TerminalBackend {
@@ -70,22 +88,35 @@ impl TerminalBackend {
         Some(batch)
     }
 
-    /// Starts the user's shell, or `login`, in the folder `cwd`. Ids must not be reused.
+    /// Starts a shell, login, or run command in the workspace folder `cwd`. Ids must not be reused.
     pub fn open(
         &self,
         id: String,
         cwd: String,
-        login: Option<LoginRequest>,
+        kind: TermKind,
         cols: u16,
         rows: u16,
     ) -> impl Future<Output = Result<(), String>> + Send + 'static {
+        #[cfg(test)]
+        let test_shell = self.test_shell.clone();
         self.run(move |core| async move {
-            match login {
-                None => terminal::terminal_open(&core, id, cwd, cols, rows).await,
-                Some(login) => {
+            match kind {
+                TermKind::Shell => terminal::terminal_open(&core, id, cwd, cols, rows).await,
+                TermKind::Login(login) => {
                     let command = ops::login_command(&core, &login.agent_id, login.args.as_deref(), Some(&login.profile_id))
                         .map_err(|e| e.message)?;
                     terminal::terminal_open_command(&core, id, cwd, command, cols, rows).await
+                }
+                TermKind::Run(run) => {
+                    #[cfg(test)]
+                    if let Some((shell, home)) = test_shell {
+                        let mut cmd = terminal::unix_run_command(Some(&shell), &run.command);
+                        cmd.env.push(("HOME".into(), home));
+                        return terminal::terminal_open_run_command(&core, id, cwd, run.cwd, cmd, cols, rows)
+                            .await
+                            .map(|_| ());
+                    }
+                    terminal::terminal_open_run(&core, id, cwd, run.cwd, run.command, cols, rows).await
                 }
             }
             .map(|_| ())
@@ -178,7 +209,7 @@ mod tests {
         let open = |id: &str, agent: &str| {
             let login = LoginRequest { agent_id: agent.into(), profile_id: "default".into(), args: None };
             let cwd = root.display().to_string();
-            futures_executor::block_on(terminals.open(id.into(), cwd, Some(login), 80, 24)).unwrap();
+            futures_executor::block_on(terminals.open(id.into(), cwd, TermKind::Login(login), 80, 24)).unwrap();
         };
 
         open("quick#1", "quick");
@@ -216,6 +247,63 @@ mod tests {
         assert!(alive());
         backend.shutdown();
         wait("shutdown left the shell running", &|| !alive());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_real_run_command_reports_its_output_and_exit_and_validates_cwd() {
+        use std::time::Duration;
+
+        let root = scratch("run");
+        let ws = root.join("ws");
+        let sub = ws.join("sub");
+        let outside = root.join("outside");
+        let home = root.join("home");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("link")).unwrap();
+
+        let (backend, _events) = Backend::start(dirs(&root), "0.1.0").unwrap();
+        let mut terminals = backend.terminals();
+        terminals.test_shell = Some(("/bin/sh".into(), home.display().to_string()));
+        let ws_str = ws.display().to_string();
+
+        // Escaping or missing cwd is rejected before spawning.
+        for bad in ["..", "../outside", "link", "nope"] {
+            let req = RunRequest { command: "echo no".into(), cwd: bad.into() };
+            let err = futures_executor::block_on(terminals.open("bad#1".into(), ws_str.clone(), TermKind::Run(req), 80, 24))
+                .unwrap_err();
+            assert!(!err.is_empty(), "{bad}");
+        }
+
+        // Valid relative cwd runs the command via /bin/sh without user rc files and returns its exit code.
+        let req = RunRequest {
+            command: "printf 'ran:%s:%s' \"$(basename \"$PWD\")\" \"$HOME\"; sleep 1; exit 7".into(),
+            cwd: "sub".into(),
+        };
+        futures_executor::block_on(terminals.open("run#1".into(), ws_str, TermKind::Run(req), 80, 24)).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = terminals.clone();
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            while let Some(batch) = futures_executor::block_on(reader.recv_batch()) {
+                for event in batch {
+                    match event {
+                        TermEvent::Output { id, data } if id == "run#1" => text.push_str(&data),
+                        TermEvent::Exit { id, code, .. } if id == "run#1" => return tx.send((text, code)).unwrap(),
+                        _ => {}
+                    }
+                }
+            }
+        });
+        let (text, code) = rx.recv_timeout(Duration::from_secs(20)).expect("no exit");
+        let expected = format!("ran:sub:{}", home.display());
+        assert!(text.contains(&expected), "output was {text:?}");
+        assert_eq!(code, 7);
+        backend.shutdown();
         std::fs::remove_dir_all(&root).unwrap();
     }
 

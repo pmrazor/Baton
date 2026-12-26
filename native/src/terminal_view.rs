@@ -1008,7 +1008,7 @@ mod tests {
             bind_keys(cx);
         });
         let terminals = cx.new(|_| Terminals::default());
-        let terminal = terminals.update(cx, |terminals, cx| terminals.add("/a", None, cx));
+        let terminal = terminals.update(cx, |terminals, cx| terminals.add("/a", baton_bridge::TermKind::Shell, cx));
         let mut view = None;
         let (_, cx) = cx.add_window_view(|window, cx| {
             let made = cx.new(|cx| TerminalView::new(terminal, cx));

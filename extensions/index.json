@@ -2,6 +2,43 @@
   "version": 1,
   "extensions": [
     {
+      "id": "icons-material",
+      "name": "Material Icons",
+      "version": "1.0.0",
+      "description": "파일과 폴더를 종류별 컬러 아이콘으로 보여줘요.",
+      "publisher": "baton",
+      "baton": "0.3.3",
+      "license": "MIT",
+      "author": "Philipp Kief / Material Extensions",
+      "homepage": "https://github.com/material-extensions/vscode-material-icon-theme",
+      "kinds": [
+        "fileIcons"
+      ],
+      "keywords": [
+        "icons",
+        "아이콘",
+        "material",
+        "Material Icons"
+      ],
+      "files": [
+        {
+          "path": "extension.json",
+          "sha256": "2b1154204d44b754685df7b036009f04bb07a1fd7de4f6639fba9d7b729757f5",
+          "size": 517
+        },
+        {
+          "path": "LICENSE",
+          "sha256": "cdab3014d4f69b49dde2b85e81792208c72de613aa6aed7f7a9b5c6609b89670",
+          "size": 1085
+        },
+        {
+          "path": "icons.json",
+          "sha256": "3c36a4c87e4259038cad91ae5c4c7f47e5ed8daf07ec035bf08950eef7dd5db8",
+          "size": 589840
+        }
+      ]
+    },
+    {
       "id": "lang-c-cpp",
       "name": "C/C++",
       "version": "1.0.0",
@@ -384,6 +421,33 @@
           "path": "extension.json",
           "sha256": "a5db9b929c76c2042b6bae2527767399121f57a63421598531266470495e679d",
           "size": 1003
+        }
+      ]
+    },
+    {
+      "id": "lsp-java",
+      "name": "Java",
+      "version": "1.0.0",
+      "description": "Java 자동완성, 오류 표시, 정의로 이동",
+      "publisher": "baton",
+      "baton": "0.3.4",
+      "license": "EPL-2.0",
+      "author": "Eclipse JDT LS / Red Hat",
+      "homepage": "https://github.com/redhat-developer/vscode-java",
+      "kinds": [
+        "languageServers"
+      ],
+      "keywords": [
+        "jdtls",
+        "Eclipse JDT Language Server",
+        "java",
+        ".java"
+      ],
+      "files": [
+        {
+          "path": "extension.json",
+          "sha256": "aa6367311128574882a9cc50eebfd058f0f932bdd823de711c045e279a2117f1",
+          "size": 9051
         }
       ]
     },

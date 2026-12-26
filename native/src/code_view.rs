@@ -39,12 +39,16 @@ use crate::{
     code_words,
     composer_menu::shadow,
     prefs::Prefs,
+    run_commands,
     shell_menu::{Trigger, icon_button},
+    terminals::Terminals,
     theme::{Tokens, text, tokens},
 };
 #[cfg(target_os = "macos")]
 use crate::shell_menu::ShowSearch;
 
+#[path = "code_view_run.rs"]
+mod run;
 #[path = "code_view_lsp.rs"]
 mod servers;
 
@@ -63,6 +67,7 @@ actions!(
     baton_code_view,
     [
         Save,
+        Run,
         ToggleComment,
         SelectNextOccurrence,
         MoveLinesUp,
@@ -86,6 +91,7 @@ pub fn bind_keys(cx: &mut App) {
     };
     cx.bind_keys([
         KeyBinding::new(save, Save, Some(KEY_CONTEXT)),
+        KeyBinding::new("ctrl-f5", Run, Some(KEY_CONTEXT)),
         KeyBinding::new(comment, ToggleComment, Some(EDITOR_CONTEXT)),
         KeyBinding::new(next, SelectNextOccurrence, Some(EDITOR_CONTEXT)),
         KeyBinding::new("alt-up", MoveLinesUp, Some(EDITOR_CONTEXT)),
@@ -165,6 +171,13 @@ struct Buffer {
     /// The last save found another modification time: save again if the text on disk turns out to be the known one.
     retry: bool,
     close_when_saved: bool,
+    /// Run command waiting for a clean save before launching in the terminal panel.
+    run_when_saved: Option<run::PendingRun>,
+    /// Nearest `Cargo.toml` directory relative to workspace for `.rs` files.
+    cargo_dir: Option<String>,
+    /// Cached `package main` flag for `.go` files so the header updates on edit.
+    go_main: bool,
+    cargo_task: Task<()>,
     /// Where to go when the file is loaded.
     goto: Option<Place>,
     /// How many more draws have to scroll to the cursor: the first finds the row, the second the column.
@@ -229,6 +242,10 @@ impl Buffer {
             save_again: false,
             retry: false,
             close_when_saved: false,
+            run_when_saved: None,
+            cargo_dir: None,
+            go_main: false,
+            cargo_task: Task::ready(()),
             goto: None,
             reveal: 0,
             line: 0,
@@ -450,6 +467,9 @@ impl EventEmitter<CodeViewEvent> for CodeView {}
 
 pub struct CodeView {
     code: Entity<Code>,
+    terminals: Option<Entity<Terminals>>,
+    /// Snapshot of `runCommands` pref so changes redraw open headers.
+    run_prefs: serde_json::Value,
     /// Has the keyboard while there is no text that could.
     focus: FocusHandle,
     buffers: Vec<Buffer>,
@@ -472,7 +492,26 @@ pub struct CodeView {
 }
 
 impl CodeView {
+    #[cfg(test)]
     pub fn new(code: Entity<Code>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_inner(code, None, window, cx)
+    }
+
+    pub fn with_terminals(
+        code: Entity<Code>,
+        terminals: Entity<Terminals>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_inner(code, Some(terminals), window, cx)
+    }
+
+    fn new_inner(
+        code: Entity<Code>,
+        terminals: Option<Entity<Terminals>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut subscriptions = vec![
             cx.observe_in(&code, window, |this, _, window, cx| this.sync(window, cx)),
             cx.subscribe_in(&code, window, |this, _, event, window, cx| this.on_code(event, window, cx)),
@@ -484,11 +523,24 @@ impl CodeView {
                     this.recolor_problems(id, cx);
                 }
             }),
-            cx.observe_global_in::<Prefs>(window, |this, window, cx| this.sync_wrap(window, cx)),
+            cx.observe_global_in::<Prefs>(window, |this, window, cx| {
+                this.sync_wrap(window, cx);
+                let next_run = Prefs::get(run_commands::PREF_KEY, cx);
+                if next_run != this.run_prefs {
+                    this.run_prefs = next_run;
+                    this.notify_all(cx);
+                }
+            }),
         ];
+        if let Some(terminals) = &terminals {
+            subscriptions.push(cx.observe(terminals, |this, _, cx| this.notify_all(cx)));
+        }
         subscriptions.extend(Self::follow_servers(window, cx));
+        let run_prefs = Prefs::get(run_commands::PREF_KEY, cx);
         let mut this = Self {
             code,
+            terminals,
+            run_prefs,
             focus: cx.focus_handle(),
             buffers: Vec::new(),
             diffs: Vec::new(),
@@ -629,8 +681,10 @@ impl CodeView {
         for (folder, doc) in open {
             if doc.is_file() && !self.buffers.iter().any(|buffer| buffer.is(&folder, &doc)) {
                 self.next_id += 1;
-                self.buffers.push(Buffer::new(self.next_id, folder, doc.path));
-                self.read(self.next_id, false, window, cx);
+                let id = self.next_id;
+                self.buffers.push(Buffer::new(id, folder, doc.path));
+                self.read(id, false, window, cx);
+                self.refresh_cargo_dir(id, cx);
             }
         }
         if let Some(popover) = self.hunk_popover
@@ -740,6 +794,16 @@ impl CodeView {
                 }
                 None => unread.push(buffer.id),
             }
+        }
+        let moved_ids: Vec<u64> = self
+            .buffers
+            .iter()
+            .filter(|b| b.folder == folder && is_within(&b.path, to))
+            .map(|b| b.id)
+            .collect();
+        for id in moved_ids {
+            self.refresh_cargo_dir(id, cx);
+            self.update_go_main(id, cx);
         }
         unread.into_iter().for_each(|id| self.read(id, false, window, cx));
         rebracket.into_iter().for_each(|id| self.compute_brackets(id, cx));
@@ -871,6 +935,7 @@ impl CodeView {
             self.compute_brackets(id, cx);
         }
         self.compare(id, cx);
+        self.update_go_main(id, cx);
         self.go(id, cx);
         if created {
             self.sync_words(id, cx);
@@ -929,6 +994,9 @@ impl CodeView {
             } else if buffer.error.is_some() {
                 failed.push(buffer.id);
             }
+        }
+        for id in ids.iter().copied() {
+            self.refresh_cargo_dir(id, cx);
         }
         failed.into_iter().for_each(|id| self.read(id, false, window, cx));
         self.refresh_visible(window, cx);
@@ -989,6 +1057,9 @@ impl CodeView {
         let Some(buffer) = self.buffer(id) else { return };
         let marks_delay = if std::mem::take(&mut buffer.marks_now) { Duration::ZERO } else { MARKS_DELAY };
         self.set_dirty(id, true, cx);
+        if self.update_go_main(id, cx) {
+            self.notify_buffer(id, cx);
+        }
         self.compute_marks(id, marks_delay, cx);
         self.compute_brackets(id, cx);
         self.sync_words(id, cx);
@@ -1150,6 +1221,13 @@ impl CodeView {
         if std::mem::take(&mut buffer.close_when_saved) && !buffer.dirty {
             let (folder, doc) = (buffer.folder.clone(), buffer.doc());
             self.code.update(cx, |code, cx| code.close_now(&folder, &doc, cx));
+            return;
+        }
+        let pending = buffer.run_when_saved.take();
+        let ready = !buffer.dirty && buffer.bar.is_none();
+        let folder = buffer.folder.clone();
+        if ready && let Some(pending) = pending {
+            self.launch_run(&folder, pending, cx);
         }
     }
 
@@ -1158,6 +1236,7 @@ impl CodeView {
         if let Some(buffer) = self.buffer(id) {
             buffer.saving = false;
             buffer.save_again = false;
+            buffer.run_when_saved = None;
             let closing = std::mem::take(&mut buffer.close_when_saved);
             if conflict {
                 buffer.bar = Some(Bar::Conflict);
@@ -1955,9 +2034,12 @@ impl CodeView {
             .child(div().flex_none().child(name.to_owned()))
             .children(note.map(|note| div().flex_none().ml(px(8.)).text_color(t.muted).child(note)));
 
-        let (file_info, status) = match file_info {
-            Some((id, marks, info)) => (Some((id, marks)), self.server_status(id, info, t, cx)),
-            None => (None, Vec::new()),
+        let (file_info, status, run_btns) = match file_info {
+            Some((id, marks, info)) => {
+                let run_btns = if doc.is_file() { self.run_controls(id, t, cx) } else { Vec::new() };
+                (Some((id, marks)), self.server_status(id, info, t, cx), run_btns)
+            }
+            None => (None, Vec::new(), Vec::new()),
         };
         let button = |id, icon: IconName, label: &'static str, cx: &App| -> Trigger {
             icon_button(id, icon, 14., 24., cx).rounded(px(6.)).named(label)
@@ -2040,6 +2122,7 @@ impl CodeView {
             .child(path)
             .children(blame.map(|blame| blame.mr(px(6.))))
             .children(status)
+            .children(run_btns)
             .children(buttons)
             .child(reveal)
     }
@@ -2196,6 +2279,7 @@ impl Render for CodeView {
                 }
             }))
             .on_action(cx.listener(Self::save_shown))
+            .on_action(cx.listener(Self::run_shown))
             .on_action(cx.listener(|this, _: &ToggleComment, window, cx| this.run_edit(EditCommand::ToggleComment, window, cx)))
             .on_action(
                 cx.listener(|this, _: &SelectNextOccurrence, window, cx| {
@@ -2293,6 +2377,9 @@ impl Render for DocPane {
             }))
             .on_action(cx.listener(|this, _: &Save, window, cx| {
                 this.view.update(cx, |view, cx| view.save_doc(&this.folder, &this.doc, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &Run, window, cx| {
+                this.view.update(cx, |view, cx| view.run_doc(&this.folder, &this.doc, window, cx));
             }))
             .on_action(cx.listener(|this, _: &ToggleComment, window, cx| {
                 this.view.update(cx, |view, cx| view.run_edit_doc(&this.folder, &this.doc, EditCommand::ToggleComment, window, cx));

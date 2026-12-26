@@ -133,6 +133,8 @@ commands! { fs, FsError:
     write_file(path: text, text: text, expected_mtime: time) -> u64 = files::write_file;
     /// The modification time of each path, `None` for one that is gone.
     stat_files(paths: texts) -> Vec<Option<u64>> = files::stat_files;
+    /// Validates that `dir` (empty = root) stays inside `root` and is an existing directory.
+    validate_dir(dir: text) -> () = |root: &str, dir: &str| files::resolve_existing_dir(root, dir).map(|_| ());
     create_file(path: text) -> () = files::create_file;
     create_dir(path: text) -> () = files::create_dir;
     rename(from: text, to: text) -> () = files::rename_entry;

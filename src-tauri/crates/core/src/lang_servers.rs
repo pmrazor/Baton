@@ -97,6 +97,10 @@ pub struct DownloadTarget {
     pub archive: Archive,
     /// The program's path in the archive; for `gz` and `none`, the name to give the file.
     pub bin: String,
+    /// Arguments for Baton's own downloaded copy; when non-empty, replaces `command.args`
+    /// and expands `{dir}` and `{cache}` placeholders.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -145,10 +149,13 @@ pub struct Launch {
 // ---------- constants & persisted metadata ----------
 
 const SERVERS_DIR: &str = "language-servers";
+const CACHE_DIR: &str = "language-server-cache";
 const INSTALLED_FILE: &str = "installed.json";
 const MAX_DOWNLOAD_BYTES: u64 = 500 * 1024 * 1024;
 const MAX_UNPACKED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+const MAX_DOWNLOAD_ARGS: usize = 64;
+const MAX_DOWNLOAD_ARG_BYTES: usize = 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const INSTALL_CMD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -166,7 +173,12 @@ struct InstalledMeta {
 #[serde(rename_all = "camelCase")]
 enum InstalledKind {
     /// Direct executable relative to the server folder (`Download` / `Go`).
-    Bin { path: String },
+    /// When `args` is non-empty, it replaces `command.args` and expands `{dir}`/`{cache}`.
+    Bin {
+        path: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+    },
     /// JS entrypoint relative to the server folder (`Npm`), launched with `node <script> <args>`.
     Node { script: String },
 }
@@ -373,6 +385,16 @@ fn validate_spec(spec: &ServerSpec) -> Result<(), String> {
                     if !valid_rel_path(&target.bin) {
                         return Err(format!("bin 경로가 올바르지 않아요 ({plat}): {:?}", target.bin));
                     }
+                    if target.args.len() > MAX_DOWNLOAD_ARGS {
+                        return Err(format!(
+                            "다운로드 인자가 너무 많아요 ({plat}): 최대 {MAX_DOWNLOAD_ARGS}개예요."
+                        ));
+                    }
+                    for arg in &target.args {
+                        if arg.len() > MAX_DOWNLOAD_ARG_BYTES || arg.contains('\0') {
+                            return Err(format!("다운로드 인자 형식이 올바르지 않아요 ({plat})."));
+                        }
+                    }
                 }
             }
             ServerInstall::Go { module, version, bin } => {
@@ -454,6 +476,64 @@ fn server_dir(data_dir: &Path, extension: &str, server: &str) -> PathBuf {
     servers_root(data_dir).join(extension).join(server)
 }
 
+fn cache_root(data_dir: &Path) -> PathBuf {
+    data_dir.join(CACHE_DIR)
+}
+
+fn server_cache_dir(data_dir: &Path, extension: &str, server: &str) -> PathBuf {
+    cache_root(data_dir).join(extension).join(server)
+}
+
+fn project_cache_dir(data_dir: &Path, extension: &str, server: &str, root: &Path) -> PathBuf {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(root.as_os_str().as_encoded_bytes());
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        let _ = write!(hex, "{b:02x}");
+    }
+    server_cache_dir(data_dir, extension, server).join(hex)
+}
+
+/// Expands `{dir}` and `{cache}` placeholders in one pass so substituted paths are never rescanned.
+/// Returns the expanded `OsString` and whether `{cache}` appeared.
+fn expand_arg(raw: &str, dir: &Path, cache: &Path) -> (OsString, bool) {
+    let mut out = OsString::with_capacity(raw.len());
+    let mut used_cache = false;
+    let mut rest = raw;
+    while !rest.is_empty() {
+        match (rest.find("{dir}"), rest.find("{cache}")) {
+            (Some(d), Some(c)) if d < c => {
+                out.push(&rest[..d]);
+                out.push(dir.as_os_str());
+                rest = &rest[d + "{dir}".len()..];
+            }
+            (_, Some(c)) => {
+                out.push(&rest[..c]);
+                out.push(cache.as_os_str());
+                used_cache = true;
+                rest = &rest[c + "{cache}".len()..];
+            }
+            (Some(d), None) => {
+                out.push(&rest[..d]);
+                out.push(dir.as_os_str());
+                rest = &rest[d + "{dir}".len()..];
+            }
+            (None, None) => {
+                out.push(rest);
+                break;
+            }
+        }
+    }
+    (out, used_cache)
+}
+
+fn remove_server_cache(data_dir: &Path, extension: &str, server: &str) {
+    let ext_cache = cache_root(data_dir).join(extension);
+    let _ = trash_and_remove(&ext_cache.join(server), server);
+    cleanup_leftovers(&ext_cache, Some(server));
+    let _ = std::fs::remove_dir(&ext_cache);
+}
+
 fn random_hex() -> String {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).expect("OS random source");
@@ -464,7 +544,7 @@ fn read_installed(dir: &Path) -> Option<InstalledMeta> {
     let bytes = std::fs::read(dir.join(INSTALLED_FILE)).ok()?;
     let meta: InstalledMeta = serde_json::from_slice(&bytes).ok()?;
     let rel = match &meta.kind {
-        InstalledKind::Bin { path } => path.as_str(),
+        InstalledKind::Bin { path, .. } => path.as_str(),
         InstalledKind::Node { script } => script.as_str(),
     };
     if !valid_rel_path(rel) {
@@ -565,7 +645,8 @@ fn swap_in(tmp_dir: &Path, target_dir: &Path, server: &str) -> Result<(), FsErro
     Ok(())
 }
 
-/// Called by `extensions::ext_uninstall` to remove `<data>/language-servers/<extension>`.
+/// Called by `extensions::ext_uninstall` to remove `<data>/language-servers/<extension>`
+/// and `<data>/language-server-cache/<extension>`.
 pub(crate) fn remove_extension_servers(data_dir: &Path, extension: &str) {
     if !valid_id(extension) {
         return;
@@ -573,6 +654,9 @@ pub(crate) fn remove_extension_servers(data_dir: &Path, extension: &str) {
     let root = servers_root(data_dir);
     let _ = trash_and_remove(&root.join(extension), extension);
     cleanup_leftovers(&root, None);
+    let c_root = cache_root(data_dir);
+    let _ = trash_and_remove(&c_root.join(extension), extension);
+    cleanup_leftovers(&c_root, None);
 }
 
 // ---------- PATH lookup, stubs & process helpers ----------
@@ -1456,7 +1540,10 @@ async fn install_go(
     }
     set_executable_if_unix(&bin_path)?;
 
-    Ok(InstalledMeta { version: version.to_string(), kind: InstalledKind::Bin { path: format!("bin/{exe_name}") } })
+    Ok(InstalledMeta {
+        version: version.to_string(),
+        kind: InstalledKind::Bin { path: format!("bin/{exe_name}"), args: Vec::new() },
+    })
 }
 
 async fn install_download(
@@ -1478,7 +1565,10 @@ async fn install_download(
         .await
         .map_err(|e| FsError::io(e.to_string()))??;
 
-    Ok(InstalledMeta { version: version.to_string(), kind: InstalledKind::Bin { path: target.bin.clone() } })
+    Ok(InstalledMeta {
+        version: version.to_string(),
+        kind: InstalledKind::Bin { path: target.bin.clone(), args: target.args.clone() },
+    })
 }
 
 // ---------- core implementations (testable without Core / process env) ----------
@@ -1587,10 +1677,16 @@ async fn install_server_inner(
         return Err(FsError::io(format!("설치 정보를 저장하지 못했어요: {e}")));
     }
 
+    let data_owned = data_dir.to_path_buf();
+    let ext_owned = extension.to_string();
     let server_owned = server.to_string();
-    tokio::task::spawn_blocking(move || swap_in(&tmp_dir, &target_dir, &server_owned))
-        .await
-        .map_err(|e| FsError::io(e.to_string()))?
+    tokio::task::spawn_blocking(move || {
+        swap_in(&tmp_dir, &target_dir, &server_owned)?;
+        remove_server_cache(&data_owned, &ext_owned, &server_owned);
+        Ok(())
+    })
+    .await
+    .map_err(|e| FsError::io(e.to_string()))?
 }
 
 fn uninstall_server_inner(data_dir: &Path, extension: &str, server: &str) -> Result<(), FsError> {
@@ -1603,10 +1699,17 @@ fn uninstall_server_inner(data_dir: &Path, extension: &str, server: &str) -> Res
     trash_and_remove(&target_dir, server)?;
     cleanup_leftovers(&ext_dir, Some(server));
     let _ = std::fs::remove_dir(&ext_dir);
+    remove_server_cache(data_dir, extension, server);
     Ok(())
 }
 
-async fn launch_inner(data_dir: &Path, extension: &str, server: &str, path_env: Option<&OsStr>) -> Result<Launch, FsError> {
+async fn launch_inner(
+    data_dir: &Path,
+    extension: &str,
+    server: &str,
+    root: &Path,
+    path_env: Option<&OsStr>,
+) -> Result<Launch, FsError> {
     let spec = load_extension_spec(data_dir, extension, server)?;
     let env = path_env
         .map(|p| vec![(OsString::from("PATH"), p.to_os_string())])
@@ -1616,7 +1719,28 @@ async fn launch_inner(data_dir: &Path, extension: &str, server: &str, path_env: 
     let dir = server_dir(data_dir, extension, server);
     if let Some(meta) = read_installed(&dir) {
         return match meta.kind {
-            InstalledKind::Bin { path } => Ok(Launch { program: dir.join(path), args: spec_args, env }),
+            InstalledKind::Bin { path, args: installed_args } => {
+                let args = if installed_args.is_empty() {
+                    spec_args
+                } else {
+                    let cache = project_cache_dir(data_dir, extension, server, root);
+                    let mut used_cache = false;
+                    let expanded: Vec<OsString> = installed_args
+                        .iter()
+                        .map(|raw| {
+                            let (expanded, hit) = expand_arg(raw, &dir, &cache);
+                            used_cache |= hit;
+                            expanded
+                        })
+                        .collect();
+                    if used_cache {
+                        std::fs::create_dir_all(&cache)
+                            .map_err(|e| FsError::io(format!("언어 서버 캐시 폴더를 만들지 못했어요: {e}")))?;
+                    }
+                    expanded
+                };
+                Ok(Launch { program: dir.join(path), args, env })
+            }
             InstalledKind::Node { script } => {
                 let node = find_first_on_path("node", path_env)
                     .ok_or_else(|| FsError::not_found("Node.js를 찾을 수 없어요. Node.js를 설치해 주세요."))?;
@@ -1662,9 +1786,9 @@ pub async fn uninstall_server(core: &Core, extension: String, server: String) ->
 /// On Windows, PATH hits resolved via `PATHEXT` that end in `.cmd`/`.bat` are unwrapped to
 /// `node <script>` when they are standard npm shims; other batch scripts fall back to
 /// `cmd.exe /D /C <script> <args>` because `CreateProcess` cannot run `.cmd`/`.bat` directly.
-pub async fn launch(core: &Core, extension: String, server: String) -> Result<Launch, FsError> {
+pub async fn launch(core: &Core, extension: String, server: String, root: &Path) -> Result<Launch, FsError> {
     let path_env = shell_env::path();
-    launch_inner(core.data_dir(), &extension, &server, path_env.as_deref()).await
+    launch_inner(core.data_dir(), &extension, &server, root, path_env.as_deref()).await
 }
 
 #[cfg(test)]

@@ -151,6 +151,18 @@ fn resolve_existing(canon_root: &Path, segments: &[String]) -> Result<PathBuf, F
     Ok(canon)
 }
 
+/// Resolve a relative directory (`""` or `"."` = `root`) strictly inside `root`
+/// and ensure it exists and is a directory.
+pub fn resolve_existing_dir(root: &str, rel: &str) -> Result<PathBuf, FsError> {
+    let canon_root = canonical_root(root)?;
+    let segments = parse_rel_segments(rel, true)?;
+    let canon = resolve_existing(&canon_root, &segments)?;
+    if !canon.is_dir() {
+        return Err(FsError::invalid_path("작업 디렉터리가 폴더가 아니에요."));
+    }
+    Ok(canon)
+}
+
 /// Resolve a path that may not exist yet by validating the deepest existing
 /// ancestor with `canonicalize` to prevent symlink escapes outside `canon_root`.
 fn resolve_new_target(canon_root: &Path, segments: &[String]) -> Result<PathBuf, FsError> {
@@ -1171,6 +1183,36 @@ mod tests {
             assert!(!outside.join("ok.txt").exists());
         }
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_existing_dir_validates_inside_root() {
+        let base = temp_workspace("resolve-dir");
+        let root = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(root.join("sub/nested")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("file.txt"), "hi").unwrap();
+
+        let root_str = root.to_str().unwrap();
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+        assert_eq!(resolve_existing_dir(root_str, "").unwrap(), canon_root);
+        assert_eq!(resolve_existing_dir(root_str, ".").unwrap(), canon_root);
+        assert_eq!(
+            resolve_existing_dir(root_str, "sub/nested").unwrap(),
+            std::fs::canonicalize(root.join("sub/nested")).unwrap()
+        );
+        assert_eq!(resolve_existing_dir(root_str, "missing").unwrap_err().kind, "not_found");
+        assert_eq!(resolve_existing_dir(root_str, "file.txt").unwrap_err().kind, "invalid_path");
+        for bad in ["..", "../outside", "sub/../../outside", "/etc", "C:\\Windows"] {
+            assert_eq!(resolve_existing_dir(root_str, bad).unwrap_err().kind, "invalid_path", "{bad}");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("escape")).unwrap();
+            assert_eq!(resolve_existing_dir(root_str, "escape").unwrap_err().kind, "invalid_path");
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }

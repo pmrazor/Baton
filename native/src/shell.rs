@@ -35,7 +35,7 @@ use crate::{
     panel_views::{HEAD_HEIGHT, PanelHead, PanelPage},
     search_panel::SearchPanel,
     shell_demo,
-    shell_frame::{DOCK_WINDOW, FocusSide, Frame, PanelTab, Problem, SIDE_MAX, SIDE_MIN, SIDE_WIDTH, SideView},
+    shell_frame::{DOCK_WINDOW, FocusSide, Frame, PanelTab, Problem, RunAction, SIDE_MAX, SIDE_MIN, SIDE_WIDTH, SideView},
     shell_menu::{self, ShellAssets},
     shell_rail::{self, Rail},
     shell_saved::{self, Writer},
@@ -176,7 +176,7 @@ struct Shell {
     panes: HashMap<String, Entity<ChatPane>>,
     mode: WindowMode,
     auth: Option<(AuthPrompt, DialogId)>,
-    _subscriptions: [Subscription; 10],
+    _subscriptions: [Subscription; 11],
 }
 
 impl Shell {
@@ -205,14 +205,24 @@ impl Shell {
                     this.frame.update(cx, Frame::disk_changed);
                 }
             }),
-            cx.subscribe_in(&terminals, window, |this, _, event, window, cx| {
-                let TerminalsEvent::LoginEnded { tab, code, .. } = event;
-                if *code == 0 {
-                    this.frame.update(cx, |frame, cx| frame.finish_login(tab, cx));
-                } else {
-                    let text = "로그인이 끝나지 않았어요. 터미널에서 Enter를 누르면 다시 시도해요.";
-                    toast::push(window, Notification::warning(text), cx);
+            cx.subscribe_in(&terminals, window, |this, _, event, window, cx| match event {
+                TerminalsEvent::LoginEnded { tab, code } => {
+                    if *code == 0 {
+                        this.frame.update(cx, |frame, cx| frame.finish_login(tab, cx));
+                    } else {
+                        let text = "로그인이 끝나지 않았어요. 터미널에서 Enter를 누르면 다시 시도해요.";
+                        toast::push(window, Notification::warning(text), cx);
+                    }
                 }
+                TerminalsEvent::RunStarted { folder } => {
+                    if this.frame.read(cx).store.read(cx).state.workspace.as_deref() == Some(folder.as_str()) {
+                        this.frame.update(cx, |frame, cx| frame.open_panel(PanelTab::Terminal, cx));
+                    }
+                }
+            }),
+            cx.subscribe_in(&frame, window, |this, _, action: &RunAction, window, cx| match action {
+                RunAction::Run => this.code.update(cx, |code, cx| code.run_front_or_saved(window, cx)),
+                RunAction::Manage => this.code.update(cx, |code, cx| code.open_manage_run_dialog(window, cx)),
             }),
             cx.observe_in(&frame, window, |this, _, window, cx| this.refresh(window, cx)),
             cx.subscribe_in(&frame, window, |_, _, Problem(message), window, cx| {
@@ -247,7 +257,7 @@ impl Shell {
             page: cx.new(|cx| PanelPage::new(frame.clone(), cx)),
             panel_open: frame.read(cx).panel_open,
             panel_tab: frame.read(cx).panel_tab,
-            code: cx.new(|cx| CodeView::new(code.clone(), window, cx)),
+            code: cx.new(|cx| CodeView::with_terminals(code.clone(), terminals.clone(), window, cx)),
             files: cx.new(|cx| FileTree::new(code.clone(), Some(frame.clone()), window, cx)),
             search: cx.new(|cx| SearchPanel::new(code.clone(), window, cx)),
             git: cx.new(|cx| GitPanel::new(code.clone(), window, cx)),

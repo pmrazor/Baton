@@ -15,7 +15,7 @@ use gpui::{prelude::*, *};
 use gpui_component::WindowExt as _;
 use serde_json::{Value, json};
 
-use crate::{prefs::Prefs, store_api::Reply, themes};
+use crate::{file_icons, prefs::Prefs, store_api::Reply, themes};
 
 pub const DEFAULT_REGISTRY: &str = "https://raw.githubusercontent.com/pmrazor/Baton/main/extensions/index.json";
 /// The setting with another address, if one was entered.
@@ -23,6 +23,7 @@ pub const REGISTRY: &str = "extensionRegistry";
 /// The sources of language servers that the user agreed to download from, by extension.
 const CONSENT: &str = "languageServerDownloads";
 pub const THEMES: &str = "themes";
+pub const FILE_ICONS: &str = file_icons::KIND;
 
 /// What the extensions need from the backend; faked in the tests.
 pub trait ExtensionsApi {
@@ -31,6 +32,7 @@ pub trait ExtensionsApi {
     fn uninstall(&self, id: String) -> Reply<Result<(), String>>;
     fn enable(&self, id: String, enabled: bool) -> Reply<Result<(), String>>;
     fn installed(&self) -> Reply<Result<Vec<InstalledExtension>, String>>;
+    fn read_file(&self, id: String, path: String) -> Reply<Result<String, String>>;
     fn servers(&self) -> Reply<Result<Vec<ServerStatus>, String>>;
     fn install_server(&self, extension: String, server: String) -> Reply<Result<(), String>>;
     fn uninstall_server(&self, extension: String, server: String) -> Reply<Result<(), String>>;
@@ -51,6 +53,9 @@ impl ExtensionsApi for Admin {
     }
     fn installed(&self) -> Reply<Result<Vec<InstalledExtension>, String>> {
         Box::pin(self.installed_extensions())
+    }
+    fn read_file(&self, id: String, path: String) -> Reply<Result<String, String>> {
+        Box::pin(self.read_extension_file(id, path))
     }
     fn servers(&self) -> Reply<Result<Vec<ServerStatus>, String>> {
         Box::pin(self.language_servers())
@@ -121,6 +126,7 @@ pub struct Extension {
     pub keywords: Vec<String>,
     pub themes: bool,
     pub servers: bool,
+    pub file_icons: bool,
     /// `None`: not installed; otherwise whether it is in use.
     pub enabled: Option<bool>,
     /// The newer version that the list has for an installed one.
@@ -164,7 +170,7 @@ fn is_newer(listed: &str, installed: &str) -> bool {
 }
 
 fn shown_kind(kind: &str) -> bool {
-    kind == THEMES || kind == lang_servers::KIND
+    kind == THEMES || kind == lang_servers::KIND || kind == FILE_ICONS
 }
 
 /// The `languageServers` of a manifest that can be read.
@@ -317,6 +323,8 @@ impl ExtensionsStore {
                     this.servers = servers.clone();
                     cx.emit(ServersChanged(servers));
                 }
+                let list = themes::installed(cx).to_vec();
+                file_icons::sync(&api, &list, cx);
                 cx.notify();
             });
             done
@@ -410,6 +418,7 @@ impl ExtensionsStore {
             keywords: listed.and_then(|entry| entry.keywords.clone()).unwrap_or_default(),
             themes: manifest.contributes.contains_key(THEMES),
             servers: manifest.contributes.contains_key(lang_servers::KIND),
+            file_icons: manifest.contributes.contains_key(FILE_ICONS),
             enabled: Some(installed.enabled),
             update: listed.filter(|entry| is_newer(&entry.version, &manifest.version)).map(|entry| entry.version.clone()),
         }
@@ -428,6 +437,7 @@ impl ExtensionsStore {
             keywords: entry.keywords.clone().unwrap_or_default(),
             themes: entry.kinds.iter().any(|kind| kind == THEMES),
             servers: entry.kinds.iter().any(|kind| kind == lang_servers::KIND),
+            file_icons: entry.kinds.iter().any(|kind| kind == FILE_ICONS),
             enabled: None,
             update: None,
         }
@@ -524,6 +534,9 @@ impl ExtensionsStore {
                     false => ("확장을 설치하지 못했어요", Some(Retry::Install)),
                 };
                 if this.end(&id, installed.and(read), failed, retry, cx) {
+                    if !update {
+                        file_icons::select_if_default(&id, cx);
+                    }
                     let wanted = this.servers_of(&id).filter(|server| wants_download(server, update));
                     let wanted: Vec<_> = wanted.map(|server| server.spec.id.clone()).collect();
                     this.download(&id, wanted, window, cx);

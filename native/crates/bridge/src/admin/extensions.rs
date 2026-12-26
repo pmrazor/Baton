@@ -45,6 +45,11 @@ impl Admin {
         self.run(|stopped| stopped, |core| async move { extensions::ext_list_installed(&core).await.map_err(|e| e.message) })
     }
 
+    /// Reads one UTF-8 file from an installed extension (capped by core at 1 MB).
+    pub fn read_extension_file(&self, id: String, path: String) -> impl Future<Output = Result<String, String>> + Send + use<> {
+        self.run(|stopped| stopped, |core| async move { extensions::ext_read_file(&core, id, path).await.map_err(|e| e.message) })
+    }
+
     /// The language servers of all installed extensions.
     pub fn language_servers(&self) -> impl Future<Output = Result<Vec<ServerStatus>, String>> + Send + use<> {
         self.run(|stopped| stopped, |core| async move { lang_servers::list_servers(&core).await.map_err(|e| e.message) })
@@ -93,6 +98,8 @@ mod tests {
         futures_executor::block_on(async {
             assert!(admin.fetch_registry(url.clone()).await.unwrap().extensions.iter().any(|e| e.id == "theme-nord"));
             admin.install_extension(url, "theme-nord".into()).await.unwrap();
+            let raw = admin.read_extension_file("theme-nord".into(), "extension.json".into()).await.unwrap();
+            assert!(raw.contains("\"theme-nord\""));
             admin.enable_extension("theme-nord".into(), false).await.unwrap();
             let installed = admin.installed_extensions().await.unwrap();
             assert_eq!(installed.iter().map(|e| (e.manifest.id.as_str(), e.enabled)).collect::<Vec<_>>(), [("theme-nord", false)]);

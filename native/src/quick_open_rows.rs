@@ -14,6 +14,7 @@ use gpui_kit_assets::IconName;
 
 use crate::{
     code_lsp::kind_name,
+    file_icons,
     fuzzy,
     git_model::relative_time,
     quick_open::{Mode, QuickOpen, Target, mode_of, parse},
@@ -52,14 +53,24 @@ impl QuickOpen {
         let label = || div().min_w_0().truncate().child(highlighted(&hit.label, &hit.matched, &t));
         Some(match &hit.target {
             Target::Chat(_) => row.child(icon(IconName::MessageSquare)).child(label()),
-            Target::File(_) | Target::Line(_) => {
+            Target::File(path) | Target::Line(path) => {
                 let (name, in_name, dir, in_dir) = fuzzy::split_path(&hit.label, &hit.matched);
                 let name = match (&hit.target, self.line) {
                     (Target::Line(_), Some(line)) => div().flex_none().child(format!("{line}번째 줄로 이동 · {name}")),
                     _ => div().flex_none().child(highlighted(name, &in_name, &t)),
                 };
                 let folder = div().flex_1().min_w_0().truncate().text_size(text(11.)).text_color(t.muted);
-                row.child(icon(IconName::File)).child(name).child(folder.child(highlighted(dir, &in_dir, &t)))
+                let muted = t.muted;
+                let file_icon = file_icons::element(
+                    path,
+                    false,
+                    false,
+                    px(13.),
+                    1.0,
+                    move || Icon::new(IconName::File).size(px(13.)).flex_none().text_color(muted).into_any_element(),
+                    cx,
+                );
+                row.child(file_icon).child(name).child(folder.child(highlighted(dir, &in_dir, &t)))
             }
             Target::Command(_) => {
                 let command = self.commands.get(at)?;
@@ -108,7 +119,17 @@ impl QuickOpen {
             &Target::Place(at) => {
                 let found = self.symbols.place(at)?;
                 let (name, _, dir, _) = fuzzy::split_path(&found.path, &[]);
-                row.child(icon(IconName::File))
+                let muted = t.muted;
+                let file_icon = file_icons::element(
+                    &found.path,
+                    false,
+                    false,
+                    px(13.),
+                    1.0,
+                    move || Icon::new(IconName::File).size(px(13.)).flex_none().text_color(muted).into_any_element(),
+                    cx,
+                );
+                row.child(file_icon)
                     .child(div().flex_none().child(format!("{name}:{}", found.place.line)))
                     .child(div().flex_1().min_w_0().truncate().text_size(text(12.)).text_color(t.text_2).child(found.text.clone()))
                     .child(small().max_w(relative(0.35)).truncate().child(dir.to_owned()))

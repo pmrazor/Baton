@@ -15,6 +15,7 @@ use gpui_kit_assets::IconName;
 use crate::{
     code::{Code, CodeEvent, Doc},
     composer::attach_to_chat,
+    file_icons::{self, FileIcons},
     file_tree_rows::{
         CreateKind, FileIconKind, GitMark, GitMarks, KeyMove, MoveOutcome, SelectedEntry, TreeData, TreeRow,
         ancestor_dirs, base_name, can_drop, file_icon_kind, flatten_rows, is_within, join_native_path, join_rel,
@@ -189,6 +190,16 @@ impl Render for DragGhost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
         let icon = if self.dir { IconName::Folder } else { file_icon(&self.name) };
+        let color = if self.dir { t.accent } else { t.muted };
+        let icon_el = file_icons::element(
+            &self.name,
+            self.dir,
+            false,
+            px(14.),
+            1.0,
+            move || Icon::new(icon).flex_none().size(px(14.)).text_color(color).into_any_element(),
+            cx,
+        );
         div()
             .flex()
             .items_center()
@@ -202,7 +213,7 @@ impl Render for DragGhost {
             .shadow_md()
             .text_size(text(12.5))
             .text_color(t.text)
-            .child(Icon::new(icon).size(px(14.)).text_color(if self.dir { t.accent } else { t.muted }))
+            .child(icon_el)
             .child(self.name.clone())
     }
 }
@@ -232,6 +243,7 @@ impl FileTree {
         let events = cx.subscribe_in(&code, window, |this, _, event: &CodeEvent, _, cx| {
             this.on_code_event(event, cx);
         });
+        let icons = cx.observe_global::<FileIcons>(|_, cx| cx.notify());
         let mut this = Self {
             code,
             frame,
@@ -247,7 +259,7 @@ impl FileTree {
             reload_pending: false,
             reveal_task: None,
             dir_tasks: HashMap::new(),
-            _subscriptions: vec![observed, events],
+            _subscriptions: vec![observed, events, icons],
         };
         this.on_code_changed(cx);
         this
@@ -1222,7 +1234,7 @@ impl FileTree {
         depth: usize,
         chevron: Option<IconName>,
         dir: bool,
-        icon: IconName,
+        icon_el: AnyElement,
         input: &Entity<InputState>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1239,7 +1251,7 @@ impl FileTree {
             .pl(px(row_indent(depth, dir)))
             .pr(px(8.))
             .when(dir, |d| d.child(chevron_slot(chevron, t)))
-            .child(Icon::new(icon).flex_none().size(px(14.)).text_color(if dir { t.accent } else { t.muted }))
+            .child(icon_el)
             .child(
                 div()
                     .flex()
@@ -1271,9 +1283,20 @@ impl FileTree {
                 let Some(inline) = self.inline.as_ref() else { return Empty.into_any_element() };
                 let input = inline.input.clone();
                 let dir = kind == CreateKind::Folder;
-                let icon = if dir { IconName::Folder } else { file_icon(&input.read(cx).value()) };
+                let value = input.read(cx).value().to_string();
+                let icon = if dir { IconName::Folder } else { file_icon(&value) };
+                let color = if dir { t.accent } else { t.muted };
+                let icon_el = file_icons::element(
+                    &value,
+                    dir,
+                    false,
+                    px(14.),
+                    1.0,
+                    move || Icon::new(icon).flex_none().size(px(14.)).text_color(color).into_any_element(),
+                    cx,
+                );
                 let id = SharedString::from(format!("tree-create-{target_dir}"));
-                self.render_inline_row(id, depth, None, dir, icon, &input, cx)
+                self.render_inline_row(id, depth, None, dir, icon_el, &input, cx)
             }
             TreeRow::Loading { dir, depth } => {
                 status_row(format!("tree-loading-{dir}"), depth, t).child("불러오는 중...").into_any_element()
@@ -1304,14 +1327,25 @@ impl FileTree {
                 };
                 let chevron = if expanded { IconName::ChevronDown } else { IconName::ChevronRight };
                 if let Some(input) = renaming {
+                    let value = input.read(cx).value().to_string();
+                    let lookup = if value.is_empty() { path.as_str() } else { value.as_str() };
                     let icon = if dir {
                         if expanded { IconName::FolderOpen } else { IconName::Folder }
                     } else {
-                        let value = input.read(cx).value();
-                        file_icon(if value.is_empty() { &path } else { &value })
+                        file_icon(lookup)
                     };
+                    let color = if dir { t.accent } else { t.muted };
+                    let icon_el = file_icons::element(
+                        lookup,
+                        dir,
+                        expanded,
+                        px(14.),
+                        1.0,
+                        move || Icon::new(icon).flex_none().size(px(14.)).text_color(color).into_any_element(),
+                        cx,
+                    );
                     let id = SharedString::from(format!("tree-rename-{path}"));
-                    return self.render_inline_row(id, depth, Some(chevron), dir, icon, &input, cx);
+                    return self.render_inline_row(id, depth, Some(chevron), dir, icon_el, &input, cx);
                 }
 
                 let folder = self.folder.clone().unwrap_or_default();
@@ -1406,13 +1440,22 @@ impl FileTree {
                     })
                     .occlude(true)
                     .when(dir, |d| d.child(chevron_slot(Some(chevron), t)))
-                    .child(
-                        Icon::new(icon)
-                            .flex_none()
-                            .size(px(14.))
-                            .text_color(icon_color)
-                            .when(ignored, |i| i.opacity(0.6)),
-                    )
+                    .child(file_icons::element(
+                        &path,
+                        dir,
+                        expanded,
+                        px(14.),
+                        if ignored { 0.6 } else { 1.0 },
+                        move || {
+                            Icon::new(icon)
+                                .flex_none()
+                                .size(px(14.))
+                                .text_color(icon_color)
+                                .when(ignored, |i| i.opacity(0.6))
+                                .into_any_element()
+                        },
+                        cx,
+                    ))
                     .child(div().flex_1().min_w_0().truncate().child(name))
                     .children(mark.map(|mark| {
                         if dir {

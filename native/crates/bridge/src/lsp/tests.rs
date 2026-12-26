@@ -1271,6 +1271,55 @@ fn root_resolution_prefers_topmost_cargo_workspace_inside_folder() {
     assert_eq!(resolve_root(ws, &file, &["go.mod".into()]), ws);
 }
 
+#[test]
+fn root_resolution_prefers_outermost_java_project_marker_inside_folder() {
+    let markers: Vec<String> = [
+        "settings.gradle",
+        "settings.gradle.kts",
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "mvnw",
+        "gradlew",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+
+    // Multi-module Maven: outermost pom.xml wins over submodule pom.xml.
+    let dir = TempDir::new("roots-maven");
+    let ws = dir.path();
+    let sub_src = ws.join("module-a/src/main/java");
+    std::fs::create_dir_all(&sub_src).unwrap();
+    std::fs::write(ws.join("pom.xml"), "<project/>").unwrap();
+    std::fs::write(ws.join("module-a/pom.xml"), "<project/>").unwrap();
+    let java_file = sub_src.join("App.java");
+    std::fs::write(&java_file, "").unwrap();
+    assert_eq!(resolve_root(ws, &java_file, &markers), ws);
+
+    // Multi-project Gradle: outermost settings.gradle.kts wins over subproject build.gradle.kts.
+    let dir = TempDir::new("roots-gradle");
+    let ws = dir.path();
+    let sub_src = ws.join("app/src/main/java");
+    std::fs::create_dir_all(&sub_src).unwrap();
+    std::fs::write(ws.join("settings.gradle.kts"), "").unwrap();
+    std::fs::write(ws.join("app/build.gradle.kts"), "").unwrap();
+    let java_file = sub_src.join("Main.java");
+    std::fs::write(&java_file, "").unwrap();
+    assert_eq!(resolve_root(ws, &java_file, &markers), ws);
+
+    // Monorepo with nested multi-module Maven: outermost pom.xml inside workspace folder wins.
+    let dir = TempDir::new("roots-monorepo");
+    let ws = dir.path();
+    let sub_src = ws.join("backend/service/src/main/java");
+    std::fs::create_dir_all(&sub_src).unwrap();
+    std::fs::write(ws.join("backend/pom.xml"), "<project/>").unwrap();
+    std::fs::write(ws.join("backend/service/pom.xml"), "<project/>").unwrap();
+    let java_file = sub_src.join("Svc.java");
+    std::fs::write(&java_file, "").unwrap();
+    assert_eq!(resolve_root(ws, &java_file, &markers), ws.join("backend"));
+}
+
 #[tokio::test]
 async fn launch_missing_fails_immediately_without_retrying() {
     let dir = TempDir::new("launch-err");

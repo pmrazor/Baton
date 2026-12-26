@@ -32,7 +32,7 @@ extensions/
 | `license` | SPDX id of the original work's license, e.g. `MIT`. |
 | `author` | Original author or project credited. |
 | `homepage` | Project page of the original work. |
-| `contributes` | Map of contribution kinds; `languages`, `themes`, and `languageServers`. |
+| `contributes` | Map of contribution kinds; `languages`, `themes`, `fileIcons`, and `languageServers`. |
 
 A language needs `id`, `name`, optional `extensions` (`.go`), `filenames`
 (`Dockerfile`), `comments` (`line`, `block`), `indentUnit`, and a `grammar`:
@@ -65,6 +65,42 @@ Credit the palette's original project with the manifest's `license`, `author`
 and `homepage` fields; the index carries them, and theme keywords include
 `theme`, `light`/`dark` and the theme names. Use ids like `theme-<name>`.
 
+## File icons
+
+A file icon extension contributes `contributes.fileIcons`, an array of icon themes:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | `[a-z0-9-]+`, unique within the extension, e.g. `material`. |
+| `name` | Display name, e.g. `Material Icons`. |
+| `path` | Relative path to a single JSON file in the extension folder, e.g. `icons.json` (≤ 1 MB). |
+
+The referenced JSON file embeds all inline SVGs and maps:
+
+```json
+{
+  "icons": { "<name>": "<svg ...>...</svg>" },
+  "file": "<name>",
+  "folder": "<name>",
+  "folderOpen": "<name>",
+  "fileNames": { "cargo.toml": "<name>" },
+  "fileExtensions": { "rs": "<name>", "d.ts": "<name>" },
+  "folderNames": { "src": "<name>" },
+  "folderNamesOpen": { "src": "<name>" },
+  "light": {
+    "fileNames": {},
+    "fileExtensions": {},
+    "folderNames": {},
+    "folderNamesOpen": {}
+  }
+}
+```
+
+- All map keys are lowercase; `fileExtensions` omit the leading `.`.
+- Lookup order for files: exact filename, then longest matching extension (`d.ts` before `ts`), then `file`. Folders check `folderNamesOpen`/`folderNames`, then `folderOpen`/`folder`. Entries under `light` override the base maps on light themes.
+- Every SVG must be ≤ 64 KB and must not contain `<script`, `<image`, `<foreignObject`, `<!DOCTYPE`, `<!ENTITY`, `@import`, non-fragment `url(...)`, or non-fragment `href`/`xlink:href`.
+- Use ids like `icons-<name>`; keywords automatically include `icons`, `아이콘`, and the theme id/name.
+
 ## Language servers
 
 An extension may contribute `contributes.languageServers`, an array of server
@@ -87,7 +123,7 @@ definitions:
 Every install source must be pinned so Baton verifies or reproduces the exact
 artifact before running it:
 
-- **`download`**: `{ "download": { "version": "…", "targets": { "<platform>": { "url", "sha256", "size", "archive", "bin" } } } }`
+- **`download`**: `{ "download": { "version": "…", "targets": { "<platform>": { "url", "sha256", "size", "archive", "bin", "args"? } } } }`
   - Allowed `<platform>` keys: `macos-aarch64`, `macos-x86_64`, `linux-x86_64`,
     `linux-aarch64`, `windows-x86_64`.
   - `url` must be `https://…`; `sha256` must be 64 lowercase hex characters;
@@ -96,6 +132,11 @@ artifact before running it:
   - `archive` is one of `none`, `gz`, `tarGz`, `zip`.
   - `bin` is a relative path inside the archive (or the output filename for
     `none`/`gz`).
+  - `args` is an optional array of strings (≤ 64 entries, each ≤ 1024 bytes, no
+    NUL). When non-empty, it replaces `command.args` for Baton's own downloaded
+    copy (a program found on `PATH` still uses `command.args`). `{dir}` expands
+    to the server's install folder and `{cache}` expands to a per-project
+    writable cache folder created on launch.
 - **`npm`**: `{ "npm": { "packages": { "<name>": "<x.y.z>" }, "bin": "<cmd>" } }`
   - Package versions must be exact (`x.y.z` with optional `-prerelease`); ranges
     (`^`, `~`, `*`) and dist-tags (`latest`) are rejected.

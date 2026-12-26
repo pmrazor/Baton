@@ -72,7 +72,7 @@ impl Terminals {
         app: &Core,
         id: String,
         cwd: &str,
-        command: Option<&TermCommand>,
+        command: Option<(&TermCommand, bool)>,
         cols: u16,
         rows: u16,
     ) -> Result<bool, String> {
@@ -99,10 +99,11 @@ impl Terminals {
         };
         let (exit_app, exit_id) = (app.clone(), id.clone());
         let on_exit = move || exit_app.state::<Terminals>().forget(&exit_id, gen);
-        let builder = command.map_or_else(|| shell_command(cwd), |c| c.builder(cwd));
+        let builder = command.map_or_else(|| shell_command(cwd), |(c, _)| c.builder(cwd));
         let term = start(builder, cols, rows, gen, emit, on_exit).map_err(|e| match command {
             // The PTY library's message can list the whole `PATH`.
-            Some(_) => "명령을 실행할 수 없어요. 에이전트가 설치돼 있는지 확인해 주세요.".into(),
+            Some((_, true)) => "명령을 실행할 수 없어요.".into(),
+            Some((_, false)) => "명령을 실행할 수 없어요. 에이전트가 설치돼 있는지 확인해 주세요.".into(),
             None => e,
         })?;
         map.insert(id, Term { cwd: PathBuf::from(cwd), gone, ..term });
@@ -196,8 +197,113 @@ fn size(cols: u16, rows: u16) -> PtySize {
     PtySize { rows: rows.max(1), cols: cols.max(1), pixel_width: 0, pixel_height: 0 }
 }
 
+/// Which shell syntax [`terminal_open_run`] uses on this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunShell {
+    Posix,
+    PowerShell,
+    Cmd,
+}
+
+/// Returns the shell syntax used by [`terminal_open_run`] on this machine.
+pub fn run_shell() -> RunShell {
+    #[cfg(unix)]
+    {
+        RunShell::Posix
+    }
+    #[cfg(windows)]
+    {
+        if is_powershell(&windows_shell()) { RunShell::PowerShell } else { RunShell::Cmd }
+    }
+}
+
+fn program_basename_lower(program: &str) -> String {
+    // Handle both `/` and `\` so Windows paths work in cross-platform unit tests.
+    program.rsplit(['/', '\\']).next().unwrap_or(program).to_ascii_lowercase()
+}
+
+fn is_powershell(program: &str) -> bool {
+    matches!(program_basename_lower(program).as_str(), "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe")
+}
+
+fn is_windows_shell(program: &str) -> bool {
+    is_powershell(program) || matches!(program_basename_lower(program).as_str(), "cmd" | "cmd.exe")
+}
+
+#[cfg(windows)]
+fn windows_shell() -> String {
+    ["pwsh", "powershell"]
+        .into_iter()
+        .find(|s| crate::agents::command_exists(s))
+        .map(String::from)
+        .or_else(|| std::env::var("COMSPEC").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "cmd.exe".into())
+}
+
+/// Builds a Unix shell [`TermCommand`] for `command`: `<shell> -l -i -c <command>` for known
+/// interactive shells so rc-configured PATHs work, falling back to `/bin/sh -c <command>`.
+pub fn unix_run_command(shell: Option<&str>, command: &str) -> TermCommand {
+    unix_run_command_with(shell, command, |path| {
+        if path.contains('/') { Path::new(path).is_file() } else { crate::agents::command_exists(path) }
+    })
+}
+
+fn unix_run_command_with(shell: Option<&str>, command: &str, exists: impl Fn(&str) -> bool) -> TermCommand {
+    if let Some(shell) = shell.filter(|s| !s.is_empty()) {
+        let name = Path::new(shell).file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if matches!(name, "bash" | "zsh" | "fish" | "ksh" | "mksh" | "ash" | "dash") && exists(shell) {
+            return TermCommand {
+                program: shell.to_owned(),
+                args: vec!["-l".into(), "-i".into(), "-c".into(), command.to_owned()],
+                env: Vec::new(),
+            };
+        }
+    }
+    TermCommand {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), command.to_owned()],
+        env: Vec::new(),
+    }
+}
+
+/// Builds a Windows shell [`TermCommand`] for `command`, preserving the program's exit code.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn windows_run_command(shell: &str, command: &str) -> TermCommand {
+    if is_powershell(shell) {
+        // PowerShell's `-Command` exits 0/1 instead of forwarding a native command's `$LASTEXITCODE`.
+        let script = format!(
+            "$global:LASTEXITCODE = 0\n{command}\n$batonOk = $?\nif ($LASTEXITCODE -is [int] -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\nif (-not $batonOk) {{ exit 1 }}\nexit 0"
+        );
+        TermCommand {
+            program: shell.to_owned(),
+            args: vec!["-NoLogo".into(), "-Command".into(), script],
+            env: Vec::new(),
+        }
+    } else {
+        TermCommand {
+            program: shell.to_owned(),
+            args: vec!["/D".into(), "/S".into(), "/C".into(), command.to_owned()],
+            env: Vec::new(),
+        }
+    }
+}
+
+/// Builds the [`TermCommand`] that executes a user run command in the machine's shell.
+pub fn shell_run_command(command: &str) -> TermCommand {
+    #[cfg(unix)]
+    {
+        let shell = std::env::var("SHELL").ok();
+        unix_run_command(shell.as_deref(), command)
+    }
+    #[cfg(windows)]
+    {
+        windows_run_command(&windows_shell(), command)
+    }
+}
+
 /// A program to run in a terminal instead of the shell, such as an agent's login.
 /// `env` may point at an account's folder, so this never leaves the backend.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TermCommand {
     pub program: String,
     pub args: Vec<String>,
@@ -206,8 +312,8 @@ pub struct TermCommand {
 
 impl TermCommand {
     fn builder(&self, cwd: &str) -> CommandBuilder {
-        // npm's launchers are `.cmd` files, which only cmd.exe can start.
-        let mut cmd = if cfg!(windows) {
+        // npm's launchers are `.cmd` files, which only cmd.exe can start; Windows shells run directly.
+        let mut cmd = if cfg!(windows) && !is_windows_shell(&self.program) {
             let mut cmd = CommandBuilder::new("cmd.exe");
             cmd.args(["/C", &self.program]);
             cmd
@@ -233,15 +339,7 @@ fn shell_command(cwd: &str) -> CommandBuilder {
         cmd
     };
     #[cfg(windows)]
-    let mut cmd = {
-        let shell = ["pwsh", "powershell"]
-            .into_iter()
-            .find(|s| crate::agents::command_exists(s))
-            .map(String::from)
-            .or_else(|| std::env::var("COMSPEC").ok())
-            .unwrap_or_else(|| "cmd.exe".into());
-        CommandBuilder::new(shell)
-    };
+    let mut cmd = CommandBuilder::new(windows_shell());
     prepare(&mut cmd, cwd);
     cmd
 }
@@ -395,21 +493,61 @@ pub async fn terminal_open_command(
     cols: u16,
     rows: u16,
 ) -> Result<bool, String> {
-    open_blocking(core, id, cwd, Some(command), cols, rows).await
+    open_blocking(core, id, cwd, Some((command, false)), cols, rows).await
+}
+
+/// Validates `rel_cwd` inside `workspace` and executes `command` in the user's shell.
+pub async fn terminal_open_run(
+    core: &Core,
+    id: String,
+    workspace: String,
+    rel_cwd: String,
+    command: String,
+    cols: u16,
+    rows: u16,
+) -> Result<bool, String> {
+    let cmd = shell_run_command(&command);
+    terminal_open_run_command(core, id, workspace, rel_cwd, cmd, cols, rows).await
+}
+
+/// Like [`terminal_open_run`], using a caller-built [`TermCommand`] (e.g. for tests).
+pub async fn terminal_open_run_command(
+    core: &Core,
+    id: String,
+    workspace: String,
+    rel_cwd: String,
+    command: TermCommand,
+    cols: u16,
+    rows: u16,
+) -> Result<bool, String> {
+    let app = core.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::files::resolve_existing_dir(&workspace, &rel_cwd).map_err(|e| e.message)?;
+        // Not the resolved path: on Windows it starts with `\\?\`, which cmd.exe and other programs refuse.
+        let mut cwd = PathBuf::from(&workspace);
+        cwd.extend(rel_cwd.split(['/', '\\']).filter(|part| !part.is_empty() && *part != "."));
+        let cwd_str = cwd.to_string_lossy().into_owned();
+        app.state::<Terminals>().open(&app, id, &cwd_str, Some((&command, true)), cols, rows)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 async fn open_blocking(
     core: &Core,
     id: String,
     cwd: String,
-    command: Option<TermCommand>,
+    command: Option<(TermCommand, bool)>,
     cols: u16,
     rows: u16,
 ) -> Result<bool, String> {
     let app = core.clone();
-    tokio::task::spawn_blocking(move || app.state::<Terminals>().open(&app, id, &cwd, command.as_ref(), cols, rows))
-        .await
-        .map_err(|e| e.to_string())?
+    tokio::task::spawn_blocking(move || {
+        let cmd = command.as_ref().map(|(c, is_run)| (c, *is_run));
+        app.state::<Terminals>().open(&app, id, &cwd, cmd, cols, rows)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Only queues the input for the terminal's writer thread.
@@ -557,5 +695,104 @@ mod tests {
         exited.sort();
         assert_eq!(exited, ["src#1", "wt#1"]);
         terminals.kill_all();
+    }
+
+    #[test]
+    fn builds_unix_and_windows_run_commands() {
+        for shell in ["/bin/zsh", "/bin/bash", "/opt/homebrew/bin/fish", "/bin/ksh"] {
+            let cmd = unix_run_command_with(Some(shell), "cargo run", |_| true);
+            assert_eq!(cmd.program, shell);
+            assert_eq!(cmd.args, ["-l", "-i", "-c", "cargo run"]);
+        }
+        // Unknown, missing, or /bin/sh falls back to /bin/sh -c.
+        for (shell, exists) in [
+            (None, true),
+            (Some(""), true),
+            (Some("/bin/sh"), true),
+            (Some("/usr/bin/tcsh"), true),
+            (Some("/usr/bin/nu"), true),
+            (Some("/bin/zsh"), false),
+        ] {
+            let cmd = unix_run_command_with(shell, "echo hi", |_| exists);
+            assert_eq!(cmd.program, "/bin/sh", "{shell:?} {exists}");
+            assert_eq!(cmd.args, ["-c", "echo hi"]);
+        }
+
+        let ps = windows_run_command("pwsh", "python main.py");
+        assert_eq!(ps.program, "pwsh");
+        assert_eq!(ps.args[0], "-NoLogo");
+        assert_eq!(ps.args[1], "-Command");
+        assert!(ps.args[2].contains("python main.py"));
+        assert!(ps.args[2].contains("LASTEXITCODE"));
+        // `$?` tells about the command only right after it.
+        assert!(ps.args[2].contains("python main.py\n$batonOk = $?\n"));
+
+        let cmd = windows_run_command("C:\\Windows\\System32\\cmd.exe", "python main.py");
+        assert_eq!(cmd.program, "C:\\Windows\\System32\\cmd.exe");
+        assert_eq!(cmd.args, ["/D", "/S", "/C", "python main.py"]);
+
+        assert!(is_windows_shell("pwsh"));
+        assert!(is_windows_shell("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"));
+        assert!(is_windows_shell("cmd.exe"));
+        assert!(!is_windows_shell("claude"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminal_open_run_validates_cwd_and_runs_in_subdir() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let sink = Arc::<Recorder>::default();
+        let dirs = Dirs { config: "config".into(), data: "data".into() };
+        let core = Core::new(dirs, "1.2.3", sink.clone(), rt.handle().clone(), Options::default());
+        core.manage(Terminals::default());
+
+        let base = std::env::temp_dir().join(format!("baton-term-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let sub = ws.join("sub");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("escape")).unwrap();
+        let ws_str = ws.to_str().unwrap().to_owned();
+
+        let sh_cmd = |script: &str| TermCommand {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), script.into()],
+            env: vec![("HOME".into(), base.display().to_string())],
+        };
+
+        for bad in ["..", "../outside", "escape", "missing"] {
+            let err = rt
+                .block_on(terminal_open_run_command(&core, "bad#1".into(), ws_str.clone(), bad.into(), sh_cmd("true"), 80, 24))
+                .unwrap_err();
+            assert!(!err.is_empty(), "{bad}");
+        }
+
+        assert_eq!(
+            rt.block_on(terminal_open_run_command(
+                &core,
+                "ok#1".into(),
+                ws_str,
+                "sub".into(),
+                sh_cmd("printf 'dir=%s' \"$(basename \"$PWD\")\"; sleep 1; exit 5"),
+                80,
+                24,
+            )),
+            Ok(true)
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (text, code) = loop {
+            let events = sink.0.lock().unwrap().clone();
+            let text: String = events.iter().filter_map(|(_, p)| p["data"].as_str()).collect();
+            if let Some((_, exit)) = events.iter().find(|(name, _)| name == "terminal-exit") {
+                break (text, exit["code"].as_u64());
+            }
+            assert!(Instant::now() < deadline, "terminal timed out");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(text.contains("dir=sub"), "output was {text:?}");
+        assert_eq!(code, Some(5));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

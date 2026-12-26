@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use baton_bridge::{Admin, FolderWatch, LoginRequest, Work};
+use baton_bridge::{Admin, FolderWatch, LoginRequest, TermKind, Work};
 use baton_model::{AppState, Changes, Launch, MergeState};
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, Pixels, Size, Subscription, Task,
@@ -240,6 +240,14 @@ impl EventEmitter<Problem> for Frame {}
 pub struct FocusSide(pub SideView);
 
 impl EventEmitter<FocusSide> for Frame {}
+
+/// Run-command requests from the palette or application menu, handled by `Shell` with `CodeView`.
+pub enum RunAction {
+    Run,
+    Manage,
+}
+
+impl EventEmitter<RunAction> for Frame {}
 
 /// Whether anything besides transcripts and usage numbers changed.
 fn matters(changes: &Changes) -> bool {
@@ -1244,7 +1252,7 @@ impl Frame {
         let shown = self.panel_open && self.panel_tab == PanelTab::Terminal;
         if let Some(folder) = folder.filter(|folder| shown && self.terminals.read(cx).tabs(folder).is_empty()) {
             self.terminals.update(cx, |terminals, cx| {
-                terminals.add(&folder, None, cx);
+                terminals.add(&folder, TermKind::Shell, cx);
             });
         }
     }
@@ -1252,7 +1260,7 @@ impl Frame {
     pub fn new_terminal(&mut self, cx: &mut Context<Self>) {
         let Some(folder) = self.store.read(cx).state.workspace.clone() else { return };
         self.terminals.update(cx, |terminals, cx| {
-            terminals.add(&folder, None, cx);
+            terminals.add(&folder, TermKind::Shell, cx);
         });
     }
 
@@ -1325,14 +1333,14 @@ impl Frame {
         let Some(folder) = self.store.read(cx).state.workspace.clone() else { return };
         (self.panel_open, self.panel_tab) = (true, PanelTab::Terminal);
         self.terminals.update(cx, |terminals, cx| {
-            terminals.add(&folder, Some(login), cx).update(cx, |tab, _| tab.title = Some(title));
+            terminals.add(&folder, TermKind::Login(login), cx).update(cx, |tab, _| tab.title = Some(title));
         });
         self.changed(cx);
     }
 
     /// Closes the login tab and tries again in its folder. Does nothing if the tab is closed already.
     pub fn finish_login(&mut self, tab: &Entity<Terminal>, cx: &mut Context<Self>) {
-        let Some(login) = tab.read(cx).login.clone() else { return };
+        let Some(login) = tab.read(cx).login().cloned() else { return };
         let folder = tab.read(cx).cwd.clone();
         if self.terminals.update(cx, |terminals, cx| terminals.close_tab(tab, cx)) {
             if self.store.read(cx).state.workspace.as_ref() != Some(&folder) {

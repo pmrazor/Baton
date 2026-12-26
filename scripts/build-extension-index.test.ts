@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { keywordsFor, validateLanguageServer } from "./build-extension-index.mjs";
+import {
+  keywordsFor,
+  validateFileIconsData,
+  validateFileIconSvg,
+  validateLanguageServer,
+} from "./build-extension-index.mjs";
 
 const GOOD_HASH = "a".repeat(64);
 
@@ -26,6 +31,7 @@ describe("build-extension-index languageServers", () => {
                 size: 1024,
                 archive: "gz",
                 bin: "rust-analyzer",
+                args: ["--flag={dir}/x", "{cache}/data"],
               },
             },
           },
@@ -149,6 +155,60 @@ describe("build-extension-index languageServers", () => {
           },
         },
       },
+      {
+        ...baseServer(),
+        install: {
+          download: {
+            version: "1.0.0",
+            targets: {
+              "macos-aarch64": {
+                url: "https://example.com/ra.gz",
+                sha256: GOOD_HASH,
+                size: 10,
+                archive: "gz",
+                bin: "ra",
+                args: Array.from({ length: 65 }, () => "a"),
+              },
+            },
+          },
+        },
+      },
+      {
+        ...baseServer(),
+        install: {
+          download: {
+            version: "1.0.0",
+            targets: {
+              "macos-aarch64": {
+                url: "https://example.com/ra.gz",
+                sha256: GOOD_HASH,
+                size: 10,
+                archive: "gz",
+                bin: "ra",
+                args: ["x".repeat(1025)],
+              },
+            },
+          },
+        },
+      },
+      {
+        ...baseServer(),
+        install: {
+          download: {
+            version: "1.0.0",
+            targets: {
+              "macos-aarch64": {
+                url: "https://example.com/ra.gz",
+                sha256: GOOD_HASH,
+                size: 10,
+                archive: "gz",
+                bin: "ra",
+                args: ["bad\0arg"],
+              },
+            },
+          },
+        },
+      },
     ];
     for (const spec of badCases) {
       expect(() => validateLanguageServer("ext", 0, spec)).toThrow();
@@ -166,5 +226,65 @@ describe("build-extension-index languageServers", () => {
       },
     ]);
     expect(kw).toEqual(["ts-ls", "TypeScript Language Server", "typescript", ".ts", ".tsx", "tsconfig.json"]);
+  });
+});
+
+describe("build-extension-index fileIcons", () => {
+  const safeSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill="url(#g)" d="M0 0h24v24H0z"/><use href="#g"/></svg>';
+
+  it("accepts valid icons data with light overrides and local fragment refs", () => {
+    expect(() =>
+      validateFileIconsData(
+        {
+          icons: { file: safeSvg, rs: safeSvg, rsLight: safeSvg, folder: safeSvg, folderOpen: safeSvg },
+          file: "file",
+          folder: "folder",
+          folderOpen: "folderOpen",
+          fileNames: { "cargo.toml": "rs" },
+          fileExtensions: { rs: "rs", "d.ts": "rs" },
+          folderNames: { src: "folder" },
+          folderNamesOpen: { src: "folderOpen" },
+          light: {
+            fileExtensions: { rs: "rsLight" },
+          },
+        },
+        "icons-test",
+      ),
+    ).not.toThrow();
+  });
+
+  it("rejects unsafe SVGs and oversized SVGs", () => {
+    const unsafe = [
+      "",
+      "<div>not svg</div>",
+      '<svg><script>alert(1)</script></svg>',
+      '<svg><image href="#x"/></svg>',
+      '<svg><foreignObject/></svg>',
+      '<!DOCTYPE svg><svg/>',
+      '<!ENTITY x "y"><svg/>',
+      '<svg><style>@import url(#a);</style></svg>',
+      '<svg><path fill="url(https://evil.test/x)"/></svg>',
+      '<svg><path fill="url(\'data:image/png;base64,AA\')"/></svg>',
+      '<svg><use href="https://evil.test/x.svg#a"/></svg>',
+      '<svg><use xlink:href="javascript:alert(1)"/></svg>',
+      `<svg>${"a".repeat(65 * 1024)}</svg>`,
+    ];
+    for (const svg of unsafe) {
+      expect(() => validateFileIconSvg(svg, "test")).toThrow();
+    }
+  });
+
+  it("rejects missing icon refs, uppercase keys, and leading dots in fileExtensions", () => {
+    const base = { icons: { ok: safeSvg } };
+    expect(() => validateFileIconsData({ ...base, file: "missing" }, "t")).toThrow();
+    expect(() => validateFileIconsData({ ...base, fileNames: { "Cargo.toml": "ok" } }, "t")).toThrow();
+    expect(() => validateFileIconsData({ ...base, fileExtensions: { ".rs": "ok" } }, "t")).toThrow();
+    expect(() => validateFileIconsData({ ...base, fileExtensions: { rs: "missing" } }, "t")).toThrow();
+    expect(() => validateFileIconsData({ ...base, light: { folderNames: { SRC: "ok" } } }, "t")).toThrow();
+  });
+
+  it("adds icons and 아이콘 keywords for fileIcons", () => {
+    const kw = keywordsFor(undefined, undefined, undefined, [{ id: "material", name: "Material Icons", path: "icons.json" }]);
+    expect(kw).toEqual(["icons", "아이콘", "material", "Material Icons"]);
   });
 });

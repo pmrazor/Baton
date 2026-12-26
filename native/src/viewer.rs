@@ -3,6 +3,7 @@
 
 use std::{path::PathBuf, time::Instant};
 
+use baton_bridge::Backend;
 use baton_model::{AppState, Session};
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -15,6 +16,7 @@ use crate::{
     bench::{Bench, Mode, Subject},
     chat_pane::ChatPane,
     edition::APP_NAME,
+    prefs::Prefs,
     store::Store,
     theme,
 };
@@ -108,6 +110,10 @@ pub fn run() {
         gpui_component::init(cx);
         crate::korean::install();
         theme::register_fonts(cx);
+        // For the appearance and the themes chosen in the app, which the first frame has.
+        if let Ok(dirs) = Backend::default_dirs() {
+            Prefs::load(dirs.config.join("prefs.json"), cx);
+        }
         cx.on_action(|_: &Quit, cx| cx.quit());
         let quit = if cfg!(target_os = "macos") { "cmd-q" } else { "ctrl-q" };
         cx.bind_keys([KeyBinding::new(quit, Quit, None)]);

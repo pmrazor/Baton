@@ -1,0 +1,199 @@
+{
+  "id": "lsp-java",
+  "name": "Java",
+  "version": "1.0.0",
+  "description": "Java 자동완성, 오류 표시, 정의로 이동",
+  "publisher": "baton",
+  "baton": "0.3.4",
+  "license": "EPL-2.0",
+  "author": "Eclipse JDT LS / Red Hat",
+  "homepage": "https://github.com/redhat-developer/vscode-java",
+  "contributes": {
+    "languageServers": [
+      {
+        "id": "jdtls",
+        "name": "Eclipse JDT Language Server",
+        "languages": [
+          {
+            "id": "java",
+            "extensions": [
+              ".java"
+            ]
+          }
+        ],
+        "rootMarkers": [
+          "settings.gradle",
+          "settings.gradle.kts",
+          "pom.xml",
+          "build.gradle",
+          "build.gradle.kts",
+          "mvnw",
+          "gradlew"
+        ],
+        "command": {
+          "program": "jdtls",
+          "args": [
+            "--jvm-arg=-Djava.import.generatesMetadataFilesAtProjectRoot=false"
+          ]
+        },
+        "install": {
+          "download": {
+            "version": "1.59.0",
+            "targets": {
+              "macos-aarch64": {
+                "url": "https://github.com/redhat-developer/vscode-java/releases/download/v1.59.0/java-darwin-arm64-1.59.0-1165.vsix",
+                "sha256": "7b23ae139a409b7c131ec1582ceea1cfebce08e1aff148862dc62a7e4b96695b",
+                "size": 132958681,
+                "archive": "zip",
+                "bin": "extension/jre/25.0.5.1-macosx-aarch64/bin/java",
+                "args": [
+                  "-Declipse.application=org.eclipse.jdt.ls.core.id1",
+                  "-Dosgi.bundles.defaultStartLevel=4",
+                  "-Declipse.product=org.eclipse.jdt.ls.core.product",
+                  "-Dosgi.checkConfiguration=true",
+                  "-Dosgi.sharedConfiguration.area={dir}/extension/server/config_mac_arm",
+                  "-Dosgi.sharedConfiguration.area.readOnly=true",
+                  "-Dosgi.configuration.cascaded=true",
+                  "-Djava.import.generatesMetadataFilesAtProjectRoot=false",
+                  "-Xmx1G",
+                  "--add-modules=ALL-SYSTEM",
+                  "--add-opens",
+                  "java.base/java.util=ALL-UNNAMED",
+                  "--add-opens",
+                  "java.base/java.lang=ALL-UNNAMED",
+                  "-javaagent:{dir}/extension/lombok/lombok-1.18.49.jar",
+                  "-jar",
+                  "{dir}/extension/server/plugins/org.eclipse.equinox.launcher_1.8.0.v20260804-1928.jar",
+                  "-configuration",
+                  "{cache}/config",
+                  "-data",
+                  "{cache}/data"
+                ]
+              },
+              "macos-x86_64": {
+                "url": "https://github.com/redhat-developer/vscode-java/releases/download/v1.59.0/java-darwin-x64-1.59.0-1165.vsix",
+                "sha256": "2e08a5454366f8ab62c67ede163c4721e3f02b28a2bf6a243df108f7054604f8",
+                "size": 134229009,
+                "archive": "zip",
+                "bin": "extension/jre/25.0.5.1-macosx-x86_64/bin/java",
+                "args": [
+                  "-Declipse.application=org.eclipse.jdt.ls.core.id1",
+                  "-Dosgi.bundles.defaultStartLevel=4",
+                  "-Declipse.product=org.eclipse.jdt.ls.core.product",
+                  "-Dosgi.checkConfiguration=true",
+                  "-Dosgi.sharedConfiguration.area={dir}/extension/server/config_mac",
+                  "-Dosgi.sharedConfiguration.area.readOnly=true",
+                  "-Dosgi.configuration.cascaded=true",
+                  "-Djava.import.generatesMetadataFilesAtProjectRoot=false",
+                  "-Xmx1G",
+                  "--add-modules=ALL-SYSTEM",
+                  "--add-opens",
+                  "java.base/java.util=ALL-UNNAMED",
+                  "--add-opens",
+                  "java.base/java.lang=ALL-UNNAMED",
+                  "-javaagent:{dir}/extension/lombok/lombok-1.18.49.jar",
+                  "-jar",
+                  "{dir}/extension/server/plugins/org.eclipse.equinox.launcher_1.8.0.v20260804-1928.jar",
+                  "-configuration",
+                  "{cache}/config",
+                  "-data",
+                  "{cache}/data"
+                ]
+              },
+              "linux-aarch64": {
+                "url": "https://github.com/redhat-developer/vscode-java/releases/download/v1.59.0/java-linux-arm64-1.59.0-1165.vsix",
+                "sha256": "11f1761c4c11ff5dd5a2cd2309dc1a1fc3b4810496f84510bd92c3b492c03304",
+                "size": 137422144,
+                "archive": "zip",
+                "bin": "extension/jre/25.0.5.1-linux-aarch64/bin/java",
+                "args": [
+                  "-Declipse.application=org.eclipse.jdt.ls.core.id1",
+                  "-Dosgi.bundles.defaultStartLevel=4",
+                  "-Declipse.product=org.eclipse.jdt.ls.core.product",
+                  "-Dosgi.checkConfiguration=true",
+                  "-Dosgi.sharedConfiguration.area={dir}/extension/server/config_linux_arm",
+                  "-Dosgi.sharedConfiguration.area.readOnly=true",
+                  "-Dosgi.configuration.cascaded=true",
+                  "-Djava.import.generatesMetadataFilesAtProjectRoot=false",
+                  "-Xmx1G",
+                  "--add-modules=ALL-SYSTEM",
+                  "--add-opens",
+                  "java.base/java.util=ALL-UNNAMED",
+                  "--add-opens",
+                  "java.base/java.lang=ALL-UNNAMED",
+                  "-javaagent:{dir}/extension/lombok/lombok-1.18.49.jar",
+                  "-jar",
+                  "{dir}/extension/server/plugins/org.eclipse.equinox.launcher_1.8.0.v20260804-1928.jar",
+                  "-configuration",
+                  "{cache}/config",
+                  "-data",
+                  "{cache}/data"
+                ]
+              },
+              "linux-x86_64": {
+                "url": "https://github.com/redhat-developer/vscode-java/releases/download/v1.59.0/java-linux-x64-1.59.0-1165.vsix",
+                "sha256": "775beeab48dd310142e939660dc14d326fe57704e565b3008e226f2359ffa383",
+                "size": 138236228,
+                "archive": "zip",
+                "bin": "extension/jre/25.0.5.1-linux-x86_64/bin/java",
+                "args": [
+                  "-Declipse.application=org.eclipse.jdt.ls.core.id1",
+                  "-Dosgi.bundles.defaultStartLevel=4",
+                  "-Declipse.product=org.eclipse.jdt.ls.core.product",
+                  "-Dosgi.checkConfiguration=true",
+                  "-Dosgi.sharedConfiguration.area={dir}/extension/server/config_linux",
+                  "-Dosgi.sharedConfiguration.area.readOnly=true",
+                  "-Dosgi.configuration.cascaded=true",
+                  "-Djava.import.generatesMetadataFilesAtProjectRoot=false",
+                  "-Xmx1G",
+                  "--add-modules=ALL-SYSTEM",
+                  "--add-opens",
+                  "java.base/java.util=ALL-UNNAMED",
+                  "--add-opens",
+                  "java.base/java.lang=ALL-UNNAMED",
+                  "-javaagent:{dir}/extension/lombok/lombok-1.18.49.jar",
+                  "-jar",
+                  "{dir}/extension/server/plugins/org.eclipse.equinox.launcher_1.8.0.v20260804-1928.jar",
+                  "-configuration",
+                  "{cache}/config",
+                  "-data",
+                  "{cache}/data"
+                ]
+              },
+              "windows-x86_64": {
+                "url": "https://github.com/redhat-developer/vscode-java/releases/download/v1.59.0/java-win32-x64-1.59.0-1165.vsix",
+                "sha256": "ee61c84b916e93f3b0d75b26cab423176a8036ca6964484e797b1a072355b440",
+                "size": 134221214,
+                "archive": "zip",
+                "bin": "extension/jre/25.0.5.1-win32-x86_64/bin/java.exe",
+                "args": [
+                  "-Declipse.application=org.eclipse.jdt.ls.core.id1",
+                  "-Dosgi.bundles.defaultStartLevel=4",
+                  "-Declipse.product=org.eclipse.jdt.ls.core.product",
+                  "-Dosgi.checkConfiguration=true",
+                  "-Dosgi.sharedConfiguration.area={dir}/extension/server/config_win",
+                  "-Dosgi.sharedConfiguration.area.readOnly=true",
+                  "-Dosgi.configuration.cascaded=true",
+                  "-Djava.import.generatesMetadataFilesAtProjectRoot=false",
+                  "-Xmx1G",
+                  "--add-modules=ALL-SYSTEM",
+                  "--add-opens",
+                  "java.base/java.util=ALL-UNNAMED",
+                  "--add-opens",
+                  "java.base/java.lang=ALL-UNNAMED",
+                  "-javaagent:{dir}/extension/lombok/lombok-1.18.49.jar",
+                  "-jar",
+                  "{dir}/extension/server/plugins/org.eclipse.equinox.launcher_1.8.0.v20260804-1928.jar",
+                  "-configuration",
+                  "{cache}/config",
+                  "-data",
+                  "{cache}/data"
+                ]
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+}

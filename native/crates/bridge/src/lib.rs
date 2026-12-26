@@ -32,7 +32,7 @@ mod work;
 pub use admin::Admin;
 pub use admin::agents::{AdapterCheck, AgentCliInfo, MigrateCandidate, MigrateOrphan, MigrateScan, MigrateSummary};
 pub use lsp::{LspBackend, LspEvent, LspReceiver};
-pub use terminals::{LoginRequest, TermEvent, TerminalBackend};
+pub use terminals::{LoginRequest, RunRequest, TermEvent, TermKind, TerminalBackend};
 pub use updater::{Channel, Download, Downloading, InstallKind, Release, Updater};
 pub use watch::{FolderWatch, WatchReceiver, WatchTrigger};
 pub use work::Work;
@@ -206,7 +206,13 @@ impl Backend {
 
     /// The terminals' commands and events.
     pub fn terminals(&self) -> TerminalBackend {
-        TerminalBackend { core: self.core.clone(), handle: self.handle.clone(), events: self.terminal_events.clone() }
+        TerminalBackend {
+            core: self.core.clone(),
+            handle: self.handle.clone(),
+            events: self.terminal_events.clone(),
+            #[cfg(test)]
+            test_shell: None,
+        }
     }
 
     /// Language Server Protocol client and its separate event stream.

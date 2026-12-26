@@ -1,6 +1,6 @@
 [package]
 name = "baton-native"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2024"
 publish = false
 description = "One workspace for all your coding agents"
@@ -37,6 +37,7 @@ gpui-component = { version = "=0.13.0", features = [
     "tree-sitter-diff",
     "tree-sitter-go",
     "tree-sitter-html",
+    "tree-sitter-java",
     "tree-sitter-javascript",
     "tree-sitter-lua",
     "tree-sitter-markdown",

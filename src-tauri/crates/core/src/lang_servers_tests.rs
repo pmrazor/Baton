@@ -445,7 +445,8 @@ async fn path_vs_own_copy_precedence_and_blocked_status() {
     assert_eq!(win_list[2].size, Some(1234));
 
     // Launch resolves to PATH copy with args and PATH env
-    let launched = launch_inner(&data, "lang-demo", "my-lsp", Some(bin_dir.as_os_str())).await.unwrap();
+    let root = base.join("project");
+    let launched = launch_inner(&data, "lang-demo", "my-lsp", &root, Some(bin_dir.as_os_str())).await.unwrap();
     assert_eq!(launched.program, path_bin);
     assert_eq!(launched.args, vec![OsString::from("--stdio")]);
     assert_eq!(launched.env, vec![(OsString::from("PATH"), bin_dir.as_os_str().to_os_string())]);
@@ -455,7 +456,7 @@ async fn path_vs_own_copy_precedence_and_blocked_status() {
     write_executable(&own_dir, "my-lsp-own", "#!/bin/sh\necho own\n");
     let meta = InstalledMeta {
         version: "my-lsp@0.9.0".into(),
-        kind: InstalledKind::Bin { path: "my-lsp-own".into() },
+        kind: InstalledKind::Bin { path: "my-lsp-own".into(), args: Vec::new() },
     };
     std::fs::write(own_dir.join(INSTALLED_FILE), serde_json::to_vec(&meta).unwrap()).unwrap();
 
@@ -464,7 +465,7 @@ async fn path_vs_own_copy_precedence_and_blocked_status() {
         list[0].source,
         ServerSource::Installed { version: "my-lsp@0.9.0".into(), outdated: true }
     );
-    let launched = launch_inner(&data, "lang-demo", "my-lsp", Some(bin_dir.as_os_str())).await.unwrap();
+    let launched = launch_inner(&data, "lang-demo", "my-lsp", &root, Some(bin_dir.as_os_str())).await.unwrap();
     assert_eq!(launched.program, own_dir.join("my-lsp-own"));
 
     // 3. Uninstall removes own copy only; PATH copy remains
@@ -502,7 +503,7 @@ async fn rustup_proxy_checked_via_rustup_which() {
 
     let list = list_servers_inner(&data, Some(cargo_bin.as_os_str()), Some("macos-aarch64")).await.unwrap();
     assert_eq!(list[0].source, ServerSource::Missing);
-    assert!(launch_inner(&data, "lang-rust", "rust-analyzer", Some(cargo_bin.as_os_str())).await.is_err());
+    assert!(launch_inner(&data, "lang-rust", "rust-analyzer", &base, Some(cargo_bin.as_os_str())).await.is_err());
 
     // Now fake rustup succeeds `which rust-analyzer`
     write_executable(&cargo_bin, "rustup", "#!/bin/sh\n[ \"$1\" = \"which\" ] && [ \"$2\" = \"rust-analyzer\" ]\n");
@@ -602,7 +603,7 @@ async fn downloads_all_archive_kinds_from_local_http_server() {
         ("srv-zip", "nested/srv-zip"),
     ] {
         install_server_inner(&data, "lang-dl", id, None, Some(plat)).await.unwrap();
-        let launch = launch_inner(&data, "lang-dl", id, None).await.unwrap();
+        let launch = launch_inner(&data, "lang-dl", id, &base, None).await.unwrap();
         let expected = server_dir(&data, "lang-dl", id).join(rel);
         assert_eq!(launch.program, expected);
         assert_eq!(std::fs::read(&expected).unwrap(), payload);
@@ -864,7 +865,7 @@ printf 'console.log("helper");\n' > node_modules/helper-pkg/helper.js
     install_server_inner(&data, "lang-ts", "acme-lsp", Some(injected), Some("macos-aarch64"))
         .await
         .unwrap();
-    let launched = launch_inner(&data, "lang-ts", "acme-lsp", Some(injected)).await.unwrap();
+    let launched = launch_inner(&data, "lang-ts", "acme-lsp", &base, Some(injected)).await.unwrap();
     assert_eq!(launched.program, fake_node);
     assert_eq!(
         launched.args,
@@ -887,7 +888,7 @@ printf 'console.log("helper");\n' > node_modules/helper-pkg/helper.js
     install_server_inner(&data, "lang-ts", "helper-lsp", Some(injected), Some("macos-aarch64"))
         .await
         .unwrap();
-    let launched = launch_inner(&data, "lang-ts", "helper-lsp", Some(injected)).await.unwrap();
+    let launched = launch_inner(&data, "lang-ts", "helper-lsp", &base, Some(injected)).await.unwrap();
     assert_eq!(launched.program, fake_node);
     assert_eq!(
         launched.args,
@@ -947,7 +948,7 @@ chmod +x "$GOBIN/gopls"
     install_server_inner(&data, "lang-go", "gopls", Some(injected), Some("macos-aarch64"))
         .await
         .unwrap();
-    let launched = launch_inner(&data, "lang-go", "gopls", Some(injected)).await.unwrap();
+    let launched = launch_inner(&data, "lang-go", "gopls", &base, Some(injected)).await.unwrap();
     assert_eq!(launched.program, server_dir(&data, "lang-go", "gopls").join("bin/gopls"));
     assert_eq!(launched.args, vec![OsString::from("serve")]);
 
@@ -1071,5 +1072,248 @@ async fn ext_uninstall_removes_extension_language_servers() {
     ext_uninstall(&core, "lang-empty".into()).await.unwrap();
     assert!(!dirs.data.join("extensions/lang-empty").exists());
 
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn validates_download_args_limits_and_nul() {
+    let good_hash = sha256_hex(b"hello");
+    let make_spec = |id: &str, args: Value| {
+        json!({
+            "id": id,
+            "name": id,
+            "languages": [{"id": "java", "extensions": [".java"]}],
+            "command": {"program": "jdtls"},
+            "install": {
+                "download": {
+                    "version": "1.0.0",
+                    "targets": {
+                        "macos-aarch64": {
+                            "url": "https://example.com/a.zip",
+                            "sha256": good_hash,
+                            "size": 5,
+                            "archive": "zip",
+                            "bin": "bin/java",
+                            "args": args
+                        }
+                    }
+                }
+            }
+        })
+    };
+
+    let mut contributes = Map::new();
+    contributes.insert(
+        KIND.into(),
+        json!([
+            // valid: exactly 64 args of <= 1024 bytes
+            make_spec("valid-args", json!(vec!["x".repeat(1024); 64])),
+            // invalid: 65 args
+            make_spec("too-many-args", json!(vec!["a"; 65])),
+            // invalid: arg > 1024 bytes
+            make_spec("arg-too-long", json!(["x".repeat(1025)])),
+            // invalid: NUL byte
+            make_spec("arg-nul", json!(["foo\0bar"])),
+        ]),
+    );
+    let specs = parse_specs("lsp-java", &contributes);
+    let ids: Vec<&str> = specs.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["valid-args"]);
+}
+
+#[test]
+fn expand_arg_is_single_pass_and_preserves_os_str() {
+    // Path containing `{cache}` must not be expanded again when replacing `{dir}`.
+    let dir = PathBuf::from("/tmp/{cache}/srv");
+    let cache = PathBuf::from("/tmp/{dir}/cache");
+
+    let (expanded, used_cache) = expand_arg("-javaagent:{dir}/lombok.jar", &dir, &cache);
+    assert!(!used_cache);
+    assert_eq!(expanded, OsString::from("-javaagent:/tmp/{cache}/srv/lombok.jar"));
+
+    let (expanded, used_cache) = expand_arg("{dir}:{cache}:{dir}", &dir, &cache);
+    assert!(used_cache);
+    assert_eq!(expanded, OsString::from("/tmp/{cache}/srv:/tmp/{dir}/cache:/tmp/{cache}/srv"));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let non_utf8_dir = PathBuf::from(OsString::from_vec(b"/tmp/dir-\xff".to_vec()));
+        let (expanded, used_cache) = expand_arg("-jar={dir}/a.jar", &non_utf8_dir, &cache);
+        assert!(!used_cache);
+        assert_eq!(expanded.as_bytes(), b"-jar=/tmp/dir-\xff/a.jar");
+    }
+}
+
+#[tokio::test]
+async fn download_args_expand_placeholders_manage_cache_and_preserve_legacy_installed() {
+    let base = temp_dir("download-args");
+    let data = base.join("data");
+    let bin_dir = base.join("path-bin");
+    let root_a = base.join("proj-a");
+    let root_b = base.join("proj-b");
+    std::fs::create_dir_all(&root_a).unwrap();
+    std::fs::create_dir_all(&root_b).unwrap();
+
+    #[cfg(unix)]
+    let path_bin = write_executable(&bin_dir, "jdtls", "#!/bin/sh\necho path-jdtls\n");
+
+    let zip_v1 = make_zip(&[
+        ("[Content_Types].xml", b"<Types/>", 0o644),
+        ("extension/jre/bin/java", b"#!/bin/sh\necho java-v1\n", 0o755),
+        ("extension/jre/lib/jspawnhelper", b"#!/bin/sh\necho helper\n", 0o755),
+    ]);
+    let zip_v2 = make_zip(&[
+        ("[Content_Types].xml", b"<Types/>", 0o644),
+        ("extension/jre/bin/java", b"#!/bin/sh\necho java-v2\n", 0o755),
+    ]);
+    let (url_base, server_task) = serve_bytes(vec![
+        ("v1.vsix".into(), zip_v1.clone()),
+        ("v2.vsix".into(), zip_v2.clone()),
+    ])
+    .await;
+
+    let plat = "macos-aarch64";
+    write_ext_manifest(
+        &data,
+        "lsp-java",
+        true,
+        json!([{
+            "id": "jdtls",
+            "name": "JDT LS",
+            "languages": [{"id": "java", "extensions": [".java"]}],
+            "command": {"program": "jdtls", "args": ["--from-path"]},
+            "install": {
+                "download": {
+                    "version": "1.0.0",
+                    "targets": {
+                        plat: {
+                            "url": format!("{url_base}/v1.vsix"),
+                            "sha256": sha256_hex(&zip_v1),
+                            "size": zip_v1.len(),
+                            "archive": "zip",
+                            "bin": "extension/jre/bin/java",
+                            "args": [
+                                "-javaagent:{dir}/lombok.jar",
+                                "-configuration",
+                                "{cache}/config",
+                                "-data",
+                                "{cache}/data"
+                            ]
+                        }
+                    }
+                }
+            }
+        }]),
+    );
+
+    // Before installing own copy: PATH program always uses command.args, never download target args.
+    #[cfg(unix)]
+    {
+        let launched = launch_inner(&data, "lsp-java", "jdtls", &root_a, Some(bin_dir.as_os_str()))
+            .await
+            .unwrap();
+        assert_eq!(launched.program, path_bin);
+        assert_eq!(launched.args, vec![OsString::from("--from-path")]);
+        assert!(!server_cache_dir(&data, "lsp-java", "jdtls").exists());
+    }
+
+    // Install v1 (also checks `[Content_Types].xml` and unix mode preservation on `jspawnhelper`).
+    install_server_inner(&data, "lsp-java", "jdtls", None, Some(plat)).await.unwrap();
+    let srv_dir = server_dir(&data, "lsp-java", "jdtls");
+    assert!(srv_dir.join("[Content_Types].xml").is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(srv_dir.join("extension/jre/lib/jspawnhelper"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(mode & 0o111, 0, "jspawnhelper must stay executable");
+    }
+
+    // Launch for root_a vs root_b: replaces command.args, expands {dir}/{cache}, distinct cache dirs.
+    let launch_a = launch_inner(&data, "lsp-java", "jdtls", &root_a, None).await.unwrap();
+    let launch_b = launch_inner(&data, "lsp-java", "jdtls", &root_b, None).await.unwrap();
+    let cache_a = project_cache_dir(&data, "lsp-java", "jdtls", &root_a);
+    let cache_b = project_cache_dir(&data, "lsp-java", "jdtls", &root_b);
+    assert_ne!(cache_a, cache_b);
+    assert!(cache_a.is_dir());
+    assert!(cache_b.is_dir());
+    assert_eq!(launch_a.program, srv_dir.join("extension/jre/bin/java"));
+    assert_eq!(
+        launch_a.args,
+        vec![
+            OsString::from(format!("-javaagent:{}/lombok.jar", srv_dir.display())),
+            OsString::from("-configuration"),
+            OsString::from(format!("{}/config", cache_a.display())),
+            OsString::from("-data"),
+            OsString::from(format!("{}/data", cache_a.display())),
+        ]
+    );
+    assert_eq!(launch_b.args[4], OsString::from(format!("{}/data", cache_b.display())));
+
+    // Updating manifest without reinstalling keeps the installed v1's persisted args.
+    write_ext_manifest(
+        &data,
+        "lsp-java",
+        true,
+        json!([{
+            "id": "jdtls",
+            "name": "JDT LS",
+            "languages": [{"id": "java", "extensions": [".java"]}],
+            "command": {"program": "jdtls", "args": ["--from-path"]},
+            "install": {
+                "download": {
+                    "version": "2.0.0",
+                    "targets": {
+                        plat: {
+                            "url": format!("{url_base}/v2.vsix"),
+                            "sha256": sha256_hex(&zip_v2),
+                            "size": zip_v2.len(),
+                            "archive": "zip",
+                            "bin": "extension/jre/bin/java",
+                            "args": ["-Dver=2", "{dir}/only"]
+                        }
+                    }
+                }
+            }
+        }]),
+    );
+    let still_v1 = launch_inner(&data, "lsp-java", "jdtls", &root_a, None).await.unwrap();
+    assert_eq!(still_v1.args[0], OsString::from(format!("-javaagent:{}/lombok.jar", srv_dir.display())));
+
+    // Installing v2 clears the old cache; launching v2 without `{cache}` does NOT recreate cache dir.
+    install_server_inner(&data, "lsp-java", "jdtls", None, Some(plat)).await.unwrap();
+    assert!(!server_cache_dir(&data, "lsp-java", "jdtls").exists());
+    let launch_v2 = launch_inner(&data, "lsp-java", "jdtls", &root_a, None).await.unwrap();
+    assert_eq!(
+        launch_v2.args,
+        vec![OsString::from("-Dver=2"), OsString::from(format!("{}/only", srv_dir.display()))]
+    );
+    assert!(!server_cache_dir(&data, "lsp-java", "jdtls").exists());
+
+    // Old installed.json without `args` field still works and falls back to `command.args`.
+    std::fs::write(
+        srv_dir.join(INSTALLED_FILE),
+        r#"{"version":"1.0.0","kind":{"bin":{"path":"extension/jre/bin/java"}}}"#,
+    )
+    .unwrap();
+    let legacy = launch_inner(&data, "lsp-java", "jdtls", &root_a, None).await.unwrap();
+    assert_eq!(legacy.args, vec![OsString::from("--from-path")]);
+
+    // Server uninstall removes its cache.
+    std::fs::create_dir_all(&cache_a).unwrap();
+    uninstall_server_inner(&data, "lsp-java", "jdtls").unwrap();
+    assert!(!server_cache_dir(&data, "lsp-java", "jdtls").exists());
+
+    // Extension uninstall removes the extension's cache folder too.
+    let dirs = Dirs { config: base.join("config"), data: data.clone() };
+    let core = Core::new(dirs, "0.3.4", Arc::<Recorder>::default(), tokio::runtime::Handle::current(), Options::default());
+    std::fs::create_dir_all(&cache_b).unwrap();
+    ext_uninstall(&core, "lsp-java".into()).await.unwrap();
+    assert!(!cache_root(&data).join("lsp-java").exists());
+
+    server_task.abort();
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -69,7 +69,7 @@ impl Spawner for CoreSpawner {
     fn spawn(&self, server: ServerId, root: PathBuf, _spec: ServerSpec) -> SpawnFuture {
         let core = self.core.clone();
         Box::pin(async move {
-            let launch = lang_servers::launch(&core, server.extension, server.server)
+            let launch = lang_servers::launch(&core, server.extension, server.server, &root)
                 .await
                 .map_err(|e| SpawnError::Launch(e.message))?;
             Transport::spawn_process(&launch, &root)
@@ -2278,6 +2278,8 @@ pub(crate) fn match_language(spec: &ServerSpec, rel_path: &str) -> Option<String
 
 /// Resolves the project root for a file inside `folder` using `root_markers`:
 /// - For `Cargo.toml`, prefers the topmost `Cargo.toml` inside `folder` containing `[workspace]`.
+/// - For Java multi-module projects (`settings.gradle`, `settings.gradle.kts`, `pom.xml`), prefers
+///   the outermost marker inside `folder`.
 /// - Otherwise picks the nearest ancestor directory (not above `folder`) containing any marker.
 /// - Fallback: `folder`.
 pub(crate) fn resolve_root(folder: &Path, abs_file: &Path, root_markers: &[String]) -> PathBuf {
@@ -2308,6 +2310,22 @@ pub(crate) fn resolve_root(folder: &Path, abs_file: &Path, root_markers: &[Strin
         for dir in ancestors.iter().rev() {
             let cargo_toml = dir.join("Cargo.toml");
             if cargo_toml.is_file() && cargo_has_workspace(&cargo_toml) {
+                return dir.clone();
+            }
+        }
+    }
+
+    // Special case: Maven/Gradle multi-module projects — prefer the outermost
+    // `settings.gradle`, `settings.gradle.kts`, or `pom.xml` inside `folder`.
+    const OUTERMOST_MARKERS: &[&str] = &["settings.gradle", "settings.gradle.kts", "pom.xml"];
+    let outermost: Vec<&str> = OUTERMOST_MARKERS
+        .iter()
+        .copied()
+        .filter(|m| root_markers.iter().any(|rm| rm == m))
+        .collect();
+    if !outermost.is_empty() {
+        for dir in ancestors.iter().rev() {
+            if outermost.iter().any(|m| dir.join(m).is_file()) {
                 return dir.clone();
             }
         }

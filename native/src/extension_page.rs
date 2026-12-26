@@ -11,7 +11,8 @@ use serde_json::Value;
 
 use crate::{
     extensions_panel::{install_button, problem, progress, tile},
-    extensions_store::{Extension, ExtensionsStore, THEMES, server_specs, size_text, source_text},
+    extensions_store::{Extension, ExtensionsStore, FILE_ICONS, THEMES, server_specs, size_text, source_text},
+    file_icons::{self, FileIconManifest, FileIcons},
     settings::{self, SettingsTab},
     shell_frame::Frame,
     theme::{MONO_FONT, text, tokens},
@@ -55,14 +56,17 @@ pub struct ExtensionPage {
     focus: FocusHandle,
     scroll: ScrollHandle,
     asked: bool,
-    _subscription: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl ExtensionPage {
     pub fn new(frame: Entity<Frame>, id: String, cx: &mut Context<Self>) -> Self {
         let store = frame.read(cx).extensions.clone();
-        let subscription = cx.observe(&store, |_, _, cx| cx.notify());
-        Self { frame, store, id, focus: cx.focus_handle(), scroll: ScrollHandle::new(), asked: false, _subscription: subscription }
+        let subscriptions = [
+            cx.observe(&store, |_, _, cx| cx.notify()),
+            cx.observe_global::<FileIcons>(|_, cx| cx.notify()),
+        ];
+        Self { frame, store, id, focus: cx.focus_handle(), scroll: ScrollHandle::new(), asked: false, _subscriptions: subscriptions }
     }
 
     pub fn set_id(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -194,6 +198,70 @@ impl ExtensionPage {
         Some(section("테마", cx).children(rows).child(div().flex().child(choose)))
     }
 
+    /// The file icon themes of an installed extension with a preview row and a "사용하기" button.
+    fn file_icons(&self, one: &Extension, cx: &App) -> Option<Div> {
+        let installed = themes::installed(cx).iter().find(|installed| installed.manifest.id == one.id)?;
+        let raw = installed.manifest.contributes.get(FILE_ICONS).and_then(Value::as_array)?;
+        let items: Vec<FileIconManifest> = raw.iter().filter_map(FileIconManifest::parse).collect();
+        if items.is_empty() {
+            return None;
+        }
+        let t = tokens(cx);
+        let active_key = file_icons::chosen(cx).map(|entry| entry.key.as_str());
+        let enabled = installed.enabled;
+        let rows = items.into_iter().map(|item| {
+            let key = format!("{}/{}", installed.manifest.id, item.id);
+            let is_chosen = enabled && active_key == Some(key.as_str());
+            let preview = file_icons::preview_images(&key, cx);
+            let error = file_icons::preview_error(&key, cx).map(str::to_owned);
+            let select_key = key.clone();
+            let selector = format!("page-file-icons-{}", item.id);
+            let button_id = format!("page-use-file-icons-{}", item.id);
+            let button_selector = button_id.clone();
+            let use_btn = Button::new(SharedString::from(button_id))
+                .debug_selector(move || button_selector.clone())
+                .xsmall()
+                .when(!is_chosen, |btn| btn.primary())
+                .label(if is_chosen { "사용 중" } else { "사용하기" })
+                .disabled(!enabled || is_chosen)
+                .on_click(move |_, _, cx| file_icons::choose(Some(&select_key), cx));
+            div()
+                .debug_selector(move || selector.clone())
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(item.name.clone())
+                        .child(use_btn),
+                )
+                .children(preview.filter(|images| !images.is_empty()).map(|images| {
+                    let row_selector = format!("page-file-icons-preview-{}", item.id);
+                    div()
+                        .debug_selector(move || row_selector.clone())
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .p(px(10.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(t.border)
+                        .bg(t.surface)
+                        .children(images.into_iter().map(|image| {
+                            img(image).size(px(20.)).flex_none().object_fit(ObjectFit::Contain)
+                        }))
+                }))
+                .children(error.map(|err| div().text_size(text(12.)).text_color(t.danger).child(err)))
+        });
+        Some(section("파일 아이콘", cx).children(rows))
+    }
+
     fn details(&self, one: &Extension, cx: &App) -> Div {
         let t = tokens(cx);
         let row = |name: &'static str, value: AnyElement| {
@@ -259,6 +327,15 @@ impl Render for ExtensionPage {
             let store = self.store.clone();
             cx.defer(move |cx| store.update(cx, |store, cx| store.ensure_catalog(cx)));
         }
+        let to_preview: Vec<_> =
+            file_icons::entries(cx).iter().filter(|entry| entry.extension_id == self.id).cloned().collect();
+        if !to_preview.is_empty() {
+            cx.defer(move |cx| {
+                for entry in &to_preview {
+                    file_icons::ensure_preview(entry, cx);
+                }
+            });
+        }
         let state = self.store.read(cx);
         let page = div()
             .id("extension-page")
@@ -316,6 +393,7 @@ impl Render for ExtensionPage {
             .children(problem(&self.store, "page-", &one.id, cx))
             .children(one.description.clone().map(|words| div().text_size(text(13.5)).child(words)))
             .children(self.themes(&one, cx))
+            .children(self.file_icons(&one, cx))
             .children(self.servers(&one, cx))
             .child(self.details(&one, cx));
         page.child(body)

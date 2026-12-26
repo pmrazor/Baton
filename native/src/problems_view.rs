@@ -10,6 +10,7 @@ use gpui_kit_assets::IconName;
 use crate::{
     code::{Code, Doc, Place},
     code_lsp::{place, problem_source, severity_order},
+    file_icons::{self, FileIcons},
     fuzzy,
     lsp::{Lsp, LspUpdate, counts, severity},
     theme::{Tokens, text, tokens},
@@ -70,14 +71,17 @@ pub struct ProblemsView {
 
 impl ProblemsView {
     pub fn new(code: Entity<Code>, cx: &mut Context<Self>) -> Self {
-        let mut subscriptions = vec![cx.observe(&code, |this, code, cx| {
-            let folder = code.read(cx).folder().map(str::to_owned);
-            if folder != this.folder {
-                (this.folder, this.stale) = (folder, true);
-                this.scroll.scroll_to_item(0, ScrollStrategy::Top);
-                cx.notify();
-            }
-        })];
+        let mut subscriptions = vec![
+            cx.observe(&code, |this, code, cx| {
+                let folder = code.read(cx).folder().map(str::to_owned);
+                if folder != this.folder {
+                    (this.folder, this.stale) = (folder, true);
+                    this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    cx.notify();
+                }
+            }),
+            cx.observe_global::<FileIcons>(|_, cx| cx.notify()),
+        ];
         subscriptions.extend(Lsp::global(cx).map(|lsp| {
             cx.subscribe(&lsp, |this, _, update: &LspUpdate, cx| {
                 let here = match update {
@@ -149,7 +153,17 @@ impl ProblemsView {
                 let (name, _, dir, _) = fuzzy::split_path(path, &[]);
                 let counted = [("오류", errors), ("경고", warnings)];
                 let counted = counted.iter().filter(|(_, count)| **count > 0).map(|(name, count)| format!("{name} {count}"));
-                row.child(Icon::new(IconName::File).size(px(12.)).flex_none().text_color(t.muted))
+                let muted = t.muted;
+                let file_icon = file_icons::element(
+                    path,
+                    false,
+                    false,
+                    px(12.),
+                    1.0,
+                    move || Icon::new(IconName::File).size(px(12.)).flex_none().text_color(muted).into_any_element(),
+                    cx,
+                );
+                row.child(file_icon)
                     .child(div().flex_none().font_weight(FontWeight::MEDIUM).child(name.to_owned()))
                     .child(small().flex_shrink(1.).min_w_0().truncate().child(dir.to_owned()))
                     .child(small().child(counted.collect::<Vec<_>>().join(" · ")))

@@ -11,7 +11,10 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const EXTENSIONS_DIR = path.join(ROOT, "extensions");
 const INDEX_PATH = path.join(EXTENSIONS_DIR, "index.json");
 const MAX_FILE_SIZE = 1024 * 1024;
+const MAX_SVG_BYTES = 64 * 1024;
 const MAX_DOWNLOAD_SIZE = 500 * 1024 * 1024;
+const MAX_DOWNLOAD_ARGS = 64;
+const MAX_DOWNLOAD_ARG_BYTES = 1024;
 const ID_RE = /^[a-z0-9-]+$/;
 /** LSP language ids may have dots, e.g. `go.mod`. */
 const LANGUAGE_ID_RE = /^[a-z0-9._+-]+$/;
@@ -352,6 +355,23 @@ export function validateLanguageServer(extensionId, index, server) {
       if (!isValidRelPath(target.bin)) {
         fail(`${twhere}.bin must be a safe relative path`);
       }
+      if (target.args !== undefined) {
+        if (!Array.isArray(target.args)) {
+          fail(`${twhere}.args must be an array of strings`);
+        }
+        if (target.args.length > MAX_DOWNLOAD_ARGS) {
+          fail(`${twhere}.args must have at most ${MAX_DOWNLOAD_ARGS} entries`);
+        }
+        for (const arg of target.args) {
+          if (
+            typeof arg !== "string" ||
+            Buffer.byteLength(arg, "utf8") > MAX_DOWNLOAD_ARG_BYTES ||
+            arg.includes("\0")
+          ) {
+            fail(`${twhere}.args entries must be strings <= ${MAX_DOWNLOAD_ARG_BYTES} bytes without NUL`);
+          }
+        }
+      }
     }
   } else if (kind === "go") {
     if (!isValidGoModule(spec.module)) {
@@ -406,7 +426,141 @@ function validateTheme(extensionId, index, theme) {
   }
 }
 
-export function keywordsFor(languages, themes, languageServers) {
+export function validateFileIconSvg(svg, where) {
+  if (typeof svg !== "string" || svg.length === 0) {
+    fail(`${where} must be a non-empty SVG string`);
+  }
+  const bytes = Buffer.byteLength(svg, "utf8");
+  if (bytes > MAX_SVG_BYTES) {
+    fail(`${where}: ${bytes} bytes exceeds the 64 KB SVG limit`);
+  }
+  const lower = svg.toLowerCase();
+  if (!/<svg(?=[\s>/])/.test(lower)) {
+    fail(`${where} must contain an <svg> element`);
+  }
+  for (const forbidden of ["<script", "<image", "<foreignobject", "<!doctype", "<!entity", "@import"]) {
+    if (lower.includes(forbidden)) {
+      fail(`${where} contains forbidden token "${forbidden}"`);
+    }
+  }
+  let pos = 0;
+  while ((pos = lower.indexOf("url(", pos)) !== -1) {
+    const rest = lower.slice(pos + 4).trimStart();
+    const inner = rest.startsWith('"') || rest.startsWith("'") ? rest.slice(1).trimStart() : rest;
+    if (!inner.startsWith("#")) {
+      fail(`${where} contains non-fragment url(...)`);
+    }
+    pos += 4;
+  }
+  pos = 0;
+  while ((pos = lower.indexOf("href", pos)) !== -1) {
+    const beforeOk = pos === 0 || /[\s:]/.test(lower[pos - 1]);
+    if (beforeOk) {
+      const rest = lower.slice(pos + 4).trimStart();
+      if (rest.startsWith("=")) {
+        const val = rest.slice(1).trimStart();
+        const quote = val[0];
+        if (quote !== '"' && quote !== "'") {
+          fail(`${where} contains unquoted href attribute`);
+        }
+        const inner = val.slice(1).trimStart();
+        if (!inner.startsWith("#")) {
+          fail(`${where} contains non-fragment href attribute`);
+        }
+      }
+    }
+    pos += 4;
+  }
+}
+
+export function validateFileIconsData(data, where) {
+  if (!isPlainObject(data)) fail(`${where} must be a JSON object`);
+  if (!isPlainObject(data.icons) || Object.keys(data.icons).length === 0) {
+    fail(`${where}.icons must be a non-empty object`);
+  }
+  const iconNames = new Set();
+  for (const [name, svg] of Object.entries(data.icons)) {
+    if (!name.trim()) fail(`${where}.icons contains an empty icon name`);
+    validateFileIconSvg(svg, `${where}.icons["${name}"]`);
+    iconNames.add(name);
+  }
+  const checkRef = (obj, key, loc) => {
+    if (obj[key] === undefined) return;
+    if (typeof obj[key] !== "string" || !iconNames.has(obj[key])) {
+      fail(`${loc}.${key} references missing icon "${obj[key]}"`);
+    }
+  };
+  const checkMap = (obj, key, loc, isExtension) => {
+    if (obj[key] === undefined) return;
+    if (!isPlainObject(obj[key])) fail(`${loc}.${key} must be an object`);
+    for (const [k, v] of Object.entries(obj[key])) {
+      if (!k || k !== k.toLowerCase()) {
+        fail(`${loc}.${key}["${k}"]: key must be non-empty lowercase`);
+      }
+      if (isExtension && k.startsWith(".")) {
+        fail(`${loc}.${key}["${k}"]: extension must not start with "."`);
+      }
+      if (typeof v !== "string" || !iconNames.has(v)) {
+        fail(`${loc}.${key}["${k}"] references missing icon "${v}"`);
+      }
+    }
+  };
+  checkRef(data, "file", where);
+  checkRef(data, "folder", where);
+  checkRef(data, "folderOpen", where);
+  checkMap(data, "fileNames", where, false);
+  checkMap(data, "fileExtensions", where, true);
+  checkMap(data, "folderNames", where, false);
+  checkMap(data, "folderNamesOpen", where, false);
+  if (data.light !== undefined) {
+    if (!isPlainObject(data.light)) fail(`${where}.light must be an object`);
+    const lwhere = `${where}.light`;
+    checkRef(data.light, "file", lwhere);
+    checkRef(data.light, "folder", lwhere);
+    checkRef(data.light, "folderOpen", lwhere);
+    checkMap(data.light, "fileNames", lwhere, false);
+    checkMap(data.light, "fileExtensions", lwhere, true);
+    checkMap(data.light, "folderNames", lwhere, false);
+    checkMap(data.light, "folderNamesOpen", lwhere, false);
+  }
+}
+
+async function validateFileIcons(extensionId, index, entry, dir) {
+  const where = `${extensionId}: contributes.fileIcons[${index}]`;
+  if (!isPlainObject(entry)) fail(`${where} must be an object`);
+  if (typeof entry.id !== "string" || entry.id.length > 64 || !ID_RE.test(entry.id)) {
+    fail(`${where}.id must match ${ID_RE}`);
+  }
+  if (typeof entry.name !== "string" || !entry.name.trim()) {
+    fail(`${where}.name is required`);
+  }
+  if (!isValidRelPath(entry.path)) {
+    fail(`${where}.path must be a safe relative path`);
+  }
+  const base = path.resolve(dir);
+  const abs = path.resolve(base, entry.path);
+  if (abs !== base && !abs.startsWith(base + path.sep)) {
+    fail(`${where}.path escapes the extension folder`);
+  }
+  let text;
+  try {
+    text = await readFile(abs, "utf8");
+  } catch {
+    fail(`${where}.path: ${entry.path} not found`);
+  }
+  if (Buffer.byteLength(text, "utf8") > MAX_FILE_SIZE) {
+    fail(`${where}.path: ${entry.path} exceeds the 1 MB limit`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    fail(`${where}.path: ${entry.path} is not valid JSON (${error.message})`);
+  }
+  validateFileIconsData(parsed, `${where} (${entry.path})`);
+}
+
+export function keywordsFor(languages, themes, languageServers, fileIcons) {
   const keywords = [];
   const add = (value) => {
     if (typeof value === "string" && value.trim() && !keywords.includes(value)) {
@@ -433,6 +587,14 @@ export function keywordsFor(languages, themes, languageServers) {
       add(language.id);
       for (const extension of language.extensions ?? []) add(extension);
       for (const filename of language.filenames ?? []) add(filename);
+    }
+  }
+  if (fileIcons && fileIcons.length > 0) {
+    add("icons");
+    add("아이콘");
+    for (const item of fileIcons) {
+      add(item.id);
+      add(item.name);
     }
   }
   return keywords;
@@ -513,8 +675,23 @@ async function loadExtension(folderName) {
     }
   }
 
-  if (languages === undefined && themes === undefined && languageServers === undefined) {
-    fail(`${folderName}: contributes must have a non-empty languages, themes, or languageServers array`);
+  const fileIcons = manifest.contributes.fileIcons;
+  if (fileIcons !== undefined) {
+    if (!Array.isArray(fileIcons) || fileIcons.length === 0) {
+      fail(`${folderName}: contributes.fileIcons must be a non-empty array`);
+    }
+    const iconIds = new Set();
+    for (const [index, item] of fileIcons.entries()) {
+      await validateFileIcons(manifest.id, index, item, dir);
+      if (iconIds.has(item.id)) {
+        fail(`${folderName}: contributes.fileIcons[${index}].id "${item.id}" is duplicated`);
+      }
+      iconIds.add(item.id);
+    }
+  }
+
+  if (languages === undefined && themes === undefined && languageServers === undefined && fileIcons === undefined) {
+    fail(`${folderName}: contributes must have a non-empty languages, themes, languageServers, or fileIcons array`);
   }
 
   const files = [];
@@ -547,7 +724,7 @@ async function loadExtension(folderName) {
   if (typeof manifest.author === "string") entry.author = manifest.author;
   if (typeof manifest.homepage === "string") entry.homepage = manifest.homepage;
   entry.kinds = kinds;
-  entry.keywords = keywordsFor(languages, themes, languageServers);
+  entry.keywords = keywordsFor(languages, themes, languageServers, fileIcons);
   entry.files = files;
   return entry;
 }

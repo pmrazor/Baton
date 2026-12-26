@@ -26,6 +26,7 @@ use crate::{
     code::{Code, CodeEvent, Doc, Place},
     code_diff::line_counts,
     composer::attach_to_chat,
+    file_icons::{self, FileIcons},
     file_tree::{file_icon, menu_item},
     file_tree_rows::join_native_path,
     shell_menu::{Trigger, tip},
@@ -201,6 +202,7 @@ impl SearchPanel {
         let exclude = input("예: dist, *.test.ts");
         let mut subscriptions = vec![
             cx.observe_in(&code, window, |this, _, window, cx| this.sync_folder(window, cx)),
+            cx.observe_global::<FileIcons>(|_, cx| cx.notify()),
             cx.subscribe(&code, |this, _, event: &CodeEvent, cx| {
                 if let CodeEvent::DiskChanged { folder } = event
                     && this.folder.as_ref() == Some(folder)
@@ -1139,7 +1141,7 @@ impl SearchPanel {
                     });
                     row_actions(format!("search-file-actions-{at}"), hover_group, 5., vec![btn.into_any_element()])
                 });
-                let row = file_row(base, &t, &file.path, count, data.collapsed.contains(&file.path), action);
+                let row = file_row(base, &t, &file.path, count, data.collapsed.contains(&file.path), action, cx);
                 let (path, folder, code) = (file.path.clone(), self.folder.clone()?, self.code.clone());
                 row.context_menu(move |menu, _, _| {
                     let abs = join_native_path(&folder, &path);
@@ -1260,14 +1262,26 @@ fn file_row(
     count: usize,
     collapsed: bool,
     action: Option<AnyElement>,
+    cx: &App,
 ) -> Stateful<Div> {
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     let chevron = if collapsed { IconName::ChevronRight } else { IconName::ChevronDown };
     let chevron = Icon::new(chevron).size(px(13.)).text_color(t.muted);
+    let fallback = file_icon(path);
+    let muted = t.muted;
+    let icon_el = file_icons::element(
+        path,
+        false,
+        false,
+        px(14.),
+        1.0,
+        move || Icon::new(fallback).flex_none().size(px(14.)).text_color(muted).into_any_element(),
+        cx,
+    );
     base.h(FILE_ROW)
         .pl(px(6.))
         .child(div().flex().flex_none().justify_center().w(px(14.)).child(chevron))
-        .child(Icon::new(file_icon(path)).flex_none().size(px(14.)).text_color(t.muted))
+        .child(icon_el)
         .child(div().flex_none().max_w(relative(0.7)).truncate().child(name.to_owned()))
         .child(div().flex_1().min_w_0().truncate().text_size(text(11.5)).text_color(t.muted).child(dir.to_owned()))
         .children(action)

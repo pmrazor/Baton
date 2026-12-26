@@ -21,7 +21,7 @@ use crate::{
     quick_open,
     recent_folders::{self, RecentFolder},
     settings::{self, OpenSettings, SettingsTab},
-    shell_frame::{Frame, PanelTab, SideView},
+    shell_frame::{Frame, PanelTab, RunAction, SideView},
     shell_tabs::{base_name, home, parent_key, waiting_keys},
     terminal_panel::Close,
     theme::tokens,
@@ -30,7 +30,7 @@ use crate::{
 actions!(baton_shell, [
     NewChat, OpenFolder, ClearRecentFolders, CloseTab, GoBack, GoForward, TogglePanel, ToggleSide,
     ShowFiles, ShowSearch, ShowGit, ShowExtensions, QuickOpen, OpenCommands, SearchChats, OpenAppearance, OpenTerminal,
-    OpenGitHub, CheckUpdate, ShowProblems, GoToSymbol, SearchSymbols, Quit
+    OpenGitHub, CheckUpdate, ShowProblems, GoToSymbol, SearchSymbols, ManageRunCommands, Quit
 ]);
 
 #[derive(Clone, Debug, PartialEq, Action)]
@@ -194,6 +194,7 @@ pub fn install_with(frame: &Entity<Frame>, in_window_menu_bar: bool, cx: &mut Ap
     on::<ShowExtensions>(frame, cx, |frame, cx| frame.go_to_side(SideView::Extensions, cx));
     on::<OpenTerminal>(frame, cx, |frame, cx| frame.open_panel(PanelTab::Terminal, cx));
     on::<ShowProblems>(frame, cx, |frame, cx| frame.open_panel(PanelTab::Problems, cx));
+    on::<ManageRunCommands>(frame, cx, |_, cx| cx.emit(RunAction::Manage));
     on::<CheckUpdate>(frame, cx, |frame, cx| frame.updates.update(cx, |updates, cx| updates.check(true, cx)));
     let recent_frame = frame.downgrade();
     cx.on_action(move |action: &OpenRecentFolder, cx| {
@@ -712,6 +713,7 @@ mod tests {
             IconName::Settings,
             IconName::Folder,
             IconName::Paperclip,
+            IconName::Play,
             IconName::Plug,
             IconName::Plus,
             IconName::RefreshCw,
@@ -719,6 +721,7 @@ mod tests {
             IconName::Search,
             IconName::ShieldCheck,
             IconName::SlidersHorizontal,
+            IconName::Square,
             IconName::Terminal,
             IconName::TextWrap,
             IconName::Trash,

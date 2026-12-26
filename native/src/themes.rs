@@ -3,7 +3,8 @@
 //!
 //! The choice is the setting `theme`: `{light, dark}`, each `<extension id>:<theme id>` or null. The
 //! chosen themes themselves are kept in `themeCache`, so the first frame has them before the
-//! installed extensions are read.
+//! installed extensions are read. Which of the two is in use follows the system, unless the setting
+//! `appearance` ([`Mode`]) keeps the window light or dark.
 
 use std::{collections::BTreeMap, rc::Rc};
 
@@ -18,6 +19,7 @@ use crate::{
 };
 
 pub const CHOICE: &str = "theme";
+pub const MODE: &str = "appearance";
 const CACHE: &str = "themeCache";
 
 const COLOUR_KEYS: [&str; 22] = [
@@ -237,8 +239,8 @@ fn slot<'a>(t: &'a mut Tokens, key: &str) -> Option<&'a mut Rgba> {
 
 /// The colours to draw with. A theme decides itself whether the window is light or dark, whichever
 /// of the two it was chosen for.
-fn look(theme: Option<&ThemeData>, system_dark: bool) -> Look {
-    let Some(theme) = theme else { return Look::built_in(system_dark) };
+fn look(theme: Option<&ThemeData>, dark: bool) -> Look {
+    let Some(theme) = theme else { return Look::built_in(dark) };
     let mut look = Look::built_in(theme.dark);
     look.custom = true;
     let tokens = &mut look.tokens;
@@ -281,7 +283,7 @@ fn darker(colour: Rgba) -> Rgba {
     Rgba { r: part(colour.r), g: part(colour.g), b: part(colour.b), a }
 }
 
-/// The appearance of the system that a theme is chosen for.
+/// The appearance that a theme is chosen for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scheme {
     Light,
@@ -293,6 +295,35 @@ impl Scheme {
         match self {
             Self::Light => "light",
             Self::Dark => "dark",
+        }
+    }
+}
+
+/// Whether the window is kept light or dark, or follows the system.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    Light,
+    Dark,
+    #[default]
+    System,
+}
+
+impl Mode {
+    pub const ALL: [Self; 3] = [Self::Light, Self::Dark, Self::System];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Dark => "dark",
+            Self::System => "system",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Light => "라이트",
+            Self::Dark => "다크",
+            Self::System => "자동(시스템)",
         }
     }
 }
@@ -353,7 +384,19 @@ pub fn choose(scheme: Scheme, key: Option<&str>, cx: &mut App) {
     refresh(cx);
 }
 
-/// Follows the appearance of the system.
+/// The saved [`Mode`]; [`Mode::System`] when there is none.
+pub fn mode(cx: &App) -> Mode {
+    let saved = Prefs::get(MODE, cx);
+    Mode::ALL.into_iter().find(|mode| saved.as_str() == Some(mode.id())).unwrap_or_default()
+}
+
+/// Saves and immediately applies another [`Mode`].
+pub fn set_mode(mode: Mode, cx: &mut App) {
+    Prefs::set(MODE, json!(mode.id()), cx);
+    refresh(cx);
+}
+
+/// Takes note of the appearance of the system, which [`Mode::System`] follows.
 pub fn set_system(dark: bool, cx: &mut App) {
     cx.default_global::<Themes>().system_dark = Some(dark);
     refresh(cx);
@@ -418,11 +461,16 @@ fn refresh(cx: &mut App) {
         Prefs::set(CACHE, if cache.is_empty() { Value::Null } else { cache.into() }, cx);
     }
     let Some(system_dark) = system_dark else { return };
-    let scheme = if system_dark { Scheme::Dark } else { Scheme::Light };
+    let dark = match mode(cx) {
+        Mode::Light => false,
+        Mode::Dark => true,
+        Mode::System => system_dark,
+    };
+    let scheme = if dark { Scheme::Dark } else { Scheme::Light };
     let look = if read {
-        look(chosen(scheme, cx).map(|entry| &entry.theme), system_dark)
+        look(chosen(scheme, cx).map(|entry| &entry.theme), dark)
     } else {
-        look(cached(scheme, cx).as_ref(), system_dark)
+        look(cached(scheme, cx).as_ref(), dark)
     };
     theme::show(look, cx);
 }

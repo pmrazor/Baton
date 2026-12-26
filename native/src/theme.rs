@@ -354,7 +354,8 @@ pub fn terminal(t: &Tokens, dark: bool) -> TerminalColours {
     }
 }
 
-/// Uses the colours that belong to the system's appearance: Baton's, or the theme chosen for it.
+/// Takes note of the system's appearance and draws with the colours that belong to it, or to the
+/// appearance the user keeps the window at: Baton's, or the theme chosen for it.
 pub fn apply(window: &mut Window, cx: &mut App) {
     let dark = matches!(window.appearance(), WindowAppearance::Dark | WindowAppearance::VibrantDark);
     themes::set_system(dark, cx);

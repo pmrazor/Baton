@@ -16,10 +16,12 @@ use crate::{
     panes::Zone,
     prefs::Prefs,
     quick_open,
+    run_commands,
     settings::{self, SettingsTab},
-    shell_frame::{Frame, PanelTab, SideView},
+    shell_frame::{Frame, PanelTab, RunAction, SideView},
     shell_menu::Quit,
     shell_tabs::{FINISHED_TASKS, base_name},
+    themes::{self, Mode},
 };
 
 const MAC: bool = cfg!(target_os = "macos");
@@ -107,6 +109,14 @@ fn has_doc(frame: &Frame, cx: &App) -> bool {
     frame.code.read(cx).front().is_some_and(|doc| doc.kind != DocKind::Extension)
 }
 
+fn can_run(frame: &Frame, cx: &App) -> bool {
+    if has_file(frame, cx) {
+        return true;
+    }
+    let Some(folder) = frame.store.read(cx).state.workspace.as_deref() else { return false };
+    run_commands::load_folder(folder, cx).selected_command().is_some()
+}
+
 /// Every command, in the order of the React app; those it has only for its menu bar come last.
 fn all(frame: &Frame, cx: &App) -> Vec<Command> {
     /// A command that is one of the window's actions.
@@ -127,6 +137,10 @@ fn all(frame: &Frame, cx: &App) -> Vec<Command> {
     };
     let setting = |id: &'static str, title: &'static str, tab: SettingsTab| {
         Command::new(id, "설정", title, move |frame, window, cx| settings::open(frame, tab, window, cx))
+    };
+    let appearance = |id: &'static str, title: &'static str, mode: Mode| {
+        Command::new(id, "화면", title, move |_, _, cx| themes::set_mode(mode, cx))
+            .words("theme dark light mode system appearance 다크 라이트 모드 테마")
     };
     let box_with = |id: &'static str, category: &'static str, title: &'static str, start: &'static str| {
         Command::new(id, category, title, move |frame, window, cx| quick_open::open(frame, start, window, cx))
@@ -318,6 +332,20 @@ fn all(frame: &Frame, cx: &App) -> Vec<Command> {
         in_editor("editor.sendToChat", "선택한 코드를 채팅으로 보내기", CodeEvent::SendSelectionToChat)
             .words("send selection chat composer code 채팅 보내기")
             .keys("⌘L", "Ctrl+L"),
+        Command::new("run.execute", "실행", "실행", |frame, _, cx| {
+            frame.update(cx, |_, cx| cx.emit(RunAction::Run));
+        })
+        .words("run execute start play file command 실행")
+        .keys("⌃F5", "Ctrl+F5")
+        .when(can_run),
+        Command::new("run.manage", "실행", "실행 명령 관리…", |frame, _, cx| {
+            frame.update(cx, |_, cx| cx.emit(RunAction::Manage));
+        })
+        .words("run command manage edit configure 실행 명령 관리")
+        .when(has_folder),
+        appearance("appearance.light", "화면 모드: 라이트", Mode::Light),
+        appearance("appearance.dark", "화면 모드: 다크", Mode::Dark),
+        appearance("appearance.system", "화면 모드: 자동(시스템)", Mode::System),
         Command::new("window.close", "화면", "창 닫기", |_, _, cx| cx.dispatch_action(&Quit))
             .words("close window quit")
             .keys("", "Alt+F4")

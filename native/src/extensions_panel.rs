@@ -71,9 +71,14 @@ pub fn head_buttons(frame: &Entity<Frame>, cx: &App) -> Div {
 /// The square that stands for an extension.
 pub fn tile(one: &Extension, side: f32, cx: &App) -> Div {
     let t = tokens(cx);
-    let (icon, color) = match one.themes && !one.servers {
-        true => (IconName::Palette, t.brand),
-        false => (IconName::Braces, t.accent),
+    let (icon, color) = if one.servers {
+        (IconName::Braces, t.accent)
+    } else if one.themes {
+        (IconName::Palette, t.brand)
+    } else if one.file_icons {
+        (IconName::Files, t.ok)
+    } else {
+        (IconName::Braces, t.accent)
     };
     div()
         .flex()

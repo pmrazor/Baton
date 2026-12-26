@@ -15,6 +15,7 @@ use crate::{
     chat_search::{self, Found, Index},
     code::{Code, Doc, Place},
     commands::{self, Command},
+    file_icons::FileIcons,
     fuzzy,
     shell_frame::Frame,
     shell_tabs::home,
@@ -184,7 +185,7 @@ pub(crate) struct QuickOpen {
     /// `None` once it is closed.
     dialog: Option<DialogId>,
     pub(crate) scroll: UniformListScrollHandle,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 /// Opens the dialog, or closes it if it is open.
@@ -275,6 +276,7 @@ impl QuickOpen {
                 _ => {}
             }),
             cx.subscribe(&store, |this, _, StoreEvent::Changed(changes), _| this.index.changed(changes)),
+            cx.observe_global::<FileIcons>(|_, cx| cx.notify()),
         ];
 
         if let Some(folder) = &folder {

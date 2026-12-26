@@ -63,7 +63,7 @@ impl TerminalPanel {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let terminals = self.frame.read(cx).terminals.clone();
         self.views.retain(|id, _| terminals.read(cx).contains(*id));
-        let on_screen = self.shown(cx).map(|t| (t.entity_id(), t.read(cx).login.is_some()));
+        let on_screen = self.shown(cx).map(|t| (t.entity_id(), t.read(cx).is_login()));
         if on_screen != self.on_screen {
             self.on_screen = on_screen;
             cx.notify();
@@ -157,7 +157,7 @@ impl TerminalPanel {
                 .into_any_element();
         };
         let view = self.view(&terminal, cx);
-        let bar = terminal.read(cx).login.is_some().then(|| self.login_bar(terminal.clone(), cx));
+        let bar = terminal.read(cx).is_login().then(|| self.login_bar(terminal.clone(), cx));
         div()
             .flex()
             .flex_col()
@@ -208,6 +208,8 @@ pub(crate) fn closing(len: usize, at: usize, what: Close) -> Vec<usize> {
 struct Tab {
     terminal: Entity<Terminal>,
     label: SharedString,
+    is_run: bool,
+    running: bool,
     ended: bool,
     active: bool,
 }
@@ -262,6 +264,8 @@ impl TerminalTabs {
             Tab {
                 terminal: terminal.clone(),
                 label: state.label().into(),
+                is_run: state.is_run(),
+                running: matches!(state.status, Status::Starting | Status::Running),
                 ended: state.status == Status::Ended,
                 active: active == Some(terminal),
             }
@@ -413,6 +417,19 @@ impl TerminalTabs {
         let tabs = cx.entity();
         let terminal = tab.terminal.clone();
         let len = self.tabs.len();
+        let status_tip = if tab.is_run {
+            if tab.running {
+                Some("실행 중")
+            } else if tab.ended {
+                Some("실행이 끝났어요")
+            } else {
+                None
+            }
+        } else if tab.ended {
+            Some("셸이 종료됐어요")
+        } else {
+            None
+        };
         base.group(group.clone())
             .debug_selector(|| group.to_string())
             .role(accesskit::Role::Tab)
@@ -421,13 +438,24 @@ impl TerminalTabs {
             .pl(px(10.))
             .cursor_pointer()
             .when(!tab.active, |d| d.hover(|style| style.text_color(t.text_2)))
-            .when(tab.ended, |d| d.tooltip(tip("셸이 종료됐어요")))
+            .when_some(status_tip, |d, note| d.tooltip(tip(note)))
             .on_click(cx.listener(move |this, _, window, cx| this.select(at, window, cx)))
             .on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if event.is_middle_click() {
                     this.close(at, Close::One, window, cx);
                 }
             }))
+            .when(tab.is_run && tab.running, |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| format!("running-{group}"))
+                        .flex_none()
+                        .size(px(6.))
+                        .mr(px(4.))
+                        .rounded_full()
+                        .bg(t.ok),
+                )
+            })
             .child(
                 div()
                     .max_w(px(160.))

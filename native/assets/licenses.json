@@ -3763,6 +3763,13 @@
    "source": "cargo"
   },
   {
+   "name": "tree-sitter-java",
+   "version": "0.23.5",
+   "license": "MIT",
+   "url": "https://github.com/tree-sitter/tree-sitter-java",
+   "source": "cargo"
+  },
+  {
    "name": "tree-sitter-javascript",
    "version": "0.23.1",
    "license": "MIT",

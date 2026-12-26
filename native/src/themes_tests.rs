@@ -207,3 +207,57 @@ fn the_first_frame_has_the_cached_theme(cx: &mut TestAppContext) {
     cx.update(|_, cx| set_installed(Vec::new(), cx));
     assert_eq!(background(cx), "ffffffff");
 }
+
+#[gpui::test]
+fn a_forced_mode_outweighs_the_system(cx: &mut TestAppContext) {
+    let cx = window(cx);
+    cx.update(|_, cx| {
+        set_installed(vec![extension("theme-catppuccin"), extension("theme-nord")], cx);
+        choose(Scheme::Light, Some("theme-catppuccin:latte"), cx);
+        choose(Scheme::Dark, Some("theme-nord:nord"), cx);
+        assert_eq!(mode(cx), Mode::System);
+    });
+    let latte = hex(theme("theme-catppuccin", 0).colours["bg"].1);
+
+    // Dark on a light system, with the theme chosen for dark.
+    cx.update(|_, cx| set_mode(Mode::Dark, cx));
+    assert_eq!(background(cx), "2e3440ff");
+    cx.update(|_, cx| {
+        assert!(cx.theme().is_dark());
+        assert_eq!(Prefs::get(MODE, cx), json!("dark"));
+    });
+    cx.update(|_, cx| set_system(true, cx));
+    cx.update(|_, cx| set_system(false, cx));
+    assert_eq!(background(cx), "2e3440ff");
+
+    // Light on a dark system.
+    cx.update(|_, cx| set_mode(Mode::Light, cx));
+    assert_eq!(background(cx), latte);
+    cx.update(|_, cx| set_system(true, cx));
+    assert_eq!(background(cx), latte);
+    cx.update(|_, cx| assert!(!cx.theme().is_dark()));
+
+    // What the system said meanwhile is in use at once.
+    cx.update(|_, cx| set_mode(Mode::System, cx));
+    assert_eq!(background(cx), "2e3440ff");
+
+    cx.update(|_, cx| {
+        set_mode(Mode::Light, cx);
+        Prefs::set(MODE, json!("sepia"), cx);
+        assert_eq!(mode(cx), Mode::System);
+        set_system(true, cx);
+    });
+    assert_eq!(background(cx), "2e3440ff");
+}
+
+#[gpui::test]
+fn the_first_frame_has_the_forced_mode(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        Prefs::set(MODE, json!("dark"), cx);
+        Prefs::set("theme", json!({ "light": null, "dark": "theme-nord:nord" }), cx);
+        let cache = json!({ "key": "theme-nord:nord", "theme": theme("theme-nord", 0).to_json() });
+        Prefs::set("themeCache", json!({ "dark": cache }), cx);
+    });
+    let cx = window(cx);
+    assert_eq!(background(cx), "2e3440ff");
+}

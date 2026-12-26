@@ -15,6 +15,7 @@ use gpui_component::{
 
 use crate::{
     code::{Code, Doc, Place},
+    file_icons::{self, FileIcons},
     file_tree::file_icon,
     file_tree_rows::join_native_path,
     git_model::split_path,
@@ -64,7 +65,7 @@ pub struct HistoryPanel {
     sizes: Rc<Vec<Size<Pixels>>>,
     scroll: VirtualListScrollHandle,
     font_sizes: (Pixels, Pixels),
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl Focusable for HistoryPanel {
@@ -77,6 +78,7 @@ impl HistoryPanel {
     pub fn new(history: Entity<History>, code: Entity<Code>, cx: &mut Context<Self>) -> Self {
         let subscriptions = [
             cx.observe(&history, |this, _, cx| this.refresh(cx)),
+            cx.observe_global::<FileIcons>(|_, cx| cx.notify()),
             cx.observe_global::<Theme>(|this, cx| {
                 let now = (cx.theme().font_size, cx.theme().mono_font_size);
                 if now != this.font_sizes {
@@ -244,13 +246,24 @@ impl HistoryPanel {
                         .child(div().flex_1().min_w_0().truncate().text_size(text(11.5)).text_color(t.muted).child(dir.to_owned()))
                 };
 
+                let fallback = file_icon(&entry.path);
+                let muted = t.muted;
+                let icon_el = file_icons::element(
+                    &entry.path,
+                    false,
+                    false,
+                    px(14.),
+                    1.0,
+                    move || Icon::new(fallback).flex_none().size(px(14.)).text_color(muted).into_any_element(),
+                    cx,
+                );
                 let top_line = div()
                     .flex()
                     .items_center()
                     .w_full()
                     .min_w_0()
                     .gap(px(5.))
-                    .child(Icon::new(file_icon(&entry.path)).flex_none().size(px(14.)).text_color(t.muted))
+                    .child(icon_el)
                     .child(title_group)
                     .children(counts);
 
