@@ -61,6 +61,8 @@ pub struct Tabs {
     seen_folder: Option<String>,
     /// The conversation `sync` asked for last, so that it asks once.
     asked: Option<String>,
+    /// `(old_key, new_key)` renames noticed by `forget_deleted`, waiting for `Frame` to mirror into layouts.
+    renames: Vec<(String, String)>,
 }
 
 impl Tabs {
@@ -145,6 +147,36 @@ impl Tabs {
     #[cfg(test)]
     pub fn close(&mut self, key: &str, state: &AppState) -> Option<String> {
         self.close_many(key, Close::One, state).flatten()
+    }
+
+    /// Returns `(old_key, new_key)` pairs noticed during [`Self::sync`].
+    pub fn take_renames(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.renames)
+    }
+
+    /// Closes the specified keys in `folder`, keeping the conversations.
+    /// Returns `None` if nothing closed, else the conversation to activate if the shown tab closed.
+    pub fn close_keys(&mut self, folder: &str, doomed: &HashSet<String>, state: &AppState) -> Option<Option<String>> {
+        if doomed.is_empty() {
+            return None;
+        }
+        let present = self.present(folder, state);
+        if !present.iter().any(|s| doomed.contains(&s.key)) {
+            return None;
+        }
+        let shown = self.shown(state).filter(|_| state.workspace.as_deref() == Some(folder));
+        let shown_at = shown.and_then(|s| present.iter().position(|t| t.key == s));
+        let closed_shown = shown.is_some_and(|s| doomed.contains(s));
+        let removed_before = shown_at.map_or(0, |i| present[..i].iter().filter(|s| doomed.contains(&s.key)).count());
+        self.open.get_mut(folder)?.retain(|k| !doomed.contains(k));
+        let next = closed_shown
+            .then(|| {
+                let rest = self.present(folder, state);
+                let next_at = shown_at.unwrap_or(0) - removed_before;
+                rest.get(next_at).or(rest.last()).map(|s| s.key.clone())
+            })
+            .flatten();
+        Some(next)
     }
 
     /// Closes the tabs `what` selects around `key` in its folder, keeping the conversations.
@@ -276,7 +308,8 @@ impl Tabs {
         self.at = self.history.len() - 1;
     }
 
-    fn is_open(&self, folder: &str, key: &str) -> bool {
+    /// Whether the folder has a tab for `key`, also while its conversation isn't loaded yet.
+    pub fn is_open(&self, folder: &str, key: &str) -> bool {
         self.open.get(folder).is_some_and(|keys| keys.iter().any(|k| k == key))
     }
 
@@ -314,6 +347,7 @@ impl Tabs {
             let renamed = now.iter().find(|(key, new)| *new == identity && !self.known.contains_key(*key));
             match renamed {
                 Some((new, _)) => {
+                    self.renames.push((old.clone(), new.clone()));
                     let keys = self.open.values_mut().flatten().chain(self.last_shown.values_mut());
                     keys.chain(&mut self.history).filter(|key| *key == old).for_each(|key| key.clone_from(new));
                 }

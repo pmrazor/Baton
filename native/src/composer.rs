@@ -128,15 +128,24 @@ fn pasted(item: &ClipboardItem) -> Option<Pasted> {
     (!images.is_empty()).then_some(Pasted::Images(images))
 }
 
-/// Files a side view asked to attach (`composerBus.ts`); they wait for the conversation on screen.
+/// Files or snippets another view asked to send to the message box (`composerBus.ts`);
+/// they wait for the conversation on screen.
 #[derive(Default)]
-struct AttachRequests(Vec<PathBuf>);
+struct AttachRequests {
+    paths: Vec<PathBuf>,
+    texts: Vec<String>,
+}
 
 impl Global for AttachRequests {}
 
 /// Attaches files to the message being written in the conversation on screen.
 pub fn attach_to_chat(paths: Vec<PathBuf>, cx: &mut App) {
-    cx.default_global::<AttachRequests>().0.extend(paths);
+    cx.default_global::<AttachRequests>().paths.extend(paths);
+}
+
+/// Appends a text snippet at the end of the message box of the conversation on screen.
+pub fn insert_in_chat(text: String, cx: &mut App) {
+    cx.default_global::<AttachRequests>().texts.push(text);
 }
 
 impl Composer {
@@ -152,11 +161,27 @@ impl Composer {
             InputEvent::Focus | InputEvent::Blur => cx.notify(),
             _ => {}
         });
-        let changed = cx.subscribe_in(&store, window, |this, _, _: &StoreEvent, window, cx| {
+        let changed = cx.subscribe_in(&store, window, |this, _, event: &StoreEvent, window, cx| {
+            let StoreEvent::Changed(changes) = event;
+            if !changes.beyond_logs() {
+                return;
+            }
+            let renamed = this.store.read(cx).current_key(&this.key) != this.key;
+            let own_meta = changes.sessions.get(&this.key).is_some_and(|change| change.meta);
+            let global = changes.session_list_changed
+                || changes.agents_changed
+                || changes.workspaces_changed
+                || changes.teams_changed
+                || changes.permissions_changed
+                || changes.elicitations_changed
+                || changes.active_changed;
+            if !renamed && !own_meta && !global {
+                return;
+            }
             this.follow_store(window, cx);
             cx.notify();
         });
-        let asked = cx.observe_global::<AttachRequests>(Self::take_requests);
+        let asked = cx.observe_global_in::<AttachRequests>(window, Self::take_requests);
         let mut this = Self {
             other_work: cx.new(|cx| OtherWork::new(store.clone(), key.clone(), cx)),
             pickers: cx.new(|cx| ComposerPickers::new(store.clone(), key.clone(), window, cx)),
@@ -179,7 +204,7 @@ impl Composer {
             this.attachments = attachments;
         }
         this.update_placeholder(window, cx);
-        this.take_requests(cx);
+        this.take_requests(window, cx);
         this
     }
 
@@ -191,12 +216,37 @@ impl Composer {
         }
     }
 
-    fn take_requests(&mut self, cx: &mut Context<Self>) {
-        let waiting = cx.try_global::<AttachRequests>().is_some_and(|requests| !requests.0.is_empty());
+    fn take_requests(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let waiting = cx
+            .try_global::<AttachRequests>()
+            .is_some_and(|requests| !requests.paths.is_empty() || !requests.texts.is_empty());
         if waiting && self.store.read(cx).state.active_key.as_deref() == Some(self.key.as_str()) {
-            let paths = std::mem::take(&mut cx.default_global::<AttachRequests>().0);
-            self.attach(paths, cx);
+            let (paths, texts) = {
+                let requests = cx.default_global::<AttachRequests>();
+                (std::mem::take(&mut requests.paths), std::mem::take(&mut requests.texts))
+            };
+            if !paths.is_empty() {
+                self.attach(paths, cx);
+            }
+            for text in texts {
+                self.insert_snippet(&text, window, cx);
+            }
         }
+    }
+
+    fn insert_snippet(&mut self, snippet: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_attach(cx) || self.is_composing(window, cx) {
+            return;
+        }
+        self.input.update(cx, |input, cx| {
+            let existing = input.value().to_string();
+            let addition = crate::code_text::append_chat_text(&existing, snippet);
+            let end_utf16 = existing.encode_utf16().count();
+            input.replace_text_in_range(Some(end_utf16..end_utf16), &addition, window, cx);
+            let end = input.text().len();
+            input.set_selected_range(end..end, cx);
+        });
+        cx.notify();
     }
 
     fn session<'a>(&self, cx: &'a App) -> Option<&'a Session> {

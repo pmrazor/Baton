@@ -60,7 +60,7 @@ impl Store {
         cx.notify();
         let mut open = shown;
         open.extend(self.state.sessions.iter().filter(|s| s.in_use()).map(|s| s.key.clone()));
-        open.extend(self.state.active_key.iter().chain(&self.attaching).cloned());
+        open.extend(self.state.active_key.iter().chain(&self.visible_chats).chain(&self.attaching).cloned());
         // These go on here under another key; a second copy under the old one couldn't be opened.
         open.extend(self.renamed.keys().cloned());
         // The import compares files, so they must be up to date.

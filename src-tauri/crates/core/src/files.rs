@@ -66,7 +66,7 @@ impl FsError {
         Self { kind: "binary", message: message.into() }
     }
 
-    fn conflict(message: impl Into<String>) -> Self {
+    pub(crate) fn conflict(message: impl Into<String>) -> Self {
         Self { kind: "conflict", message: message.into() }
     }
 
@@ -280,8 +280,12 @@ pub fn list_dir(root: &str, dir: &str) -> Result<Vec<FsEntry>, FsError> {
 
 pub fn read_file(root: &str, path: &str) -> Result<FileContent, FsError> {
     let canon_root = canonical_root(root)?;
+    read_file_in(&canon_root, path)
+}
+
+pub(crate) fn read_file_in(canon_root: &Path, path: &str) -> Result<FileContent, FsError> {
     let segments = parse_rel_segments(path, false)?;
-    let canon = resolve_existing(&canon_root, &segments)?;
+    let canon = resolve_existing(canon_root, &segments)?;
     let meta = std::fs::metadata(&canon)
         .map_err(|e| FsError::io(format!("파일 정보를 읽지 못했어요: {e}")))?;
     if !meta.is_file() {
@@ -306,14 +310,23 @@ pub fn read_file(root: &str, path: &str) -> Result<FileContent, FsError> {
 
 pub fn write_file(root: &str, path: &str, text: &str, expected_mtime: Option<u64>) -> Result<u64, FsError> {
     let canon_root = canonical_root(root)?;
+    write_file_in(&canon_root, path, text, expected_mtime)
+}
+
+pub(crate) fn write_file_in(
+    canon_root: &Path,
+    path: &str,
+    text: &str,
+    expected_mtime: Option<u64>,
+) -> Result<u64, FsError> {
     let segments = parse_rel_segments(path, false)?;
-    let raw = join_segments(&canon_root, &segments);
+    let raw = join_segments(canon_root, &segments);
 
     let (write_target, existing_perms) = match std::fs::symlink_metadata(&raw) {
         Ok(_) => {
             let canon = std::fs::canonicalize(&raw)
                 .map_err(|e| FsError::io(format!("파일 경로를 확인하지 못했어요: {e}")))?;
-            if !canon.starts_with(&canon_root) {
+            if !canon.starts_with(canon_root) {
                 return Err(FsError::invalid_path("작업 폴더 밖을 가리키는 경로에는 저장할 수 없어요."));
             }
             let meta = std::fs::metadata(&canon)
@@ -337,7 +350,7 @@ pub fn write_file(root: &str, path: &str, text: &str, expected_mtime: Option<u64
                 ErrorKind::NotFound => FsError::not_found("상위 폴더를 찾을 수 없어요."),
                 _ => FsError::io(format!("상위 폴더를 확인하지 못했어요: {err}")),
             })?;
-            if !canon_parent.starts_with(&canon_root) || !canon_parent.is_dir() {
+            if !canon_parent.starts_with(canon_root) || !canon_parent.is_dir() {
                 return Err(FsError::invalid_path("작업 폴더 밖에는 저장할 수 없어요."));
             }
             let file_name = segments.last().ok_or_else(|| FsError::invalid_path("파일 이름이 없어요."))?;

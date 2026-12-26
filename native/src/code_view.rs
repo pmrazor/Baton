@@ -15,13 +15,15 @@ use baton_core::{
 };
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Icon, Selectable as _, Sizable as _, Theme, WindowExt as _,
+    ActiveTheme as _, Icon, Selectable as _, Sizable as _, Theme, WindowExt as _,
     button::{Button, ButtonVariants as _},
     diff::{Diff, DiffFile, DiffMode, DiffState},
     input::{
-        Editor, EditorState, InputEvent, LineDecoration, LineDecorationProvider, RangeDecoration,
-        RangeDecorationCollection, RangeDecorationStyle, Rope, RopeExt as _, TabSize,
+        Editor, EditorState, Escape, GutterColumn, InputEvent, InputHit, InputHitArea, LineDecoration,
+        LineDecorationProvider, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Rope,
+        RopeExt as _, TabSize, default_context_menu, spelling_context_menu,
     },
+    native_menu::NativeMenu,
 };
 #[cfg(target_os = "macos")]
 use gpui_component::input::Replace;
@@ -33,8 +35,9 @@ use crate::{
     code_diff,
     code_edit::{self, EditCommand, Selection},
     code_indent,
-    code_text::{self, Mark, MarkKind, blame_line, from_disk, language, marks_in, offset_of, to_disk},
+    code_text::{self, Hunk, Mark, MarkKind, blame_line, from_disk, language, marks_in, offset_of, to_disk},
     code_words,
+    composer_menu::shadow,
     prefs::Prefs,
     shell_menu::{Trigger, icon_button},
     theme::{Tokens, text, tokens},
@@ -55,15 +58,28 @@ const FOLLOW_TIME: Duration = Duration::from_millis(100);
 
 actions!(
     baton_code_view,
-    [Save, ToggleComment, SelectNextOccurrence, MoveLinesUp, MoveLinesDown, CopyLinesUp, CopyLinesDown, ToggleWrap]
+    [
+        Save,
+        ToggleComment,
+        SelectNextOccurrence,
+        MoveLinesUp,
+        MoveLinesDown,
+        CopyLinesUp,
+        CopyLinesDown,
+        ToggleWrap,
+        NextChange,
+        PrevChange,
+        RevertChange,
+        SendToChat
+    ]
 );
 
 /// Registers the editor's shortcuts. Must come after the app's own bindings.
 pub fn bind_keys(cx: &mut App) {
-    let (save, comment, next) = if cfg!(target_os = "macos") {
-        ("cmd-s", "cmd-/", "cmd-d")
+    let (save, comment, next, send) = if cfg!(target_os = "macos") {
+        ("cmd-s", "cmd-/", "cmd-d", "cmd-l")
     } else {
-        ("ctrl-s", "ctrl-/", "ctrl-d")
+        ("ctrl-s", "ctrl-/", "ctrl-d", "ctrl-l")
     };
     cx.bind_keys([
         KeyBinding::new(save, Save, Some(KEY_CONTEXT)),
@@ -74,6 +90,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-alt-up", CopyLinesUp, Some(EDITOR_CONTEXT)),
         KeyBinding::new("shift-alt-down", CopyLinesDown, Some(EDITOR_CONTEXT)),
         KeyBinding::new("alt-z", ToggleWrap, Some(KEY_CONTEXT)),
+        KeyBinding::new("alt-f5", NextChange, Some(KEY_CONTEXT)),
+        KeyBinding::new("shift-alt-f5", PrevChange, Some(KEY_CONTEXT)),
+        KeyBinding::new(send, SendToChat, Some(EDITOR_CONTEXT)),
     ]);
     #[cfg(target_os = "macos")]
     cx.bind_keys([
@@ -153,6 +172,9 @@ struct Buffer {
     /// The text in Git's index, which the marks compare with.
     base: Option<Arc<str>>,
     marks: Marks,
+    hunks: Vec<Hunk>,
+    /// Next `on_edit` recomputes marks without the typing debounce (e.g. after reverting a hunk).
+    marks_now: bool,
     /// Matched bracket pairs for `brackets_edits`, sorted by opening offset.
     brackets: Vec<Pair>,
     brackets_edits: Option<u64>,
@@ -207,6 +229,8 @@ impl Buffer {
             select_next_whole_word: None,
             base: None,
             marks: Marks::default(),
+            hunks: Vec::new(),
+            marks_now: false,
             brackets: Vec::new(),
             brackets_edits: None,
             bracket_shown: None,
@@ -293,13 +317,10 @@ fn reload(
     scroll
 }
 
-/// Builds the fill and two bracket frames for a matched pair.
+/// Frames the two brackets of a matched pair.
 fn bracket_decorations(pair: Pair, accent: Rgba) -> Vec<RangeDecoration> {
-    let accent = Hsla::from(accent);
-    let fill = accent.opacity(0.05);
-    let frame = accent.opacity(0.55);
+    let frame = Hsla::from(accent).opacity(0.55);
     vec![
-        RangeDecoration::new(pair.open..pair.close + 1).with_style(RangeDecorationStyle::Fill).with_color(fill),
         RangeDecoration::new(pair.open..pair.open + 1).with_style(RangeDecorationStyle::Frame).with_color(frame),
         RangeDecoration::new(pair.close..pair.close + 1).with_style(RangeDecorationStyle::Frame).with_color(frame),
     ]
@@ -387,17 +408,54 @@ impl LineDecorationProvider for Marks {
     }
 }
 
+/// An open gutter-mark popover showing the Git base lines of one hunk.
+#[derive(Clone, Copy, Debug)]
+struct HunkPopover {
+    buffer_id: u64,
+    hunk_index: usize,
+    position: Point<Pixels>,
+}
+
+/// Builds the editor's context menu, keeping spelling suggestions and built-in clipboard items.
+fn editor_context_menu(
+    menu: NativeMenu,
+    state: &EditorState,
+    in_change: bool,
+    cx: &App,
+) -> NativeMenu {
+    let menu = spelling_context_menu(menu, state.context_menu_misspelling(cx).as_ref());
+    let mut menu = menu.menu("선택한 코드를 채팅으로 보내기", Box::new(SendToChat));
+    if in_change {
+        menu = menu.menu("이 변경 되돌리기", Box::new(RevertChange));
+    }
+    let menu = menu.separator();
+    default_context_menu(menu, state.context_menu_capabilities())
+}
+
+/// Notifies per-group [`DocPane`]s when their document or a shared display setting changes.
+pub enum CodeViewEvent {
+    DocChanged { folder: String, doc: Doc },
+    AllChanged,
+}
+
+impl EventEmitter<CodeViewEvent> for CodeView {}
+
 pub struct CodeView {
     code: Entity<Code>,
     /// Has the keyboard while there is no text that could.
     focus: FocusHandle,
     buffers: Vec<Buffer>,
     diffs: Vec<DiffTab>,
+    /// Documents currently shown across split panes; when `visible_explicit` is false, falls back to `Code::front()`.
+    visible: Vec<(String, Doc)>,
+    visible_explicit: bool,
     next_id: u64,
     split: bool,
     blame: bool,
     /// The question about unsaved changes is open.
     asking: bool,
+    /// Open gutter-mark preview/revert popover, if any.
+    hunk_popover: Option<HunkPopover>,
     /// Looks at the modification times, per folder.
     checks: HashMap<String, Task<()>>,
     #[cfg(test)]
@@ -424,10 +482,13 @@ impl CodeView {
             focus: cx.focus_handle(),
             buffers: Vec::new(),
             diffs: Vec::new(),
+            visible: Vec::new(),
+            visible_explicit: false,
             next_id: 0,
             split: false,
             blame: false,
             asking: false,
+            hunk_popover: None,
             checks: HashMap::new(),
             #[cfg(test)]
             renders: 0,
@@ -437,21 +498,89 @@ impl CodeView {
         this
     }
 
-    /// Gives the keyboard to the text.
-    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(editor) = self.front_buffer(cx).and_then(|at| self.buffers[at].editor.clone()) {
+    /// Tells the store which documents are currently visible on screen so each gets its base/marks/diff.
+    pub fn set_visible(&mut self, docs: Vec<(String, Doc)>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.visible_explicit && self.visible == docs {
+            return;
+        }
+        self.visible = docs;
+        self.visible_explicit = true;
+        if let Some(popover) = self.hunk_popover
+            && !self.is_buffer_visible(popover.buffer_id, cx)
+        {
+            self.hunk_popover = None;
+            self.notify_buffer(popover.buffer_id, cx);
+        }
+        self.refresh_visible(window, cx);
+    }
+
+    fn visible_docs(&self, cx: &App) -> Vec<(String, Doc)> {
+        if self.visible_explicit {
+            self.visible.clone()
+        } else {
+            self.front(cx).into_iter().collect()
+        }
+    }
+
+    fn is_buffer_visible(&self, id: u64, cx: &App) -> bool {
+        let Some(buffer) = self.buffers.iter().find(|b| b.id == id) else { return false };
+        self.visible_docs(cx).iter().any(|(folder, doc)| buffer.is(folder, doc))
+    }
+
+    fn notify_doc(&self, folder: String, doc: Doc, cx: &mut Context<Self>) {
+        cx.emit(CodeViewEvent::DocChanged { folder, doc });
+        cx.notify();
+    }
+
+    fn notify_buffer(&self, id: u64, cx: &mut Context<Self>) {
+        if let Some(buffer) = self.buffers.iter().find(|b| b.id == id) {
+            self.notify_doc(buffer.folder.clone(), buffer.doc(), cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn notify_all(&self, cx: &mut Context<Self>) {
+        cx.emit(CodeViewEvent::AllChanged);
+        cx.notify();
+    }
+
+    /// Gives the keyboard to the text of `(folder, doc)`.
+    pub fn focus_doc(
+        &self,
+        folder: &str,
+        doc: &Doc,
+        fallback: Option<&FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.buffer_at(folder, doc).and_then(|at| self.buffers[at].editor.clone()) {
             editor.update(cx, |editor, cx| editor.focus(window, cx));
-        } else if let Some(DiffBody::Ready { state, .. }) = self.front_diff(cx).map(|at| &self.diffs[at].body) {
+        } else if let Some(DiffBody::Ready { state, .. }) = self.diff_at(folder, doc).map(|at| &self.diffs[at].body) {
             state.focus_handle(cx).focus(window, cx);
         } else {
-            self.focus.focus(window, cx);
+            fallback.unwrap_or(&self.focus).focus(window, cx);
         }
     }
 
     #[cfg(test)]
-    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
-        let editor = self.front_buffer(cx).and_then(|at| self.buffers[at].editor.as_ref());
-        self.focus.is_focused(window) || editor.is_some_and(|editor| editor.focus_handle(cx).is_focused(window))
+    pub fn doc_has_focus(&self, folder: &str, doc: &Doc, window: &Window, cx: &App) -> bool {
+        if let Some(editor) = self.buffer_at(folder, doc).and_then(|at| self.buffers[at].editor.as_ref()) {
+            return editor.focus_handle(cx).is_focused(window);
+        }
+        if let Some(DiffBody::Ready { state, .. }) = self.diff_at(folder, doc).map(|at| &self.diffs[at].body) {
+            return state.focus_handle(cx).contains_focused(window, cx);
+        }
+        false
+    }
+
+    /// Gives the keyboard to the front document's text.
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((folder, doc)) = self.front(cx) {
+            self.focus_doc(&folder, &doc, None, window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
     }
 
     fn front(&self, cx: &App) -> Option<(String, Doc)> {
@@ -459,14 +588,22 @@ impl CodeView {
         Some((code.folder()?.to_owned(), code.front()?.clone()))
     }
 
+    fn buffer_at(&self, folder: &str, doc: &Doc) -> Option<usize> {
+        self.buffers.iter().position(|buffer| buffer.is(folder, doc))
+    }
+
+    fn diff_at(&self, folder: &str, doc: &Doc) -> Option<usize> {
+        self.diffs.iter().position(|diff| diff.folder == folder && diff.doc == *doc)
+    }
+
     fn front_buffer(&self, cx: &App) -> Option<usize> {
         let (folder, doc) = self.front(cx)?;
-        self.buffers.iter().position(|buffer| buffer.is(&folder, &doc))
+        self.buffer_at(&folder, &doc)
     }
 
     fn front_diff(&self, cx: &App) -> Option<usize> {
         let (folder, doc) = self.front(cx)?;
-        self.diffs.iter().position(|diff| diff.folder == folder && diff.doc == doc)
+        self.diff_at(&folder, &doc)
     }
 
     fn buffer(&mut self, id: u64) -> Option<&mut Buffer> {
@@ -485,35 +622,43 @@ impl CodeView {
                 self.read(self.next_id, false, window, cx);
             }
         }
-        self.refresh_front(window, cx);
+        if let Some(popover) = self.hunk_popover
+            && !self.is_buffer_visible(popover.buffer_id, cx)
+        {
+            self.hunk_popover = None;
+            self.notify_buffer(popover.buffer_id, cx);
+        }
+        self.refresh_visible(window, cx);
         cx.notify();
     }
 
-    /// Reads what the shown document needs and doesn't have yet.
-    fn refresh_front(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(at) = self.front_buffer(cx) {
-            let buffer = &mut self.buffers[at];
-            if buffer.editor.is_none() {
-                return;
-            }
-            let id = buffer.id;
-            let stale = std::mem::take(&mut buffer.git_stale);
-            let blame = self.blame && (stale || buffer.blame.is_none());
-            if stale {
-                self.read_base(id, cx);
-            }
-            if blame {
-                self.read_blame(id, cx);
-            } else if stale {
-                self.buffers[at].blame = None;
-            }
-        } else if let Some((folder, doc)) = self.front(cx) {
-            let at = self.front_diff(cx).unwrap_or_else(|| {
-                self.diffs.push(DiffTab { folder, doc, body: DiffBody::Loading, stale: true, task: Task::ready(()) });
-                self.diffs.len() - 1
-            });
-            if std::mem::take(&mut self.diffs[at].stale) {
-                self.read_diff(at, window, cx);
+    /// Reads what every visible document needs and doesn't have yet.
+    fn refresh_visible(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (folder, doc) in self.visible_docs(cx) {
+            if let Some(at) = self.buffer_at(&folder, &doc) {
+                let buffer = &mut self.buffers[at];
+                if buffer.editor.is_none() {
+                    continue;
+                }
+                let id = buffer.id;
+                let stale = std::mem::take(&mut buffer.git_stale);
+                let blame = self.blame && (stale || buffer.blame.is_none());
+                if stale {
+                    self.read_base(id, cx);
+                }
+                if blame {
+                    self.read_blame(id, cx);
+                } else if stale {
+                    self.buffers[at].blame = None;
+                }
+            } else if !doc.is_file() {
+                let at = self.diff_at(&folder, &doc).unwrap_or_else(|| {
+                    self.diffs.push(DiffTab { folder, doc, body: DiffBody::Loading, stale: true, task: Task::ready(()) });
+                    self.diffs.len() - 1
+                });
+                if std::mem::take(&mut self.diffs[at].stale) {
+                    self.read_diff(at, window, cx);
+                }
             }
         }
     }
@@ -526,7 +671,7 @@ impl CodeView {
                     buffer.goto = Some(*place);
                     let id = buffer.id;
                     self.go(id, cx);
-                    self.focus(window, cx);
+                    self.focus_doc(folder, doc, None, window, cx);
                 }
             }
             CodeEvent::AskClose { folder, doc } => self.ask_close(folder, doc, window, cx),
@@ -536,7 +681,14 @@ impl CodeView {
             CodeEvent::ToggleBlame => self.toggle_blame(window, cx),
             CodeEvent::Edit(command) => self.run_edit(*command, window, cx),
             CodeEvent::ToggleWrap => self.toggle_wrap(window, cx),
-            CodeEvent::RevealInTree { .. } | CodeEvent::Saved { .. } | CodeEvent::Problem(_) => {}
+            CodeEvent::NextChange => self.jump_change_shown(true, cx),
+            CodeEvent::PrevChange => self.jump_change_shown(false, cx),
+            CodeEvent::RevertChange => self.revert_shown(&RevertChange, window, cx),
+            CodeEvent::SendSelectionToChat => self.send_to_chat_shown(&SendToChat, window, cx),
+            CodeEvent::RevealInTree { .. }
+            | CodeEvent::Saved { .. }
+            | CodeEvent::SendToChat(_)
+            | CodeEvent::Problem(_) => {}
         }
     }
 
@@ -574,7 +726,7 @@ impl CodeView {
         }
         unread.into_iter().for_each(|id| self.read(id, false, window, cx));
         rebracket.into_iter().for_each(|id| self.compute_brackets(id, cx));
-        cx.notify();
+        self.notify_all(cx);
     }
 
     // ---- reading ----
@@ -614,7 +766,7 @@ impl CodeView {
                 } else {
                     buffer.bar = Some(if err.kind == "not_found" { Bar::Deleted } else { Bar::Conflict });
                 }
-                return cx.notify();
+                return self.notify_buffer(id, cx);
             }
         };
         let (text, crlf) = from_disk(content.text);
@@ -624,7 +776,7 @@ impl CodeView {
             let known = text == buffer.saved && crlf == buffer.crlf;
             if unsaved && !replace && !known && !same(editor.read(cx).text(), &text) {
                 buffer.bar = Some(Bar::Conflict);
-                return cx.notify();
+                return self.notify_buffer(id, cx);
             }
             if (!unsaved || replace) && !same(editor.read(cx).text(), &text) {
                 let scroll = buffer.scroll;
@@ -676,7 +828,7 @@ impl CodeView {
                         if buffer.line != line {
                             buffer.line = line;
                             if blame {
-                                cx.notify();
+                                this.notify_buffer(id, cx);
                             }
                         }
                     }
@@ -701,7 +853,7 @@ impl CodeView {
         if created {
             self.sync_words(id, cx);
         }
-        self.refresh_front(window, cx);
+        self.refresh_visible(window, cx);
         if retry {
             self.save(id, false, window, cx);
         }
@@ -709,7 +861,7 @@ impl CodeView {
         if self.focus.is_focused(window) {
             self.focus(window, cx);
         }
-        cx.notify();
+        self.notify_buffer(id, cx);
     }
 
     /// Moves the cursor to where it was asked to go, if the text is there.
@@ -722,7 +874,7 @@ impl CodeView {
             let offset = offset_of(editor.text(), place);
             editor.set_selected_range(offset..offset, cx);
         });
-        cx.notify();
+        self.notify_buffer(id, cx);
     }
 
     /// Scrolls to the cursor. Only works once the text has been drawn.
@@ -735,7 +887,7 @@ impl CodeView {
                 editor.set_selected_range(cursor..cursor, cx);
             });
         }
-        cx.notify();
+        self.notify_buffer(id, cx);
     }
 
     /// Looks for files of the folder that changed on disk.
@@ -754,7 +906,7 @@ impl CodeView {
             }
         }
         failed.into_iter().for_each(|id| self.read(id, false, window, cx));
-        self.refresh_front(window, cx);
+        self.refresh_visible(window, cx);
         if ids.is_empty() {
             return;
         }
@@ -780,13 +932,17 @@ impl CodeView {
         };
         if buffer.bar != bar {
             buffer.bar = bar;
-            cx.notify();
+            self.notify_buffer(id, cx);
         }
     }
 
     // ---- editing and saving ----
 
     fn on_edit(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.hunk_popover.is_some_and(|p| p.buffer_id == id) {
+            self.hunk_popover = None;
+            self.notify_buffer(id, cx);
+        }
         let Some(buffer) = self.buffer(id) else { return };
         buffer.edits += 1;
         buffer.select_next_whole_word = None;
@@ -800,8 +956,9 @@ impl CodeView {
         } else {
             Task::ready(())
         };
+        let marks_delay = if std::mem::take(&mut buffer.marks_now) { Duration::ZERO } else { MARKS_DELAY };
         self.set_dirty(id, true, cx);
-        self.compute_marks(id, MARKS_DELAY, cx);
+        self.compute_marks(id, marks_delay, cx);
         self.compute_brackets(id, cx);
         self.sync_words(id, cx);
     }
@@ -818,7 +975,7 @@ impl CodeView {
         buffer.dirty = dirty;
         let (folder, doc) = (buffer.folder.clone(), buffer.doc());
         self.code.update(cx, |code, cx| code.set_dirty(&folder, &doc, dirty, cx));
-        cx.notify();
+        self.notify_doc(folder, doc, cx);
     }
 
     fn save_shown(&mut self, _: &Save, window: &mut Window, cx: &mut Context<Self>) {
@@ -827,8 +984,25 @@ impl CodeView {
         }
     }
 
+    pub fn save_doc(&mut self, folder: &str, doc: &Doc, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(at) = self.buffer_at(folder, doc) {
+            self.save(self.buffers[at].id, false, window, cx);
+        }
+    }
+
     fn run_edit(&mut self, command: EditCommand, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(at) = self.front_buffer(cx) else { return };
+        if let Some(at) = self.front_buffer(cx) {
+            self.run_edit_at(at, command, window, cx);
+        }
+    }
+
+    pub fn run_edit_doc(&mut self, folder: &str, doc: &Doc, command: EditCommand, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(at) = self.buffer_at(folder, doc) {
+            self.run_edit_at(at, command, window, cx);
+        }
+    }
+
+    fn run_edit_at(&mut self, at: usize, command: EditCommand, window: &mut Window, cx: &mut Context<Self>) {
         let (id, path, editor, whole_word) = {
             let buffer = &self.buffers[at];
             let Some(editor) = buffer.editor.clone() else { return };
@@ -930,7 +1104,7 @@ impl CodeView {
                 }
                 // Also after a failure: the file may be gone, or unchanged except for its time.
                 this.code.update(cx, |code, cx| code.disk_changed(&folder, cx));
-                cx.notify();
+                this.notify_buffer(id, cx);
             });
         })
         .detach();
@@ -1058,14 +1232,29 @@ impl CodeView {
             let Ok(Some((base, text))) = texts else { return };
             let compared = cx.background_spawn(async move {
                 let deadline = Instant::now() + Duration::from_millis(500);
-                base.map_or(Vec::new(), |base| code_text::marks(&base, &text.to_string(), deadline))
+                base.map_or_else(Vec::new, |base| code_text::diff_hunks(&base, &text.to_string(), deadline))
             });
-            let marks = compared.await;
+            let hunks = compared.await;
             let _ = this.update(cx, |this, cx| {
-                let Some(buffer) = this.buffer(id) else { return };
-                buffer.marks.0.replace(marks);
-                if let Some(editor) = &buffer.editor {
-                    editor.update(cx, |_, cx| cx.notify());
+                let marks: Vec<Mark> = hunks.iter().map(|h| h.mark.clone()).collect();
+                let changed = {
+                    let Some(buffer) = this.buffer(id) else { return };
+                    let changed = buffer.hunks != hunks;
+                    buffer.hunks = hunks;
+                    buffer.marks.0.replace(marks);
+                    if let Some(editor) = &buffer.editor {
+                        editor.update(cx, |_, cx| cx.notify());
+                    }
+                    changed
+                };
+                if this.hunk_popover.is_some_and(|p| {
+                    p.buffer_id == id
+                        && this.buffers.iter().find(|b| b.id == id).is_none_or(|b| p.hunk_index >= b.hunks.len())
+                }) {
+                    this.hunk_popover = None;
+                }
+                if changed {
+                    this.notify_buffer(id, cx);
                 }
             });
         });
@@ -1198,7 +1387,19 @@ impl CodeView {
 
     fn toggle_wrap(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(at) = self.front_buffer(cx) else { return };
-        let markdown = language(&self.buffers[at].path) == "markdown";
+        let path = self.buffers[at].path.clone();
+        self.toggle_wrap_for_path(&path, window, cx);
+    }
+
+    pub fn toggle_wrap_doc(&mut self, folder: &str, doc: &Doc, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(at) = self.buffer_at(folder, doc) {
+            let path = self.buffers[at].path.clone();
+            self.toggle_wrap_for_path(&path, window, cx);
+        }
+    }
+
+    fn toggle_wrap_for_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let markdown = language(path) == "markdown";
         let mut prefs = WrapPrefs::read(cx);
         if markdown {
             prefs.markdown = !prefs.markdown;
@@ -1223,7 +1424,7 @@ impl CodeView {
             }
         }
         if changed {
-            cx.notify();
+            self.notify_all(cx);
         }
     }
 
@@ -1236,7 +1437,7 @@ impl CodeView {
             let _ = this.update(cx, |this, cx| {
                 if let Some(buffer) = this.buffer(id) {
                     buffer.blame = Some(result);
-                    cx.notify();
+                    this.notify_buffer(id, cx);
                 }
             });
         });
@@ -1244,8 +1445,8 @@ impl CodeView {
 
     fn toggle_blame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.blame = !self.blame;
-        self.refresh_front(window, cx);
-        cx.notify();
+        self.refresh_visible(window, cx);
+        self.notify_all(cx);
     }
 
     /// Who wrote the cursor's line, while that is switched on and known.
@@ -1293,6 +1494,7 @@ impl CodeView {
         cx: &mut Context<Self>,
     ) {
         let mode = self.mode();
+        let (folder, doc) = (self.diffs[at].folder.clone(), self.diffs[at].doc.clone());
         let body = &mut self.diffs[at].body;
         match (result, &mut *body) {
             (Ok((new, _)), DiffBody::Ready { patch, .. }) if new == *patch => return,
@@ -1304,7 +1506,8 @@ impl CodeView {
                 let state = cx.new(|cx| DiffState::new(files, cx).with_mode(mode).with_context_lines(Some(3)));
                 // It learns its width while it is drawn, too late for that drawing: without another one
                 // the lines would be coloured only as far as their text goes.
-                cx.observe(&state, |_, _, cx| cx.notify()).detach();
+                let (f, d) = (folder.clone(), doc.clone());
+                cx.observe(&state, move |this, _, cx| this.notify_doc(f.clone(), d.clone(), cx)).detach();
                 *body = DiffBody::Ready { patch, state };
             }
             (Err(message), _) => *body = DiffBody::Message(message),
@@ -1312,7 +1515,7 @@ impl CodeView {
         if self.focus.is_focused(window) {
             self.focus(window, cx);
         }
-        cx.notify();
+        self.notify_doc(folder, doc, cx);
     }
 
     fn mode(&self) -> DiffMode {
@@ -1327,18 +1530,381 @@ impl CodeView {
                 state.update(cx, |state, cx| state.set_mode(mode, cx));
             }
         }
-        cx.notify();
+        self.notify_all(cx);
     }
 
-    fn step_change(&mut self, next: bool, cx: &mut Context<Self>) {
-        if let Some(DiffBody::Ready { state, .. }) = self.front_diff(cx).map(|at| &self.diffs[at].body) {
+    fn step_change_in(&mut self, diff_at: usize, next: bool, cx: &mut Context<Self>) {
+        if let Some(DiffBody::Ready { state, .. }) = self.diffs.get(diff_at).map(|diff| &diff.body) {
             state.update(cx, |state, cx| if next { state.next_change(cx) } else { state.previous_change(cx) });
         }
     }
 
+    fn jump_change_shown(&mut self, next: bool, cx: &mut Context<Self>) {
+        if let Some(at) = self.front_buffer(cx) {
+            let id = self.buffers[at].id;
+            self.jump_change_in(id, next, cx);
+        } else if let Some(at) = self.front_diff(cx) {
+            self.step_change_in(at, next, cx);
+        }
+    }
+
+    pub fn jump_change_doc(&mut self, folder: &str, doc: &Doc, next: bool, cx: &mut Context<Self>) {
+        if let Some(at) = self.buffer_at(folder, doc) {
+            let id = self.buffers[at].id;
+            self.jump_change_in(id, next, cx);
+        } else if let Some(at) = self.diff_at(folder, doc) {
+            self.step_change_in(at, next, cx);
+        }
+    }
+
+    /// Moves the cursor to the first line of the next or previous Git change in buffer `id`,
+    /// wrapping around at either end and scrolling the target line near the centre.
+    fn jump_change_in(&mut self, id: u64, next: bool, cx: &mut Context<Self>) -> Option<usize> {
+        let (editor, soft_wrap, target_idx, target_row) = {
+            let buffer = self.buffers.iter().find(|buffer| buffer.id == id)?;
+            let editor = buffer.editor.clone()?;
+            let marks = buffer.marks.0.borrow();
+            let current = editor.read(cx).cursor_position().line as usize;
+            let idx = code_text::next_mark(&marks, current, next)?;
+            (editor, buffer.soft_wrap, idx, marks[idx].rows.start)
+        };
+        self.scroll_to_row(id, &editor, soft_wrap, target_row, cx);
+        Some(target_idx)
+    }
+
+    fn scroll_to_row(
+        &mut self,
+        id: u64,
+        editor: &Entity<EditorState>,
+        soft_wrap: bool,
+        row: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let mut centered = false;
+        editor.update(cx, |editor, cx| {
+            let offset = offset_of(editor.text(), Place { line: row + 1, column: 1 });
+            editor.set_selected_range(offset..offset, cx);
+            if !soft_wrap
+                && let Some(lh) = editor.line_height()
+            {
+                let viewport_h = editor.input_bounds().size.height;
+                if viewport_h > px(0.) {
+                    let target_y = (lh * row as f32 - viewport_h * 0.5 + lh * 0.5).max(px(0.));
+                    let x = editor.scroll_offset().x;
+                    editor.set_scroll_offset(point(x, -target_y), cx);
+                    centered = true;
+                }
+            }
+        });
+        if !centered
+            && let Some(buffer) = self.buffer(id)
+        {
+            buffer.reveal = 2;
+        }
+        self.notify_buffer(id, cx);
+    }
+
+    fn revert_shown(&mut self, _: &RevertChange, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(at) = self.front_buffer(cx) {
+            let id = self.buffers[at].id;
+            self.revert_in(id, None, window, cx);
+        }
+    }
+
+    pub fn revert_doc(&mut self, folder: &str, doc: &Doc, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(at) = self.buffer_at(folder, doc) {
+            let id = self.buffers[at].id;
+            self.revert_in(id, None, window, cx);
+        }
+    }
+
+    /// Reverts the Git change(s) touching `rows` (or the current cursor/selections when `None`)
+    /// in buffer `id` as a single undo step without saving.
+    fn revert_in(&mut self, id: u64, rows: Option<Vec<Range<usize>>>, window: &mut Window, cx: &mut Context<Self>) {
+        let (base, editor) = {
+            let Some(buffer) = self.buffers.iter().find(|buffer| buffer.id == id) else { return };
+            let (Some(base), Some(editor)) = (buffer.base.clone(), buffer.editor.clone()) else { return };
+            (base, editor)
+        };
+        if editor.read(cx).is_composing() || !editor.read(cx).is_editable() {
+            return;
+        }
+        let (text, selections) = {
+            let editor = editor.read(cx);
+            (editor.text().to_string(), editor.selections())
+        };
+        let target_rows = rows.unwrap_or_else(|| code_edit::touched_rows(&text, &selections));
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let Some(edit) = code_edit::revert_change(&base, &text, &target_rows, deadline) else { return };
+        if self.hunk_popover.is_some_and(|p| p.buffer_id == id) {
+            self.hunk_popover = None;
+        }
+        if let Some(buffer) = self.buffer(id) {
+            buffer.marks_now = true;
+        }
+        editor.update(cx, |editor, cx| {
+            // Break prior typing coalescing while keeping the pre-edit active selection for undo.
+            editor.set_selections(selections, cx);
+            let rope = editor.text();
+            let range = rope.offset_to_offset_utf16(edit.range.start)..rope.offset_to_offset_utf16(edit.range.end);
+            editor.replace_text_in_range(Some(range), &edit.text, window, cx);
+            editor.set_selections(edit.selections, cx);
+        });
+        self.notify_buffer(id, cx);
+    }
+
+    fn send_to_chat_shown(&mut self, _: &SendToChat, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(at) = self.front_buffer(cx) {
+            let id = self.buffers[at].id;
+            self.send_to_chat_in(id, cx);
+        }
+    }
+
+    pub fn send_to_chat_doc(&mut self, folder: &str, doc: &Doc, cx: &mut Context<Self>) {
+        if let Some(at) = self.buffer_at(folder, doc) {
+            let id = self.buffers[at].id;
+            self.send_to_chat_in(id, cx);
+        }
+    }
+
+    pub fn close_popover_for(&mut self, folder: &str, doc: &Doc, cx: &mut Context<Self>) -> bool {
+        let Some(popover) = self.hunk_popover else { return false };
+        if self.buffer_at(folder, doc).is_some_and(|at| self.buffers[at].id == popover.buffer_id) {
+            self.hunk_popover = None;
+            self.notify_buffer(popover.buffer_id, cx);
+            return true;
+        }
+        false
+    }
+
+    fn send_to_chat_in(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(buffer) = self.buffers.iter().find(|buffer| buffer.id == id) else { return };
+        let Some(editor) = buffer.editor.clone() else { return };
+        let (text, selection) = {
+            let editor = editor.read(cx);
+            (editor.text().to_string(), editor.selected_range())
+        };
+        let snippet = code_text::format_chat_snippet(&buffer.path, &text, selection);
+        self.code.update(cx, |code, cx| code.send_to_chat(snippet, cx));
+    }
+
+    fn on_editor_mouse_down(&mut self, id: u64, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.button != MouseButton::Left {
+            return;
+        }
+        let Some(buffer) = self.buffers.iter().find(|buffer| buffer.id == id) else { return };
+        let Some(editor) = buffer.editor.clone() else { return };
+        let Some(InputHit {
+            area: InputHitArea::Gutter { column: Some(GutterColumn::Icons), .. },
+            row: Some(row),
+            spacer: false,
+            ..
+        }) = editor.read(cx).hit_test(event.position)
+        else {
+            return;
+        };
+        let Some(hunk_index) = buffer.hunks.iter().position(|hunk| hunk.mark.rows.contains(&row)) else { return };
+        window.prevent_default();
+        cx.stop_propagation();
+        let prev_popover = self.hunk_popover;
+        if self.hunk_popover.is_some_and(|p| p.buffer_id == id && p.hunk_index == hunk_index) {
+            self.hunk_popover = None;
+        } else {
+            let position = Self::hunk_popover_position(&editor, &buffer.hunks[hunk_index], event.position, cx);
+            self.hunk_popover = Some(HunkPopover { buffer_id: id, hunk_index, position });
+        }
+        if let Some(prev) = prev_popover
+            && prev.buffer_id != id
+        {
+            self.notify_buffer(prev.buffer_id, cx);
+        }
+        self.notify_buffer(id, cx);
+    }
+
+    fn hunk_popover_position(
+        editor: &Entity<EditorState>,
+        hunk: &Hunk,
+        fallback: Point<Pixels>,
+        cx: &App,
+    ) -> Point<Pixels> {
+        let state = editor.read(cx);
+        if let Some(bounds) = state.row_bounds(hunk.mark.rows.start) {
+            let x = state.text_bounds().map_or(bounds.left() + px(48.), |tb| tb.left());
+            point(x, bounds.bottom() + px(4.))
+        } else {
+            fallback
+        }
+    }
+
+    fn step_hunk_popover(&mut self, id: u64, next: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(popover) = self.hunk_popover.filter(|p| p.buffer_id == id) else { return };
+        let (editor, soft_wrap, next_idx, target_row, pos) = {
+            let Some(buffer) = self.buffers.iter().find(|buffer| buffer.id == id) else { return };
+            let Some(editor) = buffer.editor.clone() else { return };
+            if buffer.hunks.is_empty() {
+                self.hunk_popover = None;
+                self.notify_buffer(id, cx);
+                return;
+            }
+            let len = buffer.hunks.len();
+            let cur = popover.hunk_index.min(len - 1);
+            let next_idx = if next { (cur + 1) % len } else { (cur + len - 1) % len };
+            let hunk = &buffer.hunks[next_idx];
+            let pos = Self::hunk_popover_position(&editor, hunk, popover.position, cx);
+            (editor, buffer.soft_wrap, next_idx, hunk.mark.rows.start, pos)
+        };
+        self.scroll_to_row(id, &editor, soft_wrap, target_row, cx);
+        self.hunk_popover = Some(HunkPopover { buffer_id: id, hunk_index: next_idx, position: pos });
+        // Reposition once the scrolled row is laid out.
+        cx.defer_in(window, move |this, _, cx| {
+            let Some(popover) = this.hunk_popover.filter(|p| p.buffer_id == id && p.hunk_index == next_idx) else {
+                return;
+            };
+            if let Some(buffer) = this.buffers.iter().find(|b| b.id == id)
+                && let (Some(editor), Some(hunk)) = (&buffer.editor, buffer.hunks.get(next_idx))
+            {
+                let pos = Self::hunk_popover_position(editor, hunk, popover.position, cx);
+                this.hunk_popover = Some(HunkPopover { position: pos, ..popover });
+                this.notify_buffer(id, cx);
+            }
+        });
+        self.notify_buffer(id, cx);
+    }
+
+    fn render_hunk_popover(
+        &self,
+        buffer: &Buffer,
+        popover: HunkPopover,
+        t: Tokens,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let base = buffer.base.as_deref()?;
+        let editor = buffer.editor.as_ref()?;
+        let hunk = buffer.hunks.get(popover.hunk_index)?;
+        let id = buffer.id;
+        let total = buffer.hunks.len();
+        let kind_label = match hunk.mark.kind {
+            MarkKind::Added => "추가됨",
+            MarkKind::Modified => "수정됨",
+            MarkKind::Deleted => "삭제됨",
+        };
+        let summary = format!("{kind_label} · {}/{total}", popover.hunk_index + 1);
+        let revert_rows = hunk.mark.rows.clone();
+        let pos = Self::hunk_popover_position(editor, hunk, popover.position, cx);
+
+        let nav_button = |btn_id: &'static str, icon: IconName, label: &'static str, cx: &App| -> Trigger {
+            icon_button(btn_id, icon, 13., 22., cx).rounded(px(5.)).named(label)
+        };
+        let head = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .px(px(10.))
+            .py(px(5.))
+            .border_b_1()
+            .border_color(t.border)
+            .text_size(text(11.5))
+            .child(div().text_color(t.muted).child(summary))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        nav_button("hunk-prev", IconName::ArrowUp, "이전 변경", cx)
+                            .on_click(cx.listener(move |this, _, window, cx| this.step_hunk_popover(id, false, window, cx))),
+                    )
+                    .child(
+                        nav_button("hunk-next", IconName::ArrowDown, "다음 변경", cx)
+                            .on_click(cx.listener(move |this, _, window, cx| this.step_hunk_popover(id, true, window, cx))),
+                    )
+                    .child(
+                        Button::new("hunk-revert")
+                            .debug_selector(|| "hunk-revert".into())
+                            .xsmall()
+                            .label("되돌리기")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.revert_in(id, Some(vec![revert_rows.clone()]), window, cx);
+                            })),
+                    ),
+            );
+
+        let body = if hunk.old_rows.is_empty() {
+            div()
+                .px(px(10.))
+                .py(px(8.))
+                .text_size(text(12.))
+                .text_color(t.muted)
+                .child("새로 추가된 줄이에요")
+                .into_any_element()
+        } else {
+            let old_text = code_text::hunk_old_text(base, hunk);
+            let lines: Vec<Div> = old_text
+                .split('\n')
+                .map(|line| div().whitespace_nowrap().child(if line.is_empty() { " ".to_owned() } else { line.to_owned() }))
+                .collect();
+            div()
+                .id("hunk-popover-body")
+                .max_h(px(216.))
+                .overflow_scroll()
+                .px(px(10.))
+                .py(px(6.))
+                .bg(t.surface_2)
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_size(text(12.))
+                .line_height(px(18.))
+                .text_color(t.text)
+                .children(lines)
+                .into_any_element()
+        };
+
+        let card = div()
+            .id("hunk-popover")
+            .debug_selector(|| "hunk-popover".into())
+            .flex()
+            .flex_col()
+            .min_w(px(280.))
+            .max_w(px(520.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface)
+            .shadow(shadow(cx))
+            .overflow_hidden()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                if let Some(popover) = this.hunk_popover.take() {
+                    this.notify_buffer(popover.buffer_id, cx);
+                }
+            }))
+            .child(head)
+            .child(body);
+
+        Some(
+            deferred(
+                anchored()
+                    .position(pos)
+                    .anchor(Anchor::TopLeft)
+                    .snap_to_window_with_margin(px(8.))
+                    .child(card),
+            )
+            .into_any_element(),
+        )
+    }
+
     // ---- drawing ----
 
-    fn header(&self, doc: &Doc, blame: Option<String>, t: Tokens, cx: &mut Context<Self>) -> Div {
+    fn header(
+        &self,
+        doc: &Doc,
+        file_info: Option<(u64, bool)>,
+        diff_at: Option<usize>,
+        blame: Option<String>,
+        t: Tokens,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let (dir, name) = doc.path.rsplit_once('/').map_or(("", &*doc.path), |(dir, name)| (dir, name));
         let note = match &doc.kind {
             DocKind::File => None,
@@ -1367,23 +1933,54 @@ impl CodeView {
         };
         let buttons = if doc.is_file() {
             let wrap = WrapPrefs::read(cx).for_path(&doc.path);
-            vec![
+            let mut list = Vec::new();
+            if let Some((id, true)) = file_info {
+                list.push(
+                    button("code-previous", IconName::ArrowUp, "이전 변경", cx).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.jump_change_in(id, false, cx);
+                        },
+                    )),
+                );
+                list.push(
+                    button("code-next", IconName::ArrowDown, "다음 변경", cx).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.jump_change_in(id, true, cx);
+                        },
+                    )),
+                );
+            }
+            let wrap_path = doc.path.clone();
+            list.extend([
                 button("code-compare", IconName::FileDiff, "변경 비교", cx).on_click(open(Doc::diff(&*doc.path, false))),
                 button("code-blame", IconName::User, "작성자 보기", cx)
                     .selected(self.blame)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_blame(window, cx))),
                 button("code-wrap", IconName::TextWrap, "자동 줄바꿈", cx)
                     .selected(wrap)
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_wrap(window, cx))),
-            ]
+                    .on_click(cx.listener(move |this, _, window, cx| this.toggle_wrap_for_path(&wrap_path, window, cx))),
+            ]);
+            list
         } else {
             let (icon, label) =
                 if self.split { (IconName::Rows2, "한 줄로 보기") } else { (IconName::Columns2, "나란히 보기") };
+            let prev = button("code-previous", IconName::ArrowUp, "이전 변경", cx).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    if let Some(at) = diff_at {
+                        this.step_change_in(at, false, cx);
+                    }
+                },
+            ));
+            let next = button("code-next", IconName::ArrowDown, "다음 변경", cx).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    if let Some(at) = diff_at {
+                        this.step_change_in(at, true, cx);
+                    }
+                },
+            ));
             vec![
-                button("code-previous", IconName::ArrowUp, "이전 변경", cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.step_change(false, cx))),
-                button("code-next", IconName::ArrowDown, "다음 변경", cx)
-                    .on_click(cx.listener(|this, _, _, cx| this.step_change(true, cx))),
+                prev,
+                next,
                 button("code-split", icon, label, cx).on_click(cx.listener(|this, _, _, cx| this.toggle_split(cx))),
                 button("code-open", IconName::File, "파일 열기", cx).on_click(open(Doc::file(&*doc.path))),
             ]
@@ -1446,6 +2043,90 @@ impl CodeView {
             .child(div().flex_1().child(message))
             .children(buttons)
     }
+    /// Draws the header, conflict bar, editor/diff body, and hunk popover for one document.
+    fn render_doc_inner(
+        &mut self,
+        folder: &str,
+        doc: &Doc,
+        fallback_focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // Drawing it takes the editor to where the last reload scrolled.
+        if let Some(at) = self.buffer_at(folder, doc) {
+            self.buffers[at].scroll = None;
+        }
+        let t = tokens(cx);
+        let message = |text: String| {
+            let text = div().max_w_full().px(px(24.)).text_size(crate::theme::text(13.)).text_color(t.muted).child(text);
+            div().size_full().flex().items_center().justify_center().track_focus(fallback_focus).child(text).into_any_element()
+        };
+        let (mut blame, mut bar, mut file_info, mut diff_at, mut popover_el) = (None, None, None, None, None);
+        let body = if let Some(buffer) = self.buffer_at(folder, doc).map(|at| &self.buffers[at]) {
+            let id = buffer.id;
+            let has_marks = !buffer.hunks.is_empty();
+            file_info = Some((id, has_marks));
+            blame = self.blame_text(buffer);
+            bar = buffer.bar.map(|bar| (id, bar));
+            if let Some(popover) = self.hunk_popover.filter(|p| p.buffer_id == id) {
+                popover_el = self.render_hunk_popover(buffer, popover, t, cx);
+            }
+            match &buffer.editor {
+                Some(editor) => {
+                    if buffer.reveal > 0 {
+                        // Runs when this draw is done.
+                        cx.defer_in(window, move |this, _, cx| this.reveal(id, cx));
+                    }
+                    let editor_for_menu = editor.clone();
+                    let marks_for_menu = buffer.marks.clone();
+                    let editor_el = Editor::new(editor)
+                        .h(relative(1.))
+                        .bordered(false)
+                        .appearance(false)
+                        .context_menu(move |menu, _, cx| {
+                            let state = editor_for_menu.read(cx);
+                            let in_change = {
+                                let marks = marks_for_menu.0.borrow();
+                                if marks.is_empty() {
+                                    false
+                                } else {
+                                    let text = state.text().to_string();
+                                    let rows = code_edit::touched_rows(&text, &state.selections());
+                                    rows.iter().any(|r| !marks_in(&marks, r.clone()).is_empty())
+                                }
+                            };
+                            editor_context_menu(menu, state, in_change, cx)
+                        });
+                    div()
+                        .size_full()
+                        .capture_any_mouse_down(cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            this.on_editor_mouse_down(id, event, window, cx);
+                        }))
+                        .child(editor_el)
+                        .into_any_element()
+                }
+                None => message(buffer.error.clone().unwrap_or_default()),
+            }
+        } else {
+            diff_at = self.diff_at(folder, doc);
+            match diff_at.map(|at| &self.diffs[at].body) {
+                Some(DiffBody::Ready { state, .. }) => Diff::new(state).header_visible(false).into_any_element(),
+                Some(DiffBody::Message(text)) => message(text.clone()),
+                Some(DiffBody::Loading) | None => message(String::new()),
+            }
+        };
+        let header = self.header(doc, file_info, diff_at, blame, t, cx);
+        let bar = bar.map(|(id, bar)| self.bar(id, bar, t, cx));
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(header)
+            .children(bar)
+            .child(div().flex_1().min_h_0().child(body))
+            .children(popover_el)
+            .into_any_element()
+    }
 }
 
 /// What to do with a tab that has unsaved changes.
@@ -1462,10 +2143,6 @@ impl Render for CodeView {
         {
             self.renders += 1;
         }
-        // Drawing it takes the editor to where the last reload scrolled.
-        if let Some(at) = self.front_buffer(cx) {
-            self.buffers[at].scroll = None;
-        }
         let t = tokens(cx);
         let root = div()
             .flex()
@@ -1474,6 +2151,12 @@ impl Render for CodeView {
             .bg(t.bg)
             .text_color(t.text)
             .key_context(KEY_CONTEXT)
+            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                if let Some(popover) = this.hunk_popover.take() {
+                    cx.stop_propagation();
+                    this.notify_buffer(popover.buffer_id, cx);
+                }
+            }))
             .on_action(cx.listener(Self::save_shown))
             .on_action(cx.listener(|this, _: &ToggleComment, window, cx| this.run_edit(EditCommand::ToggleComment, window, cx)))
             .on_action(
@@ -1485,37 +2168,130 @@ impl Render for CodeView {
             .on_action(cx.listener(|this, _: &MoveLinesDown, window, cx| this.run_edit(EditCommand::MoveLinesDown, window, cx)))
             .on_action(cx.listener(|this, _: &CopyLinesUp, window, cx| this.run_edit(EditCommand::CopyLinesUp, window, cx)))
             .on_action(cx.listener(|this, _: &CopyLinesDown, window, cx| this.run_edit(EditCommand::CopyLinesDown, window, cx)))
-            .on_action(cx.listener(Self::toggle_wrap_shown));
-        let Some((_, doc)) = self.front(cx) else { return root };
-        let message = |text: String| {
-            let text = div().max_w_full().px(px(24.)).text_size(crate::theme::text(13.)).text_color(t.muted).child(text);
-            div().size_full().flex().items_center().justify_center().track_focus(&self.focus).child(text).into_any_element()
-        };
-        let (mut blame, mut bar) = (None, None);
-        let body = if let Some(buffer) = self.front_buffer(cx).map(|at| &self.buffers[at]) {
-            blame = self.blame_text(buffer);
-            bar = buffer.bar.map(|bar| (buffer.id, bar));
-            match &buffer.editor {
-                Some(editor) => {
-                    if buffer.reveal > 0 {
-                        // Runs when this draw is done.
-                        let id = buffer.id;
-                        cx.defer_in(window, move |this, _, cx| this.reveal(id, cx));
-                    }
-                    Editor::new(editor).h(relative(1.)).bordered(false).appearance(false).into_any_element()
+            .on_action(cx.listener(Self::toggle_wrap_shown))
+            .on_action(cx.listener(|this, _: &NextChange, _, cx| this.jump_change_shown(true, cx)))
+            .on_action(cx.listener(|this, _: &PrevChange, _, cx| this.jump_change_shown(false, cx)))
+            .on_action(cx.listener(Self::revert_shown))
+            .on_action(cx.listener(Self::send_to_chat_shown));
+        let Some((folder, doc)) = self.front(cx) else { return root };
+        let focus = self.focus.clone();
+        root.child(self.render_doc_inner(&folder, &doc, &focus, window, cx))
+    }
+}
+
+/// Light per-group view over the single [`CodeView`], drawing one document and redrawing only when
+/// that document (or a shared display setting) changes.
+pub struct DocPane {
+    view: Entity<CodeView>,
+    folder: String,
+    doc: Doc,
+    focus: FocusHandle,
+    #[cfg(test)]
+    pub renders: usize,
+    _subscription: Subscription,
+}
+
+impl DocPane {
+    pub fn new(view: Entity<CodeView>, folder: String, doc: Doc, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.subscribe_in(&view, window, |this, _, event: &CodeViewEvent, window, cx| match event {
+            CodeViewEvent::DocChanged { folder, doc } if *folder == this.folder && *doc == this.doc => {
+                if this.focus.is_focused(window) {
+                    this.focus(window, cx);
                 }
-                None => message(buffer.error.clone().unwrap_or_default()),
+                cx.notify();
             }
-        } else {
-            match self.front_diff(cx).map(|at| &self.diffs[at].body) {
-                Some(DiffBody::Ready { state, .. }) => Diff::new(state).header_visible(false).into_any_element(),
-                Some(DiffBody::Message(text)) => message(text.clone()),
-                Some(DiffBody::Loading) | None => message(String::new()),
-            }
-        };
-        let header = self.header(&doc, blame, t, cx);
-        let bar = bar.map(|(id, bar)| self.bar(id, bar, t, cx));
-        root.child(header).children(bar).child(div().flex_1().min_h_0().child(body))
+            CodeViewEvent::AllChanged => cx.notify(),
+            _ => {}
+        });
+        Self {
+            view,
+            folder,
+            doc,
+            focus: cx.focus_handle(),
+            #[cfg(test)]
+            renders: 0,
+            _subscription: subscription,
+        }
+    }
+
+    pub fn set_doc(&mut self, folder: String, doc: Doc, cx: &mut Context<Self>) {
+        if self.folder != folder || self.doc != doc {
+            self.folder = folder;
+            self.doc = doc;
+            cx.notify();
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.view.update(cx, |view, cx| view.focus_doc(&self.folder, &self.doc, Some(&self.focus), window, cx));
+    }
+
+    #[cfg(test)]
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus.is_focused(window) || self.view.read(cx).doc_has_focus(&self.folder, &self.doc, window, cx)
+    }
+}
+
+impl Render for DocPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
+        let t = tokens(cx);
+        let (folder, doc, focus) = (self.folder.clone(), self.doc.clone(), self.focus.clone());
+        let inner = self.view.update(cx, |view, cx| view.render_doc_inner(&folder, &doc, &focus, window, cx));
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(t.bg)
+            .text_color(t.text)
+            .key_context(KEY_CONTEXT)
+            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                if this.view.update(cx, |view, cx| view.close_popover_for(&this.folder, &this.doc, cx)) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Save, window, cx| {
+                this.view.update(cx, |view, cx| view.save_doc(&this.folder, &this.doc, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ToggleComment, window, cx| {
+                this.view.update(cx, |view, cx| view.run_edit_doc(&this.folder, &this.doc, EditCommand::ToggleComment, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &SelectNextOccurrence, window, cx| {
+                this.view.update(cx, |view, cx| {
+                    view.run_edit_doc(&this.folder, &this.doc, EditCommand::SelectNextOccurrence, window, cx);
+                });
+            }))
+            .on_action(cx.listener(|this, _: &MoveLinesUp, window, cx| {
+                this.view.update(cx, |view, cx| view.run_edit_doc(&this.folder, &this.doc, EditCommand::MoveLinesUp, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &MoveLinesDown, window, cx| {
+                this.view.update(cx, |view, cx| view.run_edit_doc(&this.folder, &this.doc, EditCommand::MoveLinesDown, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &CopyLinesUp, window, cx| {
+                this.view.update(cx, |view, cx| view.run_edit_doc(&this.folder, &this.doc, EditCommand::CopyLinesUp, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &CopyLinesDown, window, cx| {
+                this.view.update(cx, |view, cx| view.run_edit_doc(&this.folder, &this.doc, EditCommand::CopyLinesDown, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &ToggleWrap, window, cx| {
+                this.view.update(cx, |view, cx| view.toggle_wrap_doc(&this.folder, &this.doc, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &NextChange, _, cx| {
+                this.view.update(cx, |view, cx| view.jump_change_doc(&this.folder, &this.doc, true, cx));
+            }))
+            .on_action(cx.listener(|this, _: &PrevChange, _, cx| {
+                this.view.update(cx, |view, cx| view.jump_change_doc(&this.folder, &this.doc, false, cx));
+            }))
+            .on_action(cx.listener(|this, _: &RevertChange, window, cx| {
+                this.view.update(cx, |view, cx| view.revert_doc(&this.folder, &this.doc, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &SendToChat, _, cx| {
+                this.view.update(cx, |view, cx| view.send_to_chat_doc(&this.folder, &this.doc, cx));
+            }))
+            .child(inner)
     }
 }
 
@@ -2016,7 +2792,7 @@ mod tests {
         let code = "fn f(a: [i32; 2]) { let s = \"(\"; a[0] }\n";
         let folder = TempFolder::new("edit-brackets", &[("a.rs", code)]);
         let mut w = mount(&folder, cx);
-        let expect = |open: usize, close: usize| vec![open..close + 1, open..open + 1, close..close + 1];
+        let expect = |open: usize, close: usize| vec![open..open + 1, close..close + 1];
 
         // Cursor inside the outer `{ ... }` block (on `let`).
         let brace_open = code.find('{').unwrap();
@@ -2430,5 +3206,262 @@ mod tests {
         other_cx.run_until_parked();
         assert_eq!(search_hits.load(Ordering::SeqCst), 1);
         assert!(plain.read_with(other_cx, |s, _| s.search_session().open && s.search_session().replace_mode));
+    }
+
+    #[gpui::test]
+    fn jump_between_changes_wraps_scrolls_and_works_in_diff_tabs(cx: &mut TestAppContext) {
+        let base: String = (1..=200).map(|n| format!("line {n}\n")).collect();
+        let folder = TempFolder::new("edit-jump-changes", &[("a.rs", &base)]);
+        folder.git(&["init", "-q", "-b", "main"]);
+        folder.git(&["add", "a.rs"]);
+        folder.git(&["commit", "-qm", "Init"]);
+
+        let mut w = mount(&folder, cx);
+        w.open(Doc::file("a.rs"), Some(Place { line: 1, column: 1 }));
+        assert_eq!(w.marks(), []);
+        // Header prev/next buttons are hidden when there are no marks.
+        assert!(w.cx.debug_bounds("code-next").is_none());
+        assert!(w.cx.debug_bounds("code-previous").is_none());
+
+        // Create 3 changes: modify line 10, add lines after line 100, delete line 180.
+        let mut edited = Vec::new();
+        for n in 1..=200 {
+            if n == 10 {
+                edited.push("LINE TEN\n".to_owned());
+            } else if n == 100 {
+                edited.push(format!("line {n}\n"));
+                edited.push("added 1\n".to_owned());
+                edited.push("added 2\n".to_owned());
+            } else if n == 180 {
+                continue;
+            } else {
+                edited.push(format!("line {n}\n"));
+            }
+        }
+        folder.write("a.rs", &edited.concat());
+        w.disk_changed(&folder);
+        assert_eq!(w.marks().len(), 3);
+        let mark_starts: Vec<usize> = w.marks().iter().map(|m| m.rows.start + 1).collect();
+        assert_eq!(mark_starts, [10, 101, 182]);
+        assert!(w.cx.debug_bounds("code-next").is_some());
+        assert!(w.cx.debug_bounds("code-previous").is_some());
+
+        // Forward with alt-f5 visits every change, scrolls it into view, and wraps around.
+        for &expected_line in &[10, 101, 182, 10] {
+            w.cx.simulate_keystrokes("alt-f5");
+            w.cx.run_until_parked();
+            assert_eq!(w.place().line, expected_line);
+            let editor = w.editor();
+            let rows = editor.read_with(w.cx, |e, _| e.visible_row_range().unwrap());
+            assert!(rows.contains(&(expected_line - 1)), "line {expected_line} not in {rows:?}");
+        }
+
+        // Backward with shift-alt-f5 wraps to last change and steps back.
+        for &expected_line in &[182, 101, 10] {
+            w.cx.simulate_keystrokes("shift-alt-f5");
+            w.cx.run_until_parked();
+            assert_eq!(w.place().line, expected_line);
+        }
+
+        // Header buttons and palette events work identically.
+        w.click("code-next");
+        assert_eq!(w.place().line, 101);
+        w.click("code-previous");
+        assert_eq!(w.place().line, 10);
+        w.code.update(w.cx, |_, cx| cx.emit(CodeEvent::NextChange));
+        w.cx.run_until_parked();
+        assert_eq!(w.place().line, 101);
+        w.code.update(w.cx, |_, cx| cx.emit(CodeEvent::PrevChange));
+        w.cx.run_until_parked();
+        assert_eq!(w.place().line, 10);
+
+        // In a diff tab, alt-f5 / shift-alt-f5 step through diff changes cleanly.
+        w.open(Doc::diff("a.rs", false), None);
+        w.cx.simulate_keystrokes("alt-f5");
+        w.cx.simulate_keystrokes("shift-alt-f5");
+        w.cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn revert_change_reverts_each_kind_in_one_undo_step_without_saving(cx: &mut TestAppContext) {
+        let base = "one\ntwo\nthree\nfour\nfive\nsix\n";
+        let folder = TempFolder::new("edit-revert-changes", &[("a.rs", base), ("untracked.rs", "hello\n")]);
+        folder.git(&["init", "-q", "-b", "main"]);
+        folder.git(&["add", "a.rs"]);
+        folder.git(&["commit", "-qm", "Init"]);
+
+        // Modified line 2, added line after 4, deleted line 6 ("six\n").
+        let edited = "one\nTWO\nthree\nfour\nADDED\nfive\n";
+        folder.write("a.rs", edited);
+        let mut w = mount(&folder, cx);
+        w.open(Doc::file("a.rs"), Some(Place { line: 2, column: 2 }));
+        assert_eq!(w.marks().len(), 3);
+
+        // 1. Revert modified line via palette event; does not save to disk; one undo restores it.
+        w.code.update(w.cx, |_, cx| cx.emit(CodeEvent::RevertChange));
+        w.cx.run_until_parked();
+        assert_eq!(w.text(), "one\ntwo\nthree\nfour\nADDED\nfive\n");
+        assert_eq!(folder.read("a.rs"), edited, "revert must not auto-save");
+        assert!(w.dirty());
+        assert_eq!(w.marks().len(), 2);
+        w.undo();
+        assert_eq!(w.text(), edited);
+        w.wait(MARKS_DELAY * 2);
+        assert_eq!(w.marks().len(), 3);
+
+        // 2. Revert added line (row 4 = line 5).
+        let editor = w.editor();
+        let added_off = offset_of(&Rope::from(edited), Place { line: 5, column: 1 });
+        editor.update(w.cx, |e, cx| e.set_selected_range(added_off..added_off, cx));
+        w.cx.run_until_parked();
+        w.code.update(w.cx, |_, cx| cx.emit(CodeEvent::RevertChange));
+        w.cx.run_until_parked();
+        assert_eq!(w.text(), "one\nTWO\nthree\nfour\nfive\n");
+        assert_eq!(w.marks().len(), 2);
+        w.undo();
+        assert_eq!(w.text(), edited);
+        w.wait(MARKS_DELAY * 2);
+
+        // 3. Revert deleted block at EOF (mark sits on line 6 = "five\n").
+        let del_off = offset_of(&Rope::from(edited), Place { line: 6, column: 1 });
+        editor.update(w.cx, |e, cx| e.set_selected_range(del_off..del_off, cx));
+        w.cx.run_until_parked();
+        w.code.update(w.cx, |_, cx| cx.emit(CodeEvent::RevertChange));
+        w.cx.run_until_parked();
+        assert_eq!(w.text(), "one\nTWO\nthree\nfour\nADDED\nfive\nsix\n");
+        w.undo();
+        assert_eq!(w.text(), edited);
+        w.wait(MARKS_DELAY * 2);
+
+        // 4. Selection spanning all changes reverts all of them in a single undo step.
+        editor.update(w.cx, |e, cx| e.set_selected_range(0..edited.len(), cx));
+        w.cx.run_until_parked();
+        w.code.update(w.cx, |_, cx| cx.emit(CodeEvent::RevertChange));
+        w.cx.run_until_parked();
+        assert_eq!(w.text(), base);
+        assert_eq!(w.marks(), []);
+        w.undo();
+        assert_eq!(w.text(), edited);
+
+        // 5. Untracked file (not in Git): RevertChange is a no-op.
+        w.open(Doc::file("untracked.rs"), Some(Place { line: 1, column: 1 }));
+        w.cx.simulate_input("X");
+        w.cx.run_until_parked();
+        w.code.update(w.cx, |_, cx| cx.emit(CodeEvent::RevertChange));
+        w.cx.run_until_parked();
+        assert_eq!(w.text(), "Xhello\n");
+    }
+
+    #[gpui::test]
+    fn gutter_mark_click_opens_popover_navigates_and_reverts(cx: &mut TestAppContext) {
+        let base = "alpha\nbeta\ngamma\ndelta\n";
+        let folder = TempFolder::new("edit-gutter-popover", &[("a.rs", base)]);
+        folder.git(&["init", "-q", "-b", "main"]);
+        folder.git(&["add", "a.rs"]);
+        folder.git(&["commit", "-qm", "Init"]);
+        folder.write("a.rs", "ALPHA\nbeta\nGAMMA\ndelta\n");
+
+        let mut w = mount(&folder, cx);
+        w.open(Doc::file("a.rs"), Some(Place { line: 2, column: 1 }));
+        assert_eq!(w.marks().len(), 2);
+
+        // Locate the GutterColumn::Icons x-coordinate for row 0 via hit_test.
+        let editor = w.editor();
+        let gutter_point = |w: &mut Window, row: usize| {
+            w.cx.read(|cx| {
+                let state = editor.read(cx);
+                let bounds = state.row_bounds(row).expect("row bounds");
+                let y = bounds.center().y;
+                let left = f32::from(state.input_bounds().left()) as i32;
+                let right = left + 120;
+                let x = (left..right)
+                    .map(|x| px(x as f32))
+                    .find(|&x| {
+                        matches!(
+                            state.hit_test(point(x, y)),
+                            Some(InputHit {
+                                area: InputHitArea::Gutter { column: Some(GutterColumn::Icons), .. },
+                                row: Some(r),
+                                spacer: false,
+                                ..
+                            }) if r == row
+                        )
+                    })
+                    .expect("gutter icon column");
+                point(x, y)
+            })
+        };
+
+        // Click gutter mark on row 0 -> opens hunk popover without moving caret.
+        let pt0 = gutter_point(&mut w, 0);
+        w.cx.simulate_click(pt0, Modifiers::default());
+        w.cx.run_until_parked();
+        assert!(w.cx.debug_bounds("hunk-popover").is_some());
+        assert_eq!(w.place().line, 2, "gutter click did not move caret");
+
+        // Navigate to next hunk via popover button.
+        w.click("hunk-next");
+        assert!(w.cx.debug_bounds("hunk-popover").is_some());
+        assert_eq!(w.place().line, 3);
+
+        // Navigate back to first hunk via popover button.
+        w.click("hunk-prev");
+        assert_eq!(w.place().line, 1);
+
+        // Revert hunk 0 from popover: restores "alpha\n", closes popover, one undo restores "ALPHA\n".
+        w.click("hunk-revert");
+        assert!(w.cx.debug_bounds("hunk-popover").is_none());
+        assert_eq!(w.text(), "alpha\nbeta\nGAMMA\ndelta\n");
+        assert_eq!(w.marks().len(), 1);
+        w.view.update_in(w.cx, |view, window, cx| view.focus(window, cx));
+        w.undo();
+        assert_eq!(w.text(), "ALPHA\nbeta\nGAMMA\ndelta\n");
+        w.wait(MARKS_DELAY * 2);
+
+        // Open popover again and close with Escape.
+        let pt2 = gutter_point(&mut w, 2);
+        w.cx.simulate_click(pt2, Modifiers::default());
+        w.cx.run_until_parked();
+        assert!(w.cx.debug_bounds("hunk-popover").is_some());
+        w.cx.simulate_keystrokes("escape");
+        w.cx.run_until_parked();
+        assert!(w.cx.debug_bounds("hunk-popover").is_none());
+    }
+
+    #[gpui::test]
+    fn send_to_chat_shortcut_emits_formatted_snippet(cx: &mut TestAppContext) {
+        let key = if cfg!(target_os = "macos") { "cmd-l" } else { "ctrl-l" };
+        let folder = TempFolder::new("edit-send-chat", &[("src/a.rs", "fn a() {}\nfn b() {}\nfn c() {}\n")]);
+        let mut w = mount(&folder, cx);
+        let received = Rc::new(RefCell::new(Vec::<String>::new()));
+        let sink = received.clone();
+        w.cx.update(|_, cx| {
+            cx.subscribe(&w.code, move |_, event: &CodeEvent, _| {
+                if let CodeEvent::SendToChat(text) = event {
+                    sink.borrow_mut().push(text.clone());
+                }
+            })
+            .detach();
+        });
+
+        // Empty selection takes current line.
+        w.open(Doc::file("src/a.rs"), Some(Place { line: 2, column: 3 }));
+        w.cx.simulate_keystrokes(key);
+        w.cx.run_until_parked();
+        assert_eq!(
+            received.borrow().as_slice(),
+            ["`src/a.rs` 2번째 줄\n```rust\nfn b() {}\n```"]
+        );
+
+        // Selection sends selected range with line numbers; palette event works too.
+        let editor = w.editor();
+        editor.update(w.cx, |e, cx| e.set_selected_range(0..20, cx));
+        w.cx.run_until_parked();
+        w.code.update(w.cx, |_, cx| cx.emit(CodeEvent::SendSelectionToChat));
+        w.cx.run_until_parked();
+        assert_eq!(
+            received.borrow().last().unwrap(),
+            "`src/a.rs` 1-2번째 줄\n```rust\nfn a() {}\nfn b() {}\n```"
+        );
     }
 }

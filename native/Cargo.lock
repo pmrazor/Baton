@@ -655,6 +655,8 @@ dependencies = [
  "cargo-packager-updater",
  "dirs 6.0.0",
  "futures-executor",
+ "ignore",
+ "notify",
  "serde_json",
  "tokio",
 ]

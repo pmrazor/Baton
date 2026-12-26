@@ -1,6 +1,8 @@
 //! Files, search and Git of a folder. Everything blocks, so it runs on the backend's blocking threads.
 
 use std::future::Future;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 use baton_core::attachments;
 use baton_core::edit_history::{self, EditEntry, LoadedHistory};
@@ -8,26 +10,47 @@ use baton_core::files::{self, FileContent, FsEntry, FsError};
 use baton_core::git::{self, Branch, Commit, CommitFile, GitStatus};
 use baton_core::gitblame::{self, BlameHunk};
 use baton_core::gitdiff::{self, GitDiffTexts};
-use baton_core::search::{self, SearchOptions, SearchResult};
+use baton_core::search::{
+    self, ReplacePreviewCount, ReplaceRequest, ReplaceResult, SearchOptions, SearchResult, SingleMatchTarget,
+    UndoEntry, UndoResult,
+};
 use tokio::runtime::Handle;
 
 use crate::SHUTDOWN_MESSAGE;
+use crate::watch::FolderWatch;
+
+type WatchFn = Arc<dyn Fn(&str) -> Option<FolderWatch> + Send + Sync>;
 
 /// Commands on folders; from [`crate::Backend::work`]. Paths are relative to `root`, `/` separated.
 /// The futures can be awaited from any executor and fail once the backend has shut down.
 #[derive(Clone, Default)]
 pub struct Work {
     handle: Option<Handle>,
+    watch_override: Option<WatchFn>,
 }
 
 impl Work {
     pub(crate) fn new(handle: Handle) -> Self {
-        Self { handle: Some(handle) }
+        Self { handle: Some(handle), watch_override: None }
     }
 
     /// Runs every command right where it is called. For tests on temporary folders, and the demo.
     pub fn inline() -> Self {
         Self::default()
+    }
+
+    /// Like [`Work::inline`], with a custom watcher factory for tests.
+    pub fn with_watch(watch: impl Fn(&str) -> Option<FolderWatch> + Send + Sync + 'static) -> Self {
+        Self { handle: None, watch_override: Some(Arc::new(watch)) }
+    }
+
+    /// Watches `root` for outside file and Git changes, or `None` for [`Work::inline`].
+    pub fn watch(&self, root: &str) -> Option<FolderWatch> {
+        if let Some(watch) = &self.watch_override {
+            return watch(root);
+        }
+        self.handle.as_ref()?;
+        Some(FolderWatch::start(PathBuf::from(root)))
     }
 
     fn run<T, E, F>(
@@ -152,6 +175,60 @@ impl Work {
     ) -> impl Future<Output = Result<SearchResult, FsError>> + Send + use<> {
         let (root, query) = (root.to_owned(), query.to_owned());
         self.fs(move || search::search_text_blocking(&root, &query, &options))
+    }
+
+    /// Counts every match in `root` without the display limit, skipping excluded dirty files.
+    pub fn count_replace(
+        &self,
+        root: &str,
+        req: ReplaceRequest,
+    ) -> impl Future<Output = Result<ReplacePreviewCount, FsError>> + Send + use<> {
+        let root = root.to_owned();
+        self.fs(move || search::count_replace_blocking(&root, &req))
+    }
+
+    /// Replaces every match across `root` without the display limit, skipping excluded dirty files.
+    pub fn replace_all(
+        &self,
+        root: &str,
+        req: ReplaceRequest,
+    ) -> impl Future<Output = Result<ReplaceResult, FsError>> + Send + use<> {
+        let root = root.to_owned();
+        self.fs(move || search::replace_all_blocking(&root, &req))
+    }
+
+    /// Replaces every match in one file, skipping it when in `req.excluded_paths`.
+    pub fn replace_in_file(
+        &self,
+        root: &str,
+        path: &str,
+        req: ReplaceRequest,
+    ) -> impl Future<Output = Result<ReplaceResult, FsError>> + Send + use<> {
+        let (root, path) = (root.to_owned(), path.to_owned());
+        self.fs(move || search::replace_in_file_blocking(&root, &path, &req))
+    }
+
+    /// Replaces a single verified match in one file.
+    pub fn replace_match(
+        &self,
+        root: &str,
+        path: &str,
+        req: ReplaceRequest,
+        target: SingleMatchTarget,
+    ) -> impl Future<Output = Result<ReplaceResult, FsError>> + Send + use<> {
+        let (root, path) = (root.to_owned(), path.to_owned());
+        self.fs(move || search::replace_match_blocking(&root, &path, &req, &target))
+    }
+
+    /// Restores the files of the last replacement when their disk contents still match.
+    pub fn undo_replace(
+        &self,
+        root: &str,
+        entries: Vec<UndoEntry>,
+        excluded_paths: Vec<String>,
+    ) -> impl Future<Output = Result<UndoResult, FsError>> + Send + use<> {
+        let root = root.to_owned();
+        self.fs(move || search::undo_replace_blocking(&root, &entries, &excluded_paths))
     }
 
     /// Every file that isn't ignored, sorted by name.

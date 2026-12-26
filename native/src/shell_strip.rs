@@ -1,4 +1,5 @@
-//! A strip of tabs on top of a card: conversations and documents together, or one group in split mode.
+//! A strip of tabs on top of a pane card: conversations and/or documents in one group (or all
+//! open tabs together when a split layout is collapsed into a single card).
 
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -10,44 +11,26 @@ use gpui_kit_assets::IconName;
 use crate::{
     code::{Doc, DocKind, OpenDoc},
     file_tree_rows::{FileIconKind, file_icon_kind},
+    panes::{GroupId, Item, Kind, Zone},
     shell_frame::Frame,
-    shell_menu::{close_docs, icon_button, tip},
+    shell_menu::{close_docs_in, icon_button, tip},
     shell_tabs::{FINISHED_TASKS, base_name, waiting_keys},
     terminal_panel::{Close, closing},
     theme::{text, tokens},
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum StripKind {
-    /// Conversations and documents together, or documents alone in split mode.
-    Main,
-    /// Conversations in the right card during split mode, with the close button.
-    Chats,
-}
-
 pub const HEIGHT: Pixels = px(30.);
 /// The card's inner radius, so the first tab follows the card's corner.
 pub const RADIUS: Pixels = px(9.);
 
-#[derive(Clone, PartialEq)]
-enum Target {
-    Chat(String),
-    Doc(Doc),
-}
-
-impl Target {
-    fn same_group(&self, other: &Self) -> bool {
-        matches!((self, other), (Self::Chat(_), Self::Chat(_)) | (Self::Doc(_), Self::Doc(_)))
-    }
-}
-
 #[derive(Clone)]
-struct DragTab {
-    target: Target,
-    folder: String,
-    title: SharedString,
-    /// Position of the dragged tab in the strip, to pick left vs right drop line.
-    index: usize,
+pub(crate) struct DragTab {
+    pub(crate) item: Item,
+    pub(crate) source: Option<GroupId>,
+    pub(crate) folder: String,
+    pub(crate) title: SharedString,
+    /// Position of the dragged tab in its strip, to pick left vs right drop line.
+    pub(crate) index: usize,
 }
 
 struct DragTabGhost {
@@ -74,29 +57,20 @@ impl Render for DragTabGhost {
     }
 }
 
-fn can_drop_tab(drag: &DragTab, folder: Option<&str>, target: &Target) -> bool {
-    folder.is_some_and(|f| f == drag.folder) && drag.target.same_group(target) && drag.target != *target
+fn can_drop_on_tab(drag: &DragTab, folder: Option<&str>, target: &Item) -> bool {
+    folder.is_some_and(|f| f == drag.folder) && drag.item.kind() == target.kind() && drag.item != *target
 }
 
-fn drop_tab(frame: &Entity<Frame>, drag: &DragTab, onto: &Target, cx: &mut App) {
-    if !drag.target.same_group(onto) || drag.target == *onto {
-        return;
+fn can_drop_on_tail(drag: &DragTab, folder: Option<&str>, strip_group: Option<GroupId>, last: Option<&Item>) -> bool {
+    if !folder.is_some_and(|f| f == drag.folder) {
+        return false;
     }
-    frame.update(cx, |frame, cx| match (&drag.target, onto) {
-        (Target::Chat(from), Target::Chat(to)) => {
-            if frame.store.read(cx).state.workspace.as_deref() == Some(drag.folder.as_str()) {
-                frame.move_tab(from, to, cx);
-            }
-        }
-        (Target::Doc(from), Target::Doc(to)) => {
-            frame.code.update(cx, |code, cx| {
-                if code.folder() == Some(drag.folder.as_str()) {
-                    code.move_doc(from, to, cx);
-                }
-            });
-        }
-        _ => {}
-    });
+    if let Some(gid) = strip_group
+        && drag.source != Some(gid)
+    {
+        return true;
+    }
+    last.is_some_and(|last| drag.item.kind() == last.kind() && drag.item != *last)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -110,7 +84,7 @@ enum Mark {
 
 #[derive(Clone, PartialEq)]
 struct Tab {
-    target: Target,
+    item: Item,
     id: SharedString,
     title: SharedString,
     /// The parent folder, when another open file has the same name.
@@ -121,32 +95,28 @@ struct Tab {
     active: bool,
 }
 
-/// The tabs of the open files and diffs.
-fn doc_tabs(open: &[OpenDoc], front: Option<&Doc>) -> Vec<Tab> {
+fn doc_tab(doc: &Doc, dirty: bool, all_open: &[OpenDoc], active: bool) -> Tab {
     let parent = |path: &str| path.rsplit_once('/').map(|(parent, _)| base_name(parent).to_owned());
-    let tabs = open.iter().map(|OpenDoc { doc, dirty }| {
-        let (path, name) = (&doc.path, base_name(&doc.path));
-        let twin = open.iter().any(|other| other.doc.path != *path && base_name(&other.doc.path) == name);
-        let (id, tip) = match &doc.kind {
-            DocKind::File => (format!("doc-{path}"), path.clone()),
-            DocKind::Diff { staged: false } => (format!("diff-{path}"), path.clone()),
-            DocKind::Diff { staged: true } => (format!("staged-{path}"), format!("{path} · 스테이지됨")),
-            DocKind::Commit { hash, .. } => {
-                (format!("commit-{hash}-{path}"), format!("{path} · {}", hash.chars().take(7).collect::<String>()))
-            }
-        };
-        Tab {
-            target: Target::Doc(doc.clone()),
-            id: id.into(),
-            title: name.to_owned().into(),
-            note: parent(path).filter(|_| twin).map(Into::into),
-            tip: tip.into(),
-            lead: false,
-            mark: if *dirty { Mark::Dirty } else { Mark::None },
-            active: front == Some(doc),
+    let (path, name) = (&doc.path, base_name(&doc.path));
+    let twin = all_open.iter().any(|other| other.doc.path != *path && base_name(&other.doc.path) == name);
+    let (id, tip) = match &doc.kind {
+        DocKind::File => (format!("doc-{path}"), path.clone()),
+        DocKind::Diff { staged: false } => (format!("diff-{path}"), path.clone()),
+        DocKind::Diff { staged: true } => (format!("staged-{path}"), format!("{path} · 스테이지됨")),
+        DocKind::Commit { hash, .. } => {
+            (format!("commit-{hash}-{path}"), format!("{path} · {}", hash.chars().take(7).collect::<String>()))
         }
-    });
-    tabs.collect()
+    };
+    Tab {
+        item: Item::Doc(doc.clone()),
+        id: id.into(),
+        title: name.to_owned().into(),
+        note: parent(path).filter(|_| twin).map(Into::into),
+        tip: tip.into(),
+        lead: false,
+        mark: if dirty { Mark::Dirty } else { Mark::None },
+        active,
+    }
 }
 
 fn doc_icon(doc: &Doc) -> IconName {
@@ -164,11 +134,18 @@ fn doc_icon(doc: &Doc) -> IconName {
 
 pub struct TabStrip {
     frame: Entity<Frame>,
-    kind: StripKind,
+    /// `Some(id)` for a leaf group in the layout, `None` for the collapsed single-card strip.
+    group: Option<GroupId>,
     folder: Option<String>,
     tabs: Vec<Tab>,
-    /// Index of the first document tab when both groups share this strip.
+    /// Index of the first document tab when both kinds share this strip.
     divider_at: Option<usize>,
+    /// Whether this strip's group is the active group (always true for a single strip).
+    group_active: bool,
+    /// Whether this strip shows the `close-chat-beside` button (chat home in beside mode).
+    show_close_beside: bool,
+    /// True when only one strip is shown (single group or collapsed).
+    single_strip: bool,
     scroll: ScrollHandle,
     #[cfg(test)]
     pub renders: usize,
@@ -176,14 +153,17 @@ pub struct TabStrip {
 }
 
 impl TabStrip {
-    pub fn new(frame: Entity<Frame>, kind: StripKind, cx: &mut Context<Self>) -> Self {
+    pub fn new(frame: Entity<Frame>, group: Option<GroupId>, cx: &mut Context<Self>) -> Self {
         let subscription = cx.observe(&frame, |this, _, cx| this.refresh(cx));
         let mut this = Self {
             frame,
-            kind,
+            group,
             folder: None,
             tabs: Vec::new(),
             divider_at: None,
+            group_active: true,
+            show_close_beside: false,
+            single_strip: true,
             scroll: ScrollHandle::new(),
             #[cfg(test)]
             renders: 0,
@@ -203,56 +183,85 @@ impl TabStrip {
         self.tabs.iter().map(|tab| tab.id.to_string()).collect()
     }
 
+    #[cfg(test)]
+    pub fn is_group_active(&self) -> bool {
+        self.group_active
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let frame = self.frame.read(cx);
-        let split = frame.is_split();
-        let folder = frame.store.read(cx).state.workspace.clone();
-        let (tabs, divider_at) = if self.kind == StripKind::Chats && !split {
-            (Vec::new(), None)
-        } else {
-            let state = &frame.store.read(cx).state;
-            let code = frame.code.read(cx);
-            let front = code.front();
-            let chat_tabs = || {
-                let waiting = waiting_keys(state);
-                let shown = frame.tabs.shown(state);
-                frame
-                    .tabs
-                    .list(state)
-                    .into_iter()
-                    .map(|session| {
-                        let lead = session.lead.is_some();
-                        Tab {
-                            target: Target::Chat(session.key.clone()),
-                            id: format!("tab-{}", session.key).into(),
-                            title: session.title.clone().into(),
-                            note: None,
-                            tip: if lead { format!("{} · 총괄", session.title).into() } else { session.title.clone().into() },
-                            lead,
-                            mark: match (waiting.contains(&session.key), session.busy) {
-                                (true, _) => Mark::Waiting,
-                                (_, true) => Mark::Busy,
-                                _ => Mark::None,
-                            },
-                            active: (split || front.is_none()) && shown == Some(&session.key),
-                        }
-                    })
-                    .collect::<Vec<_>>()
-            };
-            match (self.kind, split) {
-                (StripKind::Chats, true) => (chat_tabs(), None),
-                (StripKind::Main, true) => (doc_tabs(code.docs(), front), None),
-                (StripKind::Main, false) => {
-                    let mut tabs = chat_tabs();
-                    let docs = doc_tabs(code.docs(), front);
-                    let divider_at = (!tabs.is_empty() && !docs.is_empty()).then_some(tabs.len());
-                    tabs.extend(docs);
-                    (tabs, divider_at)
+        let state = &frame.store.read(cx).state;
+        let code = frame.code.read(cx);
+        let folder = state.workspace.clone();
+        let collapsed = frame.collapsed();
+
+        let (items, front, group_active, show_close_beside, single_strip) = match (frame.layout(), self.group) {
+            (Some(layout), None) => (
+                layout.all_items().into_iter().cloned().collect::<Vec<_>>(),
+                layout.active_item().cloned(),
+                true,
+                false,
+                true,
+            ),
+            (Some(layout), Some(gid)) => match layout.group(gid) {
+                Some(group) => {
+                    let single = layout.is_single();
+                    (
+                        group.items.clone(),
+                        group.front.clone(),
+                        single || layout.active() == gid,
+                        !collapsed && layout.is_beside() && layout.home(Kind::Chat) == Some(gid),
+                        single,
+                    )
                 }
-                (StripKind::Chats, false) => unreachable!(),
-            }
+                None => (Vec::new(), None, false, false, false),
+            },
+            (None, _) => (Vec::new(), None, true, false, true),
         };
-        if tabs == self.tabs && divider_at == self.divider_at && folder == self.folder {
+
+        let waiting = waiting_keys(state);
+        let open_docs = code.docs();
+        let mut tabs = Vec::with_capacity(items.len());
+        let mut chat_count = 0;
+        let mut doc_count = 0;
+        for item in items {
+            let active = front.as_ref() == Some(&item);
+            match &item {
+                Item::Chat(key) => {
+                    let Some(session) = state.session(key) else { continue };
+                    let lead = session.lead.is_some();
+                    chat_count += 1;
+                    tabs.push(Tab {
+                        item: item.clone(),
+                        id: format!("tab-{}", session.key).into(),
+                        title: session.title.clone().into(),
+                        note: None,
+                        tip: if lead { format!("{} · 총괄", session.title).into() } else { session.title.clone().into() },
+                        lead,
+                        mark: match (waiting.contains(&session.key), session.busy) {
+                            (true, _) => Mark::Waiting,
+                            (_, true) => Mark::Busy,
+                            _ => Mark::None,
+                        },
+                        active,
+                    });
+                }
+                Item::Doc(doc) => {
+                    let dirty = open_docs.iter().find(|open| open.doc == *doc).is_some_and(|open| open.dirty);
+                    doc_count += 1;
+                    tabs.push(doc_tab(doc, dirty, open_docs, active));
+                }
+            }
+        }
+        let divider_at = (chat_count > 0 && doc_count > 0).then_some(chat_count);
+
+        if tabs == self.tabs
+            && divider_at == self.divider_at
+            && folder == self.folder
+            && group_active == self.group_active
+            && show_close_beside == self.show_close_beside
+            && single_strip == self.single_strip
+        {
             return;
         }
         let place = |tabs: &[Tab]| tabs.iter().position(|tab| tab.active).map(|at| (at, tabs.len()));
@@ -263,54 +272,56 @@ impl TabStrip {
         self.folder = folder;
         self.tabs = tabs;
         self.divider_at = divider_at;
+        self.group_active = group_active;
+        self.show_close_beside = show_close_beside;
+        self.single_strip = single_strip;
         cx.notify();
     }
 
     fn tab(&self, index: usize, tab: &Tab, cx: &App) -> impl IntoElement + use<> {
         let t = tokens(cx);
-        let group = tab.id.clone();
-        let (frame, target) = (self.frame.clone(), tab.target.clone());
+        let group_name = tab.id.clone();
+        let (frame, item) = (self.frame.clone(), tab.item.clone());
         let open = move |cx: &mut App| {
-            frame.update(cx, |frame, cx| match &target {
-                Target::Chat(key) => frame.open(key, cx),
-                Target::Doc(doc) => frame.code.update(cx, |code, cx| code.open(doc.clone(), None, cx)),
-            });
+            frame.update(cx, |frame, cx| frame.open_item(&item, cx));
         };
-        let (frame, target) = (self.frame.clone(), tab.target.clone());
+        let (frame, item) = (self.frame.clone(), tab.item.clone());
         let close = move |cx: &mut App| {
-            frame.update(cx, |frame, cx| match &target {
-                Target::Chat(key) => frame.close(key, cx),
-                Target::Doc(doc) => frame.code.update(cx, |code, cx| code.close(doc, cx)),
+            frame.update(cx, |frame, cx| match &item {
+                Item::Chat(key) => frame.close(key, cx),
+                Item::Doc(doc) => frame.code.update(cx, |code, cx| code.close(doc, cx)),
             });
         };
         let middle = close.clone();
-        let (menu_frame, menu_target) = (self.frame.clone(), tab.target.clone());
+        let (menu_frame, menu_group, menu_item) = (self.frame.clone(), self.group, tab.item.clone());
         let drag = self.folder.clone().map(|folder| DragTab {
-            target: tab.target.clone(),
+            item: tab.item.clone(),
+            source: self.group,
             folder,
             title: tab.title.clone(),
             index,
         });
-        let (check_folder, check_target) = (self.folder.clone(), tab.target.clone());
-        let (style_folder, style_target) = (self.folder.clone(), tab.target.clone());
-        let (drop_frame, drop_target) = (self.frame.clone(), tab.target.clone());
-        let icon = Icon::new(match &tab.target {
-            Target::Doc(doc) => doc_icon(doc),
-            Target::Chat(_) if tab.lead => IconName::Workflow,
-            Target::Chat(_) => IconName::MessageSquare,
+        let (check_folder, check_item) = (self.folder.clone(), tab.item.clone());
+        let (style_folder, style_item, style_group) = (self.folder.clone(), tab.item.clone(), self.group);
+        let (drop_frame, drop_item) = (self.frame.clone(), tab.item.clone());
+        let icon = Icon::new(match &tab.item {
+            Item::Doc(doc) => doc_icon(doc),
+            Item::Chat(_) if tab.lead => IconName::Workflow,
+            Item::Chat(_) => IconName::MessageSquare,
         });
-        let icon_color = match (tab.lead, tab.active) {
-            (true, _) => t.brand,
-            (_, true) => t.text_2,
+        let icon_color = match (tab.lead, tab.active, self.group_active) {
+            (true, _, _) => t.brand,
+            (_, true, true) => t.text_2,
             _ => t.muted,
         };
+        let front_text_color = if self.group_active { t.text } else { t.text_2 };
         let dirty = tab.mark == Mark::Dirty;
         let dot = |color: Rgba| div().flex_none().size(px(6.)).rounded_full().bg(color);
         div()
-            .id(group.clone())
-            .group(group.clone())
+            .id(group_name.clone())
+            .group(group_name.clone())
             .relative()
-            .debug_selector(|| group.to_string())
+            .debug_selector(|| group_name.to_string())
             .role(accesskit::Role::Tab)
             .aria_selected(tab.active)
             .aria_label(tab.title.clone())
@@ -326,7 +337,7 @@ impl TabStrip {
             .text_size(text(12.))
             .text_color(t.muted)
             .map(|d| match tab.active {
-                true => d.rounded_t(RADIUS).bg(t.bg).text_color(t.text),
+                true => d.rounded_t(RADIUS).bg(t.bg).text_color(front_text_color),
                 false => d.hover(|style| style.text_color(t.text_2)),
             })
             .tooltip(tip(tab.tip.clone()))
@@ -340,12 +351,16 @@ impl TabStrip {
                 d.on_drag(drag, |drag, _, _, cx| cx.new(|_| DragTabGhost { title: drag.title.clone() }))
             })
             .can_drop(move |value, _, _| {
-                value.downcast_ref::<DragTab>().is_some_and(|drag| can_drop_tab(drag, check_folder.as_deref(), &check_target))
+                value.downcast_ref::<DragTab>().is_some_and(|drag| can_drop_on_tab(drag, check_folder.as_deref(), &check_item))
             })
             .on_drop(move |drag: &DragTab, _, cx| {
-                if drag.target.same_group(&drop_target) && drag.target != drop_target {
+                if drag.item.kind() == drop_item.kind() && drag.item != drop_item {
                     cx.stop_propagation();
-                    drop_tab(&drop_frame, drag, &drop_target, cx);
+                    drop_frame.update(cx, |frame, cx| {
+                        if frame.store.read(cx).state.workspace.as_deref() == Some(drag.folder.as_str()) {
+                            frame.reorder_tab(&drag.item, &drop_item, cx);
+                        }
+                    });
                 }
             })
             .child(icon.size(px(13.)).flex_none().text_color(icon_color))
@@ -360,12 +375,12 @@ impl TabStrip {
                     .size(px(18.))
                     .when(dirty, |d| {
                         let place = div().absolute().inset_0().flex().items_center().justify_center();
-                        d.child(place.group_hover(group.clone(), |style| style.invisible()).child(dot(t.text_2)))
+                        d.child(place.group_hover(group_name.clone(), |style| style.invisible()).child(dot(t.text_2)))
                     })
                     .child(
                         div()
                             .id("close")
-                            .debug_selector(|| format!("close-{group}"))
+                            .debug_selector(|| format!("close-{group_name}"))
                             .aria_label(format!("{} 탭 닫기", tab.title))
                             .flex()
                             .flex_none()
@@ -374,7 +389,7 @@ impl TabStrip {
                             .size(px(18.))
                             .rounded(px(5.))
                             .text_color(t.muted)
-                            .when(dirty || !tab.active, |d| d.invisible().group_hover(group.clone(), |style| style.visible()))
+                            .when(dirty || !tab.active, |d| d.invisible().group_hover(group_name.clone(), |style| style.visible()))
                             .hover(|style| style.bg(t.hover).text_color(t.text))
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
@@ -388,8 +403,8 @@ impl TabStrip {
                     .absolute()
                     .inset_0()
                     .drag_over::<DragTab>(move |style, drag, _, _| {
-                        if can_drop_tab(drag, style_folder.as_deref(), &style_target) {
-                            if drag.index < index {
+                        if can_drop_on_tab(drag, style_folder.as_deref(), &style_item) {
+                            if drag.source == style_group && drag.index < index {
                                 style.border_r_2().border_color(t.accent)
                             } else {
                                 style.border_l_2().border_color(t.accent)
@@ -399,7 +414,7 @@ impl TabStrip {
                         }
                     }),
             )
-            .context_menu(move |menu, _, cx| tab_menu(menu, &menu_frame, &menu_target, cx))
+            .context_menu(move |menu, _, cx| tab_menu(menu, &menu_frame, menu_group, &menu_item, cx))
             .occlude(true)
     }
 }
@@ -415,37 +430,66 @@ fn menu_entries(len: usize, at: Option<usize>) -> [(&'static str, Close, bool); 
     .map(|(label, what)| (label, what, at.is_none_or(|at| closing(len, at, what).is_empty())))
 }
 
-fn tab_menu(menu: PopupMenu, frame: &Entity<Frame>, target: &Target, cx: &App) -> PopupMenu {
-    let (len, at, finished) = {
+fn tab_menu(menu: PopupMenu, frame: &Entity<Frame>, group: Option<GroupId>, item: &Item, cx: &App) -> PopupMenu {
+    let (len, at, finished, can_right, can_down) = {
         let frame = frame.read(cx);
-        match target {
-            Target::Chat(key) => {
-                let store = frame.store.read(cx);
-                let key = store.current_key(key);
-                let list = frame.tabs.list(&store.state);
-                let finished = store.state.workspace.as_deref().is_some_and(|f| frame.tabs.has_finished_tasks(f, &store.state));
-                (list.len(), list.iter().position(|s| s.key == key), finished)
+        let (len, at) = match group.and_then(|gid| frame.layout().map(|l| l.group_items_of_kind(gid, item.kind()))) {
+            Some(items) => {
+                let target = match item {
+                    Item::Chat(key) => Item::Chat(frame.store.read(cx).current_key(key).to_owned()),
+                    Item::Doc(doc) => Item::Doc(doc.clone()),
+                };
+                (items.len(), items.iter().position(|it| **it == target))
             }
-            Target::Doc(doc) => {
-                let docs = frame.code.read(cx).docs();
-                (docs.len(), docs.iter().position(|open| open.doc == *doc), false)
-            }
-        }
+            None => match item {
+                Item::Chat(key) => {
+                    let store = frame.store.read(cx);
+                    let key = store.current_key(key);
+                    let list = frame.tabs.list(&store.state);
+                    (list.len(), list.iter().position(|s| s.key == key))
+                }
+                Item::Doc(doc) => {
+                    let docs = frame.code.read(cx).docs();
+                    (docs.len(), docs.iter().position(|open| open.doc == *doc))
+                }
+            },
+        };
+        let finished = matches!(item, Item::Chat(_)) && {
+            let state = &frame.store.read(cx).state;
+            state.workspace.as_deref().is_some_and(|f| frame.tabs.has_finished_tasks(f, state))
+        };
+        let can_right = group.is_some_and(|gid| frame.can_split_item(gid, item, Zone::Right));
+        let can_down = group.is_some_and(|gid| frame.can_split_item(gid, item, Zone::Bottom));
+        (len, at, finished, can_right, can_down)
     };
     let menu = menu_entries(len, at).into_iter().fold(menu, |menu, (label, what, disabled)| {
-        let (frame, target) = (frame.clone(), target.clone());
-        let item = PopupMenuItem::new(label).disabled(disabled);
-        menu.item(item.on_click(move |_, window, cx| match &target {
-            Target::Chat(key) => frame.update(cx, |frame, cx| frame.close_tabs(key, what, cx)),
-            Target::Doc(doc) => close_docs(&frame, doc, what, window, cx),
+        let (frame, item) = (frame.clone(), item.clone());
+        let entry = PopupMenuItem::new(label).disabled(disabled);
+        menu.item(entry.on_click(move |_, window, cx| match &item {
+            Item::Chat(key) => frame.update(cx, |frame, cx| frame.close_group_chats(group, key, what, cx)),
+            Item::Doc(doc) => close_docs_in(&frame, group, doc, what, window, cx),
         }))
     });
-    if !matches!(target, Target::Chat(_)) {
-        return menu;
-    }
-    let frame = frame.clone();
-    let item = PopupMenuItem::new(FINISHED_TASKS).disabled(!finished);
-    menu.separator().item(item.on_click(move |_, _, cx| frame.update(cx, Frame::close_finished_tasks)))
+    let menu = if matches!(item, Item::Chat(_)) {
+        let frame = frame.clone();
+        let entry = PopupMenuItem::new(FINISHED_TASKS).disabled(!finished);
+        menu.separator().item(entry.on_click(move |_, _, cx| frame.update(cx, Frame::close_finished_tasks)))
+    } else {
+        menu
+    };
+    let split_item = |label: &'static str, zone: Zone, enabled: bool| {
+        let (frame, item) = (frame.clone(), item.clone());
+        PopupMenuItem::new(label).disabled(!enabled).on_click(move |_, _, cx| {
+            if let Some(gid) = group {
+                frame.update(cx, |frame, cx| {
+                    frame.split_item(gid, &item, zone, cx);
+                });
+            }
+        })
+    };
+    menu.separator()
+        .item(split_item("오른쪽으로 나누기", Zone::Right, can_right))
+        .item(split_item("아래로 나누기", Zone::Bottom, can_down))
 }
 
 impl Render for TabStrip {
@@ -472,28 +516,56 @@ impl Render for TabStrip {
             }
             children.push(self.tab(i, tab, cx).into_any_element());
         }
-        let tail = self.tabs.last().map(|last| {
+        let last_item = self.tabs.last().map(|t| t.item.clone());
+        let tail = {
             let folder = self.folder.clone();
-            let target = last.target.clone();
-            let (check_folder, check_target) = (folder.clone(), target.clone());
-            let (style_folder, style_target) = (folder, target.clone());
+            let strip_group = self.group;
+            let (check_folder, check_last) = (folder.clone(), last_item.clone());
+            let (style_folder, style_last) = (folder, last_item.clone());
             let frame = self.frame.clone();
-            let tail_id = match self.kind {
-                StripKind::Main => "tabs-tail",
-                StripKind::Chats => "dock-tabs-tail",
+            let tail_id: String = if self.single_strip {
+                "tabs-tail".into()
+            } else if let Some(gid) = strip_group {
+                format!("tabs-tail-{gid}")
+            } else {
+                "tabs-tail".into()
             };
+            let tail_frame = frame.clone();
             div()
-                .debug_selector(move || tail_id.into())
+                .debug_selector(move || tail_id.clone())
                 .relative()
                 .flex_1()
                 .h_full()
+                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                    if let Some(gid) = strip_group {
+                        tail_frame.update(cx, |frame, cx| frame.activate_group(gid, cx));
+                    }
+                })
                 .can_drop(move |value, _, _| {
-                    value.downcast_ref::<DragTab>().is_some_and(|drag| can_drop_tab(drag, check_folder.as_deref(), &check_target))
+                    value
+                        .downcast_ref::<DragTab>()
+                        .is_some_and(|drag| can_drop_on_tail(drag, check_folder.as_deref(), strip_group, check_last.as_ref()))
                 })
                 .on_drop(move |drag: &DragTab, _, cx| {
-                    if drag.target.same_group(&target) && drag.target != target {
+                    if let Some(gid) = strip_group
+                        && drag.source != Some(gid)
+                    {
                         cx.stop_propagation();
-                        drop_tab(&frame, drag, &target, cx);
+                        frame.update(cx, |frame, cx| {
+                            if frame.store.read(cx).state.workspace.as_deref() == Some(drag.folder.as_str()) {
+                                frame.drop_tab(&drag.item, gid, Zone::Center, cx);
+                            }
+                        });
+                    } else if let Some(last) = &last_item
+                        && drag.item.kind() == last.kind()
+                        && drag.item != *last
+                    {
+                        cx.stop_propagation();
+                        frame.update(cx, |frame, cx| {
+                            if frame.store.read(cx).state.workspace.as_deref() == Some(drag.folder.as_str()) {
+                                frame.reorder_tab(&drag.item, last, cx);
+                            }
+                        });
                     }
                 })
                 .child(
@@ -501,15 +573,15 @@ impl Render for TabStrip {
                         .absolute()
                         .inset_0()
                         .drag_over::<DragTab>(move |style, drag, _, _| {
-                            if can_drop_tab(drag, style_folder.as_deref(), &style_target) {
+                            if can_drop_on_tail(drag, style_folder.as_deref(), strip_group, style_last.as_ref()) {
                                 style.border_l_2().border_color(t.accent)
                             } else {
                                 style
                             }
                         }),
                 )
-        });
-        let close = (self.kind == StripKind::Chats).then(|| {
+        };
+        let close = self.show_close_beside.then(|| {
             let frame = self.frame.clone();
             div().flex().flex_none().items_center().px(px(4.)).child(
                 icon_button("close-chat-beside", IconName::Close, 14., 26., cx)
@@ -518,9 +590,9 @@ impl Render for TabStrip {
                     .on_click(move |_, _, cx| frame.update(cx, Frame::toggle_chat_beside)),
             )
         });
-        let id = match self.kind {
-            StripKind::Main => "tabs",
-            StripKind::Chats => "dock-tabs",
+        let id: SharedString = match self.group {
+            None => "tabs".into(),
+            Some(gid) => format!("tabs-{gid}").into(),
         };
         div()
             .flex()
@@ -537,7 +609,7 @@ impl Render for TabStrip {
                     .overflow_x_scroll()
                     .track_scroll(&self.scroll)
                     .children(children)
-                    .children(tail),
+                    .child(tail),
             )
             .children(close)
     }
@@ -558,7 +630,10 @@ mod tests {
             Doc::commit("src/lib.rs", "0123456789", None),
         ];
         let open = docs.clone().map(|doc| OpenDoc { dirty: doc == docs[3], doc });
-        let tabs = doc_tabs(&open, Some(&docs[1]));
+        let tabs: Vec<Tab> = open
+            .iter()
+            .map(|OpenDoc { doc, dirty }| doc_tab(doc, *dirty, &open, *doc == docs[1]))
+            .collect();
         let shown = |at: usize| (tabs[at].title.as_ref(), tabs[at].note.as_deref(), tabs[at].tip.as_ref());
         assert_eq!(shown(0), ("mod.rs", Some("a"), "src/a/mod.rs"));
         assert_eq!(shown(1), ("mod.rs", None, "mod.rs"));

@@ -306,3 +306,43 @@ fn reopening_an_unused_draft_keeps_text_and_attachments(cx: &mut TestAppContext)
         assert_eq!(c.attachments[0].path, "/tmp/draft.txt");
     });
 }
+
+#[gpui::test]
+fn insert_in_chat_keeps_typed_text_and_respects_ime_composition(cx: &mut TestAppContext) {
+    let (Harness { api, composer, .. }, cx) = show(cx);
+    let snippet = "`src/a.rs` 1번째 줄\n```rust\nfn main() {}\n```";
+
+    // Empty composer: inserts snippet directly, cursor at end, nothing sent.
+    cx.update(|_, cx| insert_in_chat(snippet.to_owned(), cx));
+    cx.run_until_parked();
+    assert_eq!(value(&composer, cx), snippet);
+    let input = composer.read_with(cx, |c, _| c.input.clone());
+    assert_eq!(input.read_with(cx, |i, _| i.cursor()), snippet.len());
+    assert!(sent(&api).is_empty());
+
+    // Existing typed text: keeps it with a blank line in between, even if cursor was at the start.
+    input.update_in(cx, |i, window, cx| {
+        i.set_value("살펴봐 주세요", window, cx);
+        i.set_selected_range(0..0, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| insert_in_chat(snippet.to_owned(), cx));
+    cx.run_until_parked();
+    let expected = format!("살펴봐 주세요\n\n{snippet}");
+    assert_eq!(value(&composer, cx), expected);
+    assert_eq!(input.read_with(cx, |i, _| i.cursor()), expected.len());
+    assert!(sent(&api).is_empty());
+
+    // While IME is composing: never steals or overwrites the composing text.
+    input.update_in(cx, |i, window, cx| {
+        i.set_value("앞 ", window, cx);
+        let end = "앞 ".encode_utf16().count();
+        i.replace_and_mark_text_in_range(Some(end..end), "ㅎ", None, window, cx);
+    });
+    cx.run_until_parked();
+    assert!(input.read_with(cx, |i, _| i.is_composing()));
+    cx.update(|_, cx| insert_in_chat(snippet.to_owned(), cx));
+    cx.run_until_parked();
+    assert_eq!(value(&composer, cx), "앞 ㅎ");
+    assert!(input.read_with(cx, |i, _| i.is_composing()));
+}

@@ -43,6 +43,7 @@ mod move_in;
 mod move_in_ui;
 mod notify;
 mod panel_views;
+mod panes;
 mod pending;
 mod pickers;
 mod prefs;

@@ -78,6 +78,15 @@ pub enum CodeEvent {
     Edit(crate::code_edit::EditCommand),
     /// Toggle soft wrap for the shown file's kind.
     ToggleWrap,
+    /// Jump to the next or previous Git change in the shown file or diff.
+    NextChange,
+    PrevChange,
+    /// Revert the Git change(s) under the cursor or selection in the shown file.
+    RevertChange,
+    /// Format the current selection or line in the shown file and send it to the active chat composer.
+    SendSelectionToChat,
+    /// Formatted code snippet ready to be inserted into the active chat composer.
+    SendToChat(String),
     /// Something went wrong that the user should read; the window shows it.
     Problem(String),
 }
@@ -99,6 +108,10 @@ pub struct Code {
     folders: BTreeMap<String, Folder>,
     /// Set by user actions that open or focus a document so the shell moves focus to the editor.
     focus_doc: bool,
+    /// Document opened most recently via [`Self::open`], consumed by `Frame` to show in the layout.
+    opened: Option<Doc>,
+    /// Set by [`Self::show_chat`], consumed by `Frame` so tests/callers using `code.show_chat` work.
+    show_chat_requested: bool,
 }
 
 impl EventEmitter<CodeEvent> for Code {}
@@ -141,6 +154,68 @@ impl Code {
         self.folders.iter().flat_map(|(path, folder)| folder.open.iter().map(move |doc| (path.as_str(), doc)))
     }
 
+    /// Open file paths (excluding diffs and commits) for `folder`, in tab order.
+    pub fn folder_files(&self, folder: &str) -> Vec<String> {
+        self.folders
+            .get(folder)
+            .map(|f| f.open.iter().filter(|o| o.doc.is_file()).map(|o| o.doc.path.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Looks up the `OpenDoc` entries (with dirty flags) for `docs` in `folder`.
+    pub(crate) fn open_entries(&self, folder: &str, docs: &[Doc]) -> Vec<OpenDoc> {
+        let Some(open) = self.folders.get(folder).map(|f| &f.open) else {
+            return Vec::new();
+        };
+        docs.iter()
+            .filter_map(|doc| open.iter().find(|entry| entry.doc == *doc).cloned())
+            .collect()
+    }
+
+    /// Restores saved file documents into `folder` without stealing focus or overwriting `front`.
+    pub fn restore_files(&mut self, folder: &str, paths: Vec<String>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        let entry = self.folders.entry(folder.to_owned()).or_default();
+        let mut added = false;
+        for path in paths {
+            let doc = Doc::file(path);
+            if !entry.open.iter().any(|open| open.doc == doc) {
+                entry.open.push(OpenDoc { doc, dirty: false });
+                added = true;
+            }
+        }
+        if added {
+            cx.notify();
+        }
+    }
+
+    /// Updates `front` for the selected folder from the pane layout, without requesting focus.
+    pub fn set_front(&mut self, front: Option<Doc>, cx: &mut Context<Self>) {
+        let Some(path) = self.folder.clone() else { return };
+        let folder = self.folders.entry(path).or_default();
+        if folder.front != front {
+            if let Some(prev) = folder.front.take()
+                && front.is_none()
+            {
+                folder.behind = Some(prev);
+            }
+            folder.front = front;
+            cx.notify();
+        }
+    }
+
+    /// Returns the document most recently opened via [`Self::open`] and clears it.
+    pub fn take_opened(&mut self) -> Option<Doc> {
+        self.opened.take()
+    }
+
+    /// Returns whether [`Self::show_chat`] was called since last check and clears it.
+    pub fn take_show_chat(&mut self) -> bool {
+        std::mem::take(&mut self.show_chat_requested)
+    }
+
     /// Opens the document in the selected folder, or goes to its tab.
     pub fn open(&mut self, doc: Doc, place: Option<Place>, cx: &mut Context<Self>) {
         let Some(path) = self.folder.clone() else { return };
@@ -150,6 +225,7 @@ impl Code {
             folder.open.insert(at.map_or(folder.open.len(), |at| at + 1), OpenDoc { doc: doc.clone(), dirty: false });
         }
         folder.front = Some(doc.clone());
+        self.opened = Some(doc.clone());
         self.focus_doc = true;
         cx.notify();
         if let Some(place) = place {
@@ -183,16 +259,19 @@ impl Code {
     }
 
     /// Shows the conversation again; the tabs stay.
+    #[cfg(test)]
     pub fn show_chat(&mut self, cx: &mut Context<Self>) {
         if let Some(folder) = self.folder.as_ref().and_then(|path| self.folders.get_mut(path))
             && let Some(front) = folder.front.take()
         {
             folder.behind = Some(front);
+            self.show_chat_requested = true;
             cx.notify();
         }
     }
 
     /// Shows the document that was in front last, or else the last tab.
+    #[cfg(test)]
     pub fn show_doc(&mut self, cx: &mut Context<Self>) {
         let Some(folder) = self.folder.as_ref().and_then(|path| self.folders.get_mut(path)) else { return };
         if folder.front.is_none() {
@@ -201,15 +280,6 @@ impl Code {
             if folder.front.is_some() {
                 cx.notify();
             }
-        }
-    }
-
-    /// Shows the last document if needed and asks the shell to focus the editor.
-    pub fn focus_doc(&mut self, cx: &mut Context<Self>) {
-        self.show_doc(cx);
-        if self.front().is_some() {
-            self.focus_doc = true;
-            cx.notify();
         }
     }
 
@@ -301,6 +371,11 @@ impl Code {
 
     pub fn problem(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         cx.emit(CodeEvent::Problem(message.into()));
+    }
+
+    /// Sends a formatted snippet from the editor to the shown conversation's composer.
+    pub fn send_to_chat(&mut self, snippet: String, cx: &mut Context<Self>) {
+        cx.emit(CodeEvent::SendToChat(snippet));
     }
 
     /// Forgets a folder that was removed from the list.

@@ -17,6 +17,7 @@ use crate::{
     code::Doc,
     dialog_keys,
     import_dialog::{self, OpenImport},
+    panes::GroupId,
     quick_open,
     recent_folders::{self, RecentFolder},
     settings::{self, OpenSettings, SettingsTab},
@@ -76,6 +77,8 @@ icon_assets!(
         Plug,
         RefreshCw,
         Regex,
+        Replace,
+        ReplaceAll,
         Rows2,
         ShieldCheck,
         SlidersHorizontal,
@@ -176,7 +179,7 @@ pub fn install_with(frame: &Entity<Frame>, in_window_menu_bar: bool, cx: &mut Ap
     on::<NewChat>(frame, cx, |frame, cx| frame.new_chat(None, cx));
     on::<OpenFolder>(frame, cx, Frame::pick_folder);
     on::<ClearRecentFolders>(frame, cx, Frame::clear_recent_folders);
-    on::<CloseTab>(frame, cx, |frame, cx| frame.close_shown(false, cx));
+    on::<CloseTab>(frame, cx, Frame::close_shown);
     on::<GoBack>(frame, cx, |frame, cx| frame.step(true, cx));
     on::<TogglePanel>(frame, cx, Frame::toggle_panel);
     on::<GoForward>(frame, cx, |frame, cx| frame.step(false, cx));
@@ -432,14 +435,14 @@ pub fn may_discard(
     confirm_discard(frame, &unsaved(frame, folder, cx), window, cx, then)
 }
 
-/// Closes the documents `what` selects around `doc`. One dirty file uses `CodeEvent::AskClose`;
-/// several close the clean ones at once and ask once for the unsaved ones.
-pub fn close_docs(frame: &Entity<Frame>, doc: &Doc, what: Close, window: &mut Window, cx: &mut App) {
-    let code = frame.read(cx).code.clone();
-    let Some((folder, targets)) = code.read(cx).closing_docs(doc, what) else { return };
+/// Closes the documents `what` selects around `doc` (within `group` if given, else the whole folder).
+/// One dirty file uses `CodeEvent::AskClose`; several close the clean ones at once and ask once for the unsaved ones.
+pub fn close_docs_in(frame: &Entity<Frame>, group: Option<GroupId>, doc: &Doc, what: Close, window: &mut Window, cx: &mut App) {
+    let Some((folder, targets)) = frame.read(cx).closing_docs_in(group, doc, what, cx) else { return };
     if targets.is_empty() {
         return;
     }
+    let code = frame.read(cx).code.clone();
     if targets.len() == 1 {
         if targets[0].dirty && frame.read(cx).asking {
             return;
@@ -457,15 +460,22 @@ pub fn close_docs(frame: &Entity<Frame>, doc: &Doc, what: Close, window: &mut Wi
     }
     let prefer = (!matches!(what, Close::One | Close::All)).then(|| doc.clone());
     if !clean.is_empty() {
-        code.update(cx, |code, cx| code.close_now_many(&folder, &clean, prefer.as_ref(), cx));
+        frame.update(cx, |frame, cx| frame.close_docs_now(&folder, group, &clean, prefer.as_ref(), cx));
     }
     if dirty.is_empty() {
         return;
     }
     let names: Vec<String> = dirty.iter().map(|doc| base_name(&doc.path).to_owned()).collect();
+    let closing_frame = frame.clone();
     confirm_discard(frame, &names, window, cx, move |cx| {
-        code.update(cx, |code, cx| code.close_now_many(&folder, &dirty, prefer.as_ref(), cx));
+        closing_frame.update(cx, |frame, cx| frame.close_docs_now(&folder, group, &dirty, prefer.as_ref(), cx));
     });
+}
+
+/// Closes the documents `what` selects around `doc` in the whole folder.
+#[cfg(test)]
+pub fn close_docs(frame: &Entity<Frame>, doc: &Doc, what: Close, window: &mut Window, cx: &mut App) {
+    close_docs_in(frame, None, doc, what, window, cx);
 }
 
 /// Asks before deleting a conversation.

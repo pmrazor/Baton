@@ -146,7 +146,7 @@ pub struct ChatPane {
     /// Items the list laid out before their text was parsed. It would go by that height once they are
     /// out of view.
     unparsed: HashMap<usize, Subscription>,
-    composer: Entity<Composer>,
+    pub(crate) composer: Entity<Composer>,
     /// Shown in the narrow card beside a document.
     docked: bool,
     /// The Escape being handled belongs to the input method.
@@ -161,6 +161,8 @@ pub struct ChatPane {
     /// The item the search went to, while it is highlighted.
     flash: Option<(usize, Task<()>)>,
     font_sizes: (Pixels, Pixels),
+    #[cfg(test)]
+    pub renders: usize,
     _subscriptions: [Subscription; 3],
 }
 
@@ -175,13 +177,26 @@ impl ChatPane {
             if !changes.beyond_logs() {
                 return;
             }
-            this.follow_key(window, cx);
-            let items = changes.sessions.get(&this.key).map_or(ItemChange::None, |change| change.items);
+            let renamed = this.store.read(cx).current_key(&this.key) != this.key;
+            if renamed {
+                this.follow_key(window, cx);
+            }
+            let own = changes.sessions.get(&this.key);
+            let tasks = this.touches_tasks(changes, cx);
+            let pending = changes.permissions_changed || changes.elicitations_changed;
+            let global = changes.session_list_changed
+                || changes.agents_changed
+                || changes.workspaces_changed
+                || changes.teams_changed;
+            if !renamed && own.is_none() && !tasks && !pending && !global {
+                return;
+            }
+            let items = own.map_or(ItemChange::None, |change| change.items);
             this.update_items(items, cx);
-            if this.touches_tasks(changes, cx) {
+            if tasks {
                 this.update_tasks(cx);
             }
-            if changes.permissions_changed || changes.elicitations_changed {
+            if pending {
                 this.update_pending(cx);
             }
             cx.notify();
@@ -225,6 +240,8 @@ impl ChatPane {
             running_head: None,
             flash: None,
             font_sizes: (cx.theme().font_size, cx.theme().mono_font_size),
+            #[cfg(test)]
+            renders: 0,
             _subscriptions: [sent, changed, fonts],
         };
         this.update_items(ItemChange::None, cx);
@@ -1136,6 +1153,10 @@ impl Focusable for ChatPane {
 
 impl Render for ChatPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
         let composer = self.composer.clone();
         let pane = v_flex()
             .size_full()

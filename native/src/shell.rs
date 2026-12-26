@@ -3,24 +3,23 @@
 //! [`Frame`] holds what the parts share. The parts are cached views that redraw on their own, so
 //! streamed text only redraws the conversation.
 
-use std::{cell::Cell, collections::HashMap, process::exit, rc::Rc};
+use std::{cell::{Cell, RefCell}, collections::HashMap, process::exit, rc::Rc};
 
 use baton_bridge::{Backend, LoginRequest, Updater};
 use baton_model::{AgentInfo, AuthPrompt, DEFAULT_PROFILE, installed_agents};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Root, Sizable as _, TitleBar, WindowExt as _,
+    Root, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     dialog::DialogId,
     notification::Notification,
-    spinner::Spinner,
 };
 use gpui_kit_assets::IconName;
 
 use crate::{
     chat_pane::ChatPane,
-    code::{Code, CodeEvent, Doc},
-    code_view::CodeView,
+    code::{Code, CodeEvent, is_within},
+    code_view::{CodeView, DocPane},
     edition,
     file_tree::FileTree,
     git_panel::GitPanel,
@@ -29,15 +28,16 @@ use crate::{
     import_offer,
     move_in,
     notify,
+    panes::{Axis, DragLimits, GroupId, Kind, Rect, SplitPath, Zone},
     prefs::Prefs,
     panel_views::{HEAD_HEIGHT, PanelHead, PanelPage},
     search_panel::SearchPanel,
     shell_demo,
-    shell_frame::{DOCK_WIDTH, DOCK_WINDOW, FocusSide, Frame, PanelTab, Problem, SIDE_MAX, SIDE_MIN, SIDE_WIDTH, SideView},
+    shell_frame::{DOCK_WINDOW, FocusSide, Frame, PanelTab, Problem, SIDE_MAX, SIDE_MIN, SIDE_WIDTH, SideView},
     shell_menu::{self, ShellAssets},
     shell_rail::{self, Rail},
     shell_saved::{self, Writer},
-    shell_strip::{self, StripKind, TabStrip},
+    shell_strip::TabStrip,
     shell_title::{self, TRAFFIC_LIGHTS, Title},
     store::Store,
     terminal_panel::{CONTENT_MIN, DEFAULT_HEIGHT, GAP, MIN_HEIGHT, TABS_HEIGHT, TerminalPanel, clamp_height},
@@ -48,16 +48,32 @@ use crate::{
     update,
 };
 
-#[path = "shell_dock.rs"]
-mod dock;
-use dock::Dock;
+#[path = "shell_panes.rs"]
+mod panes;
+use panes::PaneBody;
 
-/// What the content card keeps when the cards beside it get wide.
+/// What the content column keeps when the side bar gets wide.
 const CONTENT_MIN_WIDTH: Pixels = px(360.);
 
 /// The width shown for the wanted one, in a row of the side bar and the content this wide.
 fn clamp_side(wanted: Pixels, row: Pixels) -> Pixels {
     wanted.min(row - CONTENT_MIN_WIDTH - GAP).clamp(SIDE_MIN, SIDE_MAX)
+}
+
+#[derive(Clone, Debug)]
+enum ResizeDrag {
+    /// Above the bottom panel: panel height + pointer y.
+    Panel(Pixels),
+    /// Right of the side bar: side width - pointer x.
+    Side(Pixels),
+    /// Between two children of a split pane.
+    Pane {
+        split: SplitPath,
+        index: usize,
+        axis: Axis,
+        start: Point<Pixels>,
+        limits: DragLimits,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -66,13 +82,11 @@ enum Splitter {
     Panel,
     /// Right of the side bar.
     Side,
-    /// Left of the conversation beside a document.
-    Dock,
 }
 
-/// What the content card shows.
+/// Top-level state of the window's content area.
 #[derive(Clone, Debug, PartialEq)]
-enum Content {
+enum WindowMode {
     /// The agents aren't known yet; showing "nothing installed" would be wrong.
     Starting,
     NoAgent,
@@ -80,18 +94,12 @@ enum Content {
         /// The shipping app has something to import from.
         can_import: bool,
     },
-    /// Holds the agent's name.
-    Connecting(SharedString),
-    Chat(String),
-    /// The document in front, in the one [`CodeView`].
-    Doc(Doc),
-    /// Split mode with no open file in the middle card.
-    NoDoc,
-    NoChat,
+    /// A folder is selected and split panes (or a single card) are shown.
+    Panes,
 }
 
 /// Faint app logo shown in empty cards.
-fn empty_logo(cx: &App) -> Svg {
+pub(super) fn empty_logo(cx: &App) -> Svg {
     svg().path(shell_menu::LOGO).size(px(144.)).text_color(tokens(cx).muted).opacity(0.18)
 }
 
@@ -123,8 +131,19 @@ struct Shell {
     frame: Entity<Frame>,
     title: Entity<Title>,
     rail: Entity<Rail>,
-    strip: Entity<TabStrip>,
-    dock_strip: Entity<TabStrip>,
+    /// One cached tab strip per leaf group, plus `None` for the collapsed single-card strip.
+    strips: HashMap<Option<GroupId>, Entity<TabStrip>>,
+    /// Light per-group views over the single [`CodeView`], plus `None` for the collapsed card.
+    doc_panes: HashMap<Option<GroupId>, Entity<DocPane>>,
+    /// Focus handle and `on_focus_in` subscription per group slot.
+    group_focus: HashMap<Option<GroupId>, (FocusHandle, Subscription)>,
+    /// What each group slot currently shows, to avoid unnecessary shell redraws.
+    pane_bodies: HashMap<Option<GroupId>, PaneBody>,
+    collapsed: bool,
+    active_group: Option<GroupId>,
+    pane_groups: Vec<GroupId>,
+    /// Active drag-over drop zone highlight, if any.
+    drop_preview: Option<(GroupId, Zone)>,
     panel_head: Entity<PanelHead>,
     /// The body of the panel's 터미널 tab and that of the others.
     panel: Entity<TerminalPanel>,
@@ -137,21 +156,21 @@ struct Shell {
     git: Entity<GitPanel>,
     history: Entity<HistoryPanel>,
     side: Option<SideView>,
-    /// The conversation shown beside the document in front.
-    dock: Option<Dock>,
-    /// Around that conversation, to know whether the keys go there. Has them itself only while the
-    /// next conversation is being connected.
-    dock_focus: FocusHandle,
-    /// While a splitter is dragged: the panel's height plus the pointer's place from the top, the
-    /// side bar's width less the pointer's place from the left, or the dock's width plus that.
-    resizing: Option<(Splitter, Pixels)>,
-    /// Where the content and the panel below it were last drawn.
+    /// Active splitter drag (panel, side bar, or pane divider).
+    resizing: Option<ResizeDrag>,
+    /// Where the content column (panes + panel) was last drawn.
     column: Rc<Cell<Bounds<Pixels>>>,
-    /// Where the side bar, that column and the dock were last drawn.
+    /// Where the side bar and content column were last drawn.
     row: Rc<Cell<Bounds<Pixels>>>,
+    /// Where the panes area was last drawn.
+    panes_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// The panes area size used during the last `render`.
+    last_rendered_panes: Rc<Cell<Size<Pixels>>>,
+    /// Local body rectangles per group inside `panes_bounds`, for drop-zone hit testing.
+    group_body_rects: Rc<RefCell<HashMap<GroupId, Rect>>>,
     /// One per tab shown so far, so that going back to it is instant.
     panes: HashMap<String, Entity<ChatPane>>,
-    content: Content,
+    mode: WindowMode,
     auth: Option<(AuthPrompt, DialogId)>,
     _subscriptions: [Subscription; 10],
 }
@@ -209,8 +228,14 @@ impl Shell {
         let mut this = Self {
             title: cx.new(|cx| Title::new_with(frame.clone(), show_menu_bar, cx)),
             rail: cx.new(|cx| Rail::new(frame.clone(), cx)),
-            strip: cx.new(|cx| TabStrip::new(frame.clone(), StripKind::Main, cx)),
-            dock_strip: cx.new(|cx| TabStrip::new(frame.clone(), StripKind::Chats, cx)),
+            strips: HashMap::new(),
+            doc_panes: HashMap::new(),
+            group_focus: HashMap::new(),
+            pane_bodies: HashMap::new(),
+            collapsed: false,
+            active_group: None,
+            pane_groups: Vec::new(),
+            drop_preview: None,
             panel_head: cx.new(|cx| PanelHead::new(frame.clone(), cx)),
             panel: cx.new(|cx| TerminalPanel::new(frame.clone(), cx)),
             page: cx.new(|cx| PanelPage::new(frame.clone(), cx)),
@@ -222,121 +247,169 @@ impl Shell {
             git: cx.new(|cx| GitPanel::new(code.clone(), window, cx)),
             history: cx.new(|cx| HistoryPanel::new(history, code, cx)),
             side: frame.read(cx).side,
-            dock: None,
-            dock_focus: cx.focus_handle(),
             resizing: None,
             column: Rc::default(),
             row: Rc::default(),
+            panes_bounds: Rc::default(),
+            last_rendered_panes: Rc::default(),
+            group_body_rects: Rc::default(),
             frame,
             panes: HashMap::new(),
-            content: Content::Starting,
+            mode: WindowMode::Starting,
             auth: None,
             _subscriptions: subscriptions,
         };
+        let estimated = this.estimate_panes_size(window, cx);
+        this.frame.update(cx, |frame, cx| frame.set_pane_size(estimated, cx));
         this.refresh(window, cx);
         this
     }
 
-    fn on_code(&mut self, code: &Entity<Code>, event: &CodeEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_code(&mut self, _code: &Entity<Code>, event: &CodeEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             CodeEvent::Problem(message) => toast::push(window, Notification::error(message.clone()), cx),
             CodeEvent::RevealInTree { .. } => self.frame.update(cx, |frame, cx| frame.reveal_side(SideView::Files, cx)),
-            CodeEvent::Moved { .. } => {
-                // The same document under its new path: the focus stays where it is.
-                if let (Content::Doc(shown), Some(front)) = (&mut self.content, code.read(cx).front()) {
-                    shown.clone_from(front);
+            CodeEvent::Moved { from, to, .. } => {
+                // Keep matching docs recognized as the same open document so focus stays where it is.
+                for body in self.pane_bodies.values_mut() {
+                    if let PaneBody::Doc(doc) = body
+                        && doc.is_file()
+                        && is_within(&doc.path, from)
+                    {
+                        doc.path = format!("{to}{}", &doc.path[from.len()..]);
+                    }
+                }
+            }
+            CodeEvent::SendToChat(snippet) => {
+                let has_chat = {
+                    let frame = self.frame.read(cx);
+                    let store = frame.store.read(cx);
+                    frame.layout().is_some_and(|l| l.last_holding(Kind::Chat).is_some())
+                        || frame.tabs.shown(&store.state).is_some()
+                };
+                if has_chat {
+                    self.frame.update(cx, Frame::show_chat);
+                    crate::composer::insert_in_chat(snippet.clone(), cx);
+                } else {
+                    self.frame.update(cx, |_, cx| cx.emit(Problem("채팅을 먼저 열어 주세요.".into())));
                 }
             }
             _ => {}
         }
     }
 
-    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dock_had_focus = self.dock_has_focus(window, cx);
-        let content_chat_had_focus = matches!(&self.content, Content::Chat(key) if self.panes.get(key).is_some_and(|p| p.focus_handle(cx).contains_focused(window, cx)));
-        let chat_had_focus = dock_had_focus || content_chat_had_focus;
-        let want_chat_focus = self.frame.update(cx, |frame, _| frame.take_focus_chat());
-        let want_doc_focus = self.frame.read(cx).code.clone().update(cx, |code, _| code.take_focus());
-        let frame = self.frame.read(cx);
-        let store = frame.store.read(cx);
-        let state = &store.state;
-        let agent_name = |id: &str| state.agents.iter().find(|a| a.id == id).map_or(id, |a| &a.name).to_owned();
-        let (content, dock) = if !state.agents.is_empty() && installed_agents(&state.agents).is_empty() {
-            (Content::NoAgent, None)
-        } else if state.workspace.is_none() {
-            let content = if state.agents.is_empty() { Content::Starting } else { Content::NoFolder { can_import: store.can_import } };
-            (content, None)
-        } else if frame.is_split() {
-            let content = frame.code.read(cx).front().cloned().map_or(Content::NoDoc, Content::Doc);
-            let dock = if store.connecting.is_some() {
-                Dock::Connecting
-            } else if let Some(key) = frame.tabs.shown(state) {
-                Dock::Chat(key.to_owned())
-            } else {
-                Dock::NoChat
-            };
-            (content, Some(dock))
-        } else if let Some(doc) = frame.code.read(cx).front() {
-            (Content::Doc(doc.clone()), None)
-        } else if let Some(agent) = &store.connecting {
-            (Content::Connecting(agent_name(agent).into()), None)
-        } else {
-            let content = frame.tabs.shown(state).map_or(Content::NoChat, |key| Content::Chat(key.to_owned()));
-            (content, None)
-        };
-        let auth = state.auth_prompt.clone().map(|prompt| {
-            let agent = state.agents.iter().find(|a| a.id == prompt.agent_id).cloned();
-            let profile = state.profiles.iter().find(|p| p.id == prompt.profile_id && prompt.profile_id != DEFAULT_PROFILE);
-            let mut title = agent_name(&prompt.agent_id);
-            if let Some(profile) = profile {
-                title = format!("{title} · {}", profile.name);
-            }
-            (title, agent, prompt)
-        });
-        let store = frame.store.clone();
-        let (panel_open, panel_tab, side) = (frame.panel_open, frame.panel_tab, frame.side);
+    pub(super) fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused_before: Option<(Option<GroupId>, PaneBody)> = self
+            .pane_bodies
+            .iter()
+            .find(|&(slot, _)| self.slot_has_focus(*slot, window, cx))
+            .map(|(slot, body)| (*slot, body.clone()));
+        let want_focus = self.frame.update(cx, |frame, _| frame.take_focus_request());
 
-        // A conversation that got a new key keeps its pane, and with it the text being typed.
+        let (mode, auth, store, panel_open, panel_tab, side, folder, visible_chats, visible_docs) = {
+            let frame = self.frame.read(cx);
+            let store = frame.store.read(cx);
+            let state = &store.state;
+            let agent_name = |id: &str| state.agents.iter().find(|a| a.id == id).map_or(id, |a| &a.name).to_owned();
+            let mode = if !state.agents.is_empty() && installed_agents(&state.agents).is_empty() {
+                WindowMode::NoAgent
+            } else if state.workspace.is_none() {
+                if state.agents.is_empty() {
+                    WindowMode::Starting
+                } else {
+                    WindowMode::NoFolder { can_import: store.can_import }
+                }
+            } else {
+                WindowMode::Panes
+            };
+            let auth = state.auth_prompt.clone().map(|prompt| {
+                let agent = state.agents.iter().find(|a| a.id == prompt.agent_id).cloned();
+                let profile = state.profiles.iter().find(|p| p.id == prompt.profile_id && prompt.profile_id != DEFAULT_PROFILE);
+                let mut title = agent_name(&prompt.agent_id);
+                if let Some(profile) = profile {
+                    title = format!("{title} · {}", profile.name);
+                }
+                (title, agent, prompt)
+            });
+            (
+                mode,
+                auth,
+                frame.store.clone(),
+                frame.panel_open,
+                frame.panel_tab,
+                frame.side,
+                state.workspace.clone(),
+                frame.visible_chats(),
+                frame.visible_docs(),
+            )
+        };
+
+        // Follow conversation renames in existing panes and `pane_bodies` so typed text and focus stay.
         for old in self.panes.keys().cloned().collect::<Vec<_>>() {
             let new = store.read(cx).current_key(&old).to_owned();
-            if new != old && let Some(pane) = self.panes.remove(&old) {
-                if matches!(&self.content, Content::Chat(key) if *key == old) {
-                    // The same pane under its new key: the focus stays where it is.
-                    self.content = Content::Chat(new.clone());
-                }
-                if matches!(&self.dock, Some(Dock::Chat(key)) if *key == old) {
-                    self.dock = Some(Dock::Chat(new.clone()));
+            if new != old
+                && let Some(pane) = self.panes.remove(&old)
+            {
+                for body in self.pane_bodies.values_mut() {
+                    if matches!(body, PaneBody::Chat(k) if *k == old) {
+                        *body = PaneBody::Chat(new.clone());
+                    }
                 }
                 self.panes.insert(new, pane);
             }
         }
-        self.panes.retain(|key, _| frame.tabs.has(key));
-        match (&content, &dock) {
-            (Content::Chat(key), _) => self.prepare_pane(key, false, &store, window, cx),
-            (_, Some(Dock::Chat(key))) => self.prepare_pane(key, true, &store, window, cx),
-            _ => {}
+        {
+            let frame = self.frame.read(cx);
+            self.panes.retain(|key, _| frame.tabs.has(key));
         }
+
+        let (next_collapsed, next_active, next_groups, next_bodies) = if mode == WindowMode::Panes {
+            self.compute_pane_bodies(cx)
+        } else {
+            (false, None, Vec::new(), HashMap::new())
+        };
+
+        // Keep Store and CodeView informed about every visible conversation and document.
+        store.update(cx, |store, cx| store.set_visible(visible_chats, cx));
+        self.code.update(cx, |code, cx| code.set_visible(visible_docs, window, cx));
+
+        let slots: Vec<Option<GroupId>> = next_bodies.keys().copied().collect();
+        self.sync_group_entities(&slots, &next_groups, window, cx);
+        let docked = !next_collapsed && next_groups.len() > 1;
+        for (&slot, body) in &next_bodies {
+            match body {
+                PaneBody::Chat(key) => self.prepare_pane(key, docked, &store, window, cx),
+                PaneBody::Doc(doc) => {
+                    if let Some(folder) = &folder {
+                        self.prepare_doc_pane(slot, folder, doc, window, cx);
+                    }
+                }
+                _ => {}
+            }
+        }
+
         if let Some((key, item)) = self.frame.update(cx, |frame, _| frame.take_reveal()) {
-            let shown = match (&content, &dock) {
-                (Content::Chat(shown), _) | (_, Some(Dock::Chat(shown))) => Some(shown),
-                _ => None,
-            };
-            if let Some(pane) = self.panes.get(&key).filter(|_| shown == Some(&key)) {
+            let visible = next_bodies.values().any(|b| matches!(b, PaneBody::Chat(k) if *k == key));
+            if visible && let Some(pane) = self.panes.get(&key) {
                 pane.update(cx, |pane, cx| pane.reveal(&item, cx));
             }
         }
-        let moved = content != self.content;
-        let entered_split = self.dock.is_none() && dock.is_some();
-        let docked = dock != self.dock;
+
+        let mode_changed = mode != self.mode;
+        let layout_changed = next_collapsed != self.collapsed
+            || next_groups != self.pane_groups
+            || next_bodies != self.pane_bodies
+            || next_active != self.active_group;
+
         if (panel_open, panel_tab) != (self.panel_open, self.panel_tab) {
             if panel_open != self.panel_open {
                 self.resizing = None;
             }
-            if !moved && !want_chat_focus && !want_doc_focus {
+            if !mode_changed && !want_focus {
                 if panel_open && panel_tab == PanelTab::Terminal {
                     self.focus_panel(window, cx);
                 } else if (!panel_open && panel_tab == PanelTab::Terminal) || self.panel_has_focus(window, cx) {
-                    self.focus_main(window, cx);
+                    self.focus_active_group(window, cx);
                 }
             }
             (self.panel_open, self.panel_tab) = (panel_open, panel_tab);
@@ -345,73 +418,44 @@ impl Shell {
         if side != self.side {
             self.side = side;
             self.resizing = None;
-            if !moved && !want_chat_focus && !want_doc_focus {
+            if !mode_changed && !want_focus {
                 match side {
                     Some(view) => self.focus_side(view, window, cx),
-                    None => self.focus_main(window, cx),
+                    None => self.focus_active_group(window, cx),
                 }
             }
             cx.notify();
         }
-        if docked {
-            self.dock = dock;
-            self.resizing = None;
+        if mode_changed || layout_changed {
+            if next_groups != self.pane_groups || next_collapsed != self.collapsed {
+                self.resizing = None;
+                self.drop_preview = None;
+            }
+            self.mode = mode;
+            self.collapsed = next_collapsed;
+            self.active_group = next_active;
+            self.pane_groups = next_groups;
+            self.pane_bodies = next_bodies;
             cx.notify();
         }
-        if moved {
-            self.content = content;
-            cx.notify();
-        }
-        if want_doc_focus && matches!(self.content, Content::Doc(_)) {
-            self.focus_content(window, cx);
-        } else if want_chat_focus {
-            if self.dock.is_some() {
-                self.focus_dock(window, cx);
-            } else {
-                self.focus_content(window, cx);
-            }
-        } else if moved && (!chat_had_focus || self.dock.is_none()) {
-            if entered_split && window.focused(cx).is_some() {
-                // Toggling split mode or widening the window leaves focus where it was.
-            } else if matches!(self.content, Content::NoDoc) && self.dock.is_some() {
-                if window.focused(cx).is_none() {
-                    self.focus_dock(window, cx);
-                }
-            } else {
-                self.focus_content(window, cx);
-            }
-        } else if docked && chat_had_focus {
-            self.focus_dock(window, cx);
+
+        let focus_still_visible = focused_before.as_ref().is_some_and(|(old_slot, old_body)| match old_body {
+            PaneBody::Chat(k) => self.pane_bodies.values().any(|b| matches!(b, PaneBody::Chat(nk) if nk == k)),
+            PaneBody::Doc(d) => self.pane_bodies.values().any(|b| matches!(b, PaneBody::Doc(nd) if nd == d)),
+            other => self.pane_bodies.get(old_slot) == Some(other),
+        });
+        let focus_lost = focused_before.is_some() && !focus_still_visible;
+        let unfocused_pane = self.mode == WindowMode::Panes
+            && window.focused(cx).is_none()
+            && self.active_slot_body().is_some_and(|b| matches!(b, PaneBody::Chat(_) | PaneBody::Doc(_)));
+        if want_focus || focus_lost || unfocused_pane {
+            self.focus_active_group(window, cx);
         }
         self.show_auth(auth, store, window, cx);
     }
 
-    fn focus_main(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.content, Content::NoDoc) && self.dock.is_some() {
-            self.focus_dock(window, cx);
-        } else {
-            self.focus_content(window, cx);
-        }
-    }
-
-    fn focus_content(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Content::Doc(_) = &self.content {
-            let code = self.code.clone();
-            window.defer(cx, move |window, cx| {
-                if !window.has_active_dialog(cx) {
-                    code.update(cx, |code, cx| code.focus(window, cx));
-                }
-            });
-        } else if let Content::Chat(key) = &self.content
-            && let Some(pane) = self.panes.get(key)
-        {
-            let focus = pane.focus_handle(cx);
-            window.defer(cx, move |window, cx| {
-                if !window.has_active_dialog(cx) {
-                    focus.focus(window, cx);
-                }
-            });
-        }
+    fn shown_side(&self, wanted: Pixels) -> Pixels {
+        clamp_side(wanted, self.row.get().size.width)
     }
 
     fn focus_side(&self, view: SideView, window: &mut Window, cx: &mut Context<Self>) {
@@ -487,49 +531,52 @@ impl Shell {
     fn grab_splitter(&mut self, splitter: Splitter, event: &MouseDownEvent, cx: &mut Context<Self>) {
         cx.stop_propagation();
         let frame = self.frame.read(cx);
-        let (height, side, dock) = (frame.panel_height, frame.side_width, frame.dock_width);
+        let (height, side) = (frame.panel_height, frame.side_width);
         self.resizing = match splitter {
             _ if event.click_count == 2 => {
                 self.frame.update(cx, |frame, cx| match splitter {
                     Splitter::Panel => frame.set_panel_height(DEFAULT_HEIGHT, cx),
                     Splitter::Side => frame.set_side_width(SIDE_WIDTH, cx),
-                    Splitter::Dock => frame.set_dock_width(DOCK_WIDTH, cx),
                 });
                 None
             }
-            Splitter::Panel => Some(clamp_height(height, self.column.get().size.height) + event.position.y),
-            Splitter::Side => Some(self.shown_side(side) - event.position.x),
-            Splitter::Dock => Some(self.shown_dock(dock, cx) + event.position.x),
-        }
-        .map(|grab| (splitter, grab));
+            Splitter::Panel => Some(ResizeDrag::Panel(clamp_height(height, self.column.get().size.height) + event.position.y)),
+            Splitter::Side => Some(ResizeDrag::Side(self.shown_side(side) - event.position.x)),
+        };
         cx.notify();
     }
 
     fn drag_splitter(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
-        let Some((splitter, grab)) = self.resizing else { return };
+        let Some(drag) = self.resizing.clone() else { return };
         if event.pressed_button != Some(MouseButton::Left) {
             return self.drop_splitter(cx);
         }
         let frame = self.frame.read(cx);
-        match splitter {
-            Splitter::Panel => {
+        match drag {
+            ResizeDrag::Panel(grab) => {
                 let height = clamp_height(grab - event.position.y, self.column.get().size.height);
                 if height != frame.panel_height {
                     self.frame.update(cx, |frame, cx| frame.set_panel_height(height, cx));
                     cx.notify();
                 }
             }
-            Splitter::Side => {
+            ResizeDrag::Side(grab) => {
                 let width = self.shown_side(grab + event.position.x);
                 if width != frame.side_width {
                     self.frame.update(cx, |frame, cx| frame.set_side_width(width, cx));
                     cx.notify();
                 }
             }
-            Splitter::Dock => {
-                let width = self.shown_dock(grab - event.position.x, cx);
-                if width != frame.dock_width {
-                    self.frame.update(cx, |frame, cx| frame.set_dock_width(width, cx));
+            ResizeDrag::Pane { split, index, axis, start, limits } => {
+                let delta_px = match axis {
+                    Axis::Row => f32::from(event.position.x - start.x),
+                    Axis::Column => f32::from(event.position.y - start.y),
+                };
+                let delta_share = delta_px / limits.px_per_weight;
+                let changed = self
+                    .frame
+                    .update(cx, |frame, cx| frame.resize_pane(&split, index, limits, delta_share, cx));
+                if changed {
                     cx.notify();
                 }
             }
@@ -637,11 +684,19 @@ impl Shell {
     /// Measures the area a splitter divides and follows the splitter. Not a GPUI drag, which would
     /// redraw every view.
     fn splitter_tracker(&self, splitter: Splitter, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let (area, cursor) = match splitter {
-            Splitter::Panel => (self.column.clone(), CursorStyle::ResizeRow),
-            Splitter::Side | Splitter::Dock => (self.row.clone(), CursorStyle::ResizeColumn),
+        let (area, cursor, resizing) = match splitter {
+            Splitter::Panel => (
+                self.column.clone(),
+                CursorStyle::ResizeRow,
+                matches!(self.resizing, Some(ResizeDrag::Panel(_))),
+            ),
+            Splitter::Side => (
+                self.row.clone(),
+                CursorStyle::ResizeColumn,
+                matches!(self.resizing, Some(ResizeDrag::Side(_))),
+            ),
         };
-        let (shell, resizing) = (cx.entity(), self.resizing.is_some_and(|(dragged, _)| dragged == splitter));
+        let shell = cx.entity();
         canvas(
             move |bounds, _, _| area.set(bounds),
             move |_, _, window, _| {
@@ -668,7 +723,37 @@ impl Shell {
         .size_full()
     }
 
-    fn content(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Follows a dragged pane divider in capture phase without redrawing unrelated views.
+    fn pane_divider_tracker(&self, axis: Axis, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let cursor = match axis {
+            Axis::Row => CursorStyle::ResizeColumn,
+            Axis::Column => CursorStyle::ResizeRow,
+        };
+        let shell = cx.entity();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.set_window_cursor_style(cursor);
+                let moved = shell.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        moved.update(cx, |shell, cx| shell.drag_splitter(event, cx));
+                    }
+                });
+                window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        shell.update(cx, Shell::drop_splitter);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    fn blocked_content(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = tokens(cx).muted;
         let frame = self.frame.clone();
         let middle = || {
@@ -680,15 +765,15 @@ impl Shell {
                 .child(div().text_size(crate::theme::text(24.)).font_weight(FontWeight::SEMIBOLD).child(title))
                 .child(div().text_color(muted).child(text))
         };
-        match &self.content {
-            Content::Starting => div().into_any_element(),
-            Content::NoAgent => welcome(
+        match &self.mode {
+            WindowMode::Starting | WindowMode::Panes => div().into_any_element(),
+            WindowMode::NoAgent => welcome(
                 "에이전트를 하나 설치해 주세요",
                 "Baton은 이 컴퓨터에 설치된 코딩 에이전트와 대화해요. 아직 찾은 에이전트가 없어요.",
             )
             .child(div().text_color(muted).child("설치한 다음 Baton을 다시 열어 주세요."))
             .into_any_element(),
-            &Content::NoFolder { can_import } => welcome(
+            &WindowMode::NoFolder { can_import } => welcome(
                 "작업할 폴더를 열어 주세요",
                 "에이전트는 선택한 워크스페이스 안에서 파일을 읽고 수정해요.",
             )
@@ -713,19 +798,6 @@ impl Shell {
                 )
             })
             .into_any_element(),
-            Content::Connecting(agent) => middle()
-                .gap(px(12.))
-                .text_color(muted)
-                .child(Spinner::new().large())
-                .child(format!("{agent}에 연결하고 있어요…"))
-                .into_any_element(),
-            Content::Chat(key) => match self.panes.get(key) {
-                Some(pane) => pane.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
-                None => div().into_any_element(),
-            },
-            Content::Doc(_) => self.code.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
-            Content::NoDoc => middle().debug_selector(|| "no-doc".into()).child(empty_logo(cx)).into_any_element(),
-            Content::NoChat => no_chat_view(frame, cx),
         }
     }
 }
@@ -834,7 +906,7 @@ impl AuthActions {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = tokens(cx);
-        let blocked = matches!(self.content, Content::Starting | Content::NoAgent | Content::NoFolder { .. });
+        let blocked = self.mode != WindowMode::Panes;
         let part = |width: Length, height: Length| {
             let mut style = StyleRefinement::default().flex_none();
             (style.size.width, style.size.height) = (Some(width), Some(height));
@@ -844,7 +916,17 @@ impl Render for Shell {
         let card = || div().flex().flex_col().border_1().border_color(t.border).rounded(px(10.)).overflow_hidden();
         let panel = !blocked && self.panel_open;
         let side = self.side.filter(|_| !blocked);
-        let dock = self.dock.is_some();
+        let pane_drag_axis = match &self.resizing {
+            Some(ResizeDrag::Pane { axis, .. }) => Some(*axis),
+            _ => None,
+        };
+        let center = if blocked {
+            card().flex_1().min_h_0().child(div().flex_1().min_h_0().child(self.blocked_content(cx))).into_any_element()
+        } else {
+            self.render_panes(window, cx)
+                .min_h(if panel { CONTENT_MIN } else { px(0.) })
+                .into_any_element()
+        };
         div()
             .flex()
             .flex_col()
@@ -875,27 +957,18 @@ impl Render for Shell {
                                     .flex()
                                     .flex_col()
                                     .flex_1()
-                                    .min_w(if side.is_some() || dock { CONTENT_MIN_WIDTH } else { px(0.) })
+                                    .min_w(if side.is_some() { CONTENT_MIN_WIDTH } else { px(0.) })
                                     .relative()
                                     .gap(GAP)
                                     .children(update::card(&self.frame, cx))
                                     .children(import_offer::card(&self.frame, cx).filter(|_| !blocked))
-                                    .child(
-                                        card()
-                                            .flex_1()
-                                            .min_h(if panel { CONTENT_MIN } else { px(0.) })
-                                            .when(!blocked, |d| {
-                                                d.child(self.strip.clone().cached(part(full, shell_strip::HEIGHT.into())))
-                                            })
-                                            .child(div().flex_1().min_h_0().child(self.content(cx))),
-                                    )
+                                    .child(center)
                                     .when(panel, |d| {
                                         d.child(self.lower_card(card(), cx)).child(self.splitter_tracker(Splitter::Panel, cx))
                                     }),
                             )
-                            .children(self.dock.as_ref().map(|dock| self.dock_card(dock, card(), cx)))
                             .when(side.is_some(), |d| d.child(self.splitter_tracker(Splitter::Side, cx)))
-                            .when(dock, |d| d.child(self.splitter_tracker(Splitter::Dock, cx))),
+                            .when_some(pane_drag_axis, |d, axis| d.child(self.pane_divider_tracker(axis, cx))),
                     ),
             )
     }
@@ -967,7 +1040,7 @@ pub fn run() {
         }
         frame.update(cx, |frame, _| frame.admin = admin);
         shell_menu::install(&frame, cx);
-        frame.read(cx).code.clone().update(cx, |code, _| code.work = work);
+        frame.update(cx, |frame, cx| frame.set_work(work, cx));
         if let Some(backend) = terminals {
             frame.read(cx).terminals.clone().update(cx, |terminals, cx| terminals.connect(backend, cx));
             let updater = Rc::new(Updater::new(env!("CARGO_PKG_VERSION"), edition::UPDATES));
@@ -1005,7 +1078,7 @@ mod tests {
     use super::*;
     use crate::{
         chat_pane::OpenDiff,
-        code::tests::TempFolder,
+        code::{Doc, tests::TempFolder},
         shell_demo::{chunk, sample},
         shell_frame::Frame,
         shell_saved::Saved,
@@ -1015,6 +1088,19 @@ mod tests {
     use baton_bridge::TermEvent;
     use baton_model::{Action, AppState, AuthMethod};
     use std::{collections::BTreeMap, prelude::v1::test};
+
+    /// What the active card shows in single-card / window-blocked tests.
+    #[derive(Clone, Debug, PartialEq)]
+    pub(super) enum Content {
+        Starting,
+        NoAgent,
+        NoFolder { can_import: bool },
+        Connecting(SharedString),
+        Chat(String),
+        Doc(Doc),
+        NoDoc,
+        NoChat,
+    }
 
     pub(super) struct Opened {
         pub(super) store: Entity<Store>,
@@ -1046,6 +1132,7 @@ mod tests {
             shell = Some(view.clone());
             Root::new(view, window, cx)
         });
+        cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         (Opened { store, frame, shell: shell.unwrap() }, cx)
     }
@@ -1074,14 +1161,21 @@ mod tests {
             })
         }
 
-        pub(super) fn renders(&self, cx: &mut VisualTestContext) -> [usize; 4] {
+        pub(super) fn strip(&self, cx: &mut VisualTestContext) -> Entity<TabStrip> {
+            self.shell.read_with(cx, |shell, _| {
+                let slot = shell.active_slot();
+                shell.strips.get(&slot).or_else(|| shell.strips.values().next()).unwrap().clone()
+            })
+        }
+
+        pub(super) fn strip_of(&self, gid: GroupId, cx: &mut VisualTestContext) -> Entity<TabStrip> {
+            self.shell.read_with(cx, |shell, _| shell.strips[&Some(gid)].clone())
+        }
+
+        pub(super) fn renders(&self, cx: &mut VisualTestContext) -> [usize; 3] {
+            let strip = self.strip(cx);
             self.shell.read_with(cx, |shell, cx| {
-                [
-                    shell.title.read(cx).renders,
-                    shell.rail.read(cx).renders,
-                    shell.strip.read(cx).renders,
-                    shell.dock_strip.read(cx).renders,
-                ]
+                [shell.title.read(cx).renders, shell.rail.read(cx).renders, strip.read(cx).renders]
             })
         }
 
@@ -1116,16 +1210,16 @@ mod tests {
         app.activate("claude:4", cx);
         assert_eq!(app.tabs(cx), ["codex:2", "claude:4"]);
         app.shell.read_with(cx, |shell, _| {
-            assert_eq!(shell.content, Content::Chat("claude:4".into()));
             assert_eq!(shell.panes.len(), 2, "both tabs keep their pane");
         });
+        assert_eq!(app.content(cx), Content::Chat("claude:4".into()));
 
         app.click("tab-codex:2", MouseButton::Middle, cx);
         assert_eq!(app.tabs(cx), ["claude:4"]);
         app.click("close-tab-claude:4", MouseButton::Left, cx);
         assert!(app.tabs(cx).is_empty());
+        assert_eq!(app.content(cx), Content::NoChat);
         app.shell.read_with(cx, |shell, _| {
-            assert_eq!(shell.content, Content::NoChat);
             assert!(shell.panes.is_empty());
         });
         assert!(app.store.read_with(cx, |store, _| store.state.session("claude:4").is_some()));
@@ -1142,7 +1236,18 @@ mod tests {
         }
 
         pub(super) fn content(&self, cx: &mut VisualTestContext) -> Content {
-            self.shell.read_with(cx, |shell, _| shell.content.clone())
+            self.shell.read_with(cx, |shell, _| match &shell.mode {
+                WindowMode::Starting => Content::Starting,
+                WindowMode::NoAgent => Content::NoAgent,
+                WindowMode::NoFolder { can_import } => Content::NoFolder { can_import: *can_import },
+                WindowMode::Panes => match shell.active_slot_body() {
+                    Some(PaneBody::Chat(key)) => Content::Chat(key.clone()),
+                    Some(PaneBody::Doc(doc)) => Content::Doc(doc.clone()),
+                    Some(PaneBody::Connecting { agent, .. }) => Content::Connecting(agent.clone()),
+                    Some(PaneBody::NoDoc) => Content::NoDoc,
+                    Some(PaneBody::NoChat) | None => Content::NoChat,
+                },
+            })
         }
     }
 
@@ -1179,7 +1284,7 @@ mod tests {
         cx.run_until_parked();
         let search = cx.update(|window, cx| window.focused(cx)).unwrap();
         app.open_file("a.rs", cx);
-        app.shell.update_in(cx, |shell, window, cx| shell.focus_content(window, cx));
+        app.shell.update_in(cx, |shell, window, cx| shell.focus_active_group(window, cx));
         cx.run_until_parked();
         assert_ne!(cx.update(|window, cx| window.focused(cx)), Some(search.clone()));
         cx.simulate_keystrokes(&keys);
@@ -1197,7 +1302,7 @@ mod tests {
         app.open_file("a.rs", cx);
         app.open_file("b.rs", cx);
         assert_eq!(app.content(cx), Content::Doc(Doc::file("b.rs")));
-        let strip = app.shell.read_with(cx, |shell, _| shell.strip.clone());
+        let strip = app.strip(cx);
         assert_eq!(strip.read_with(cx, |strip, _| strip.active()), ["doc-b.rs"]);
 
         app.click("tab-codex:2", MouseButton::Left, cx);
@@ -1329,7 +1434,7 @@ mod tests {
     #[gpui::test]
     fn the_card_says_what_is_missing(cx: &mut TestAppContext) {
         let (app, cx) = open(AppState::new(), cx);
-        let content = |cx: &mut VisualTestContext| app.shell.read_with(cx, |shell, _| shell.content.clone());
+        let content = |cx: &mut VisualTestContext| app.content(cx);
         assert_eq!(content(cx), Content::Starting);
         app.apply(Action::Agents { agents: vec![shell_demo::agent("claude", "Claude Code", false)] }, cx);
         assert_eq!(content(cx), Content::NoAgent);
@@ -1367,7 +1472,7 @@ mod tests {
         let done = baton_bridge::Imported { folders, changed_keys: vec![key.clone()], ..Default::default() };
         api.imports.borrow()[0].2.give(Ok(done));
         cx.run_until_parked();
-        assert_eq!(app.shell.read_with(cx, |shell, _| shell.content.clone()), Content::Chat(key));
+        assert_eq!(app.content(cx), Content::Chat(key));
         assert!(cx.debug_bounds("import-done").is_some());
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
@@ -2155,9 +2260,8 @@ mod tests {
         let (app, cx) = open(sample_in(&folder), cx);
         cx.simulate_resize(size(px(1400.), px(800.)));
         cx.run_until_parked();
-        let strip = app.shell.read_with(cx, |shell, _| shell.strip.clone());
-        let ids = |cx: &mut VisualTestContext| strip.read_with(cx, |strip, _| strip.ids());
-        let active = |cx: &mut VisualTestContext| strip.read_with(cx, |strip, _| strip.active());
+        let ids = |cx: &mut VisualTestContext| app.strip(cx).read_with(cx, |strip, _| strip.ids());
+        let active = |cx: &mut VisualTestContext| app.strip(cx).read_with(cx, |strip, _| strip.active());
         let open_all_chats = |cx: &mut VisualTestContext| {
             app.click("chat-codex:2", MouseButton::Left, cx);
             app.click("chat-antigravity:3", MouseButton::Left, cx);
@@ -2199,18 +2303,18 @@ mod tests {
         assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4", "doc-a.rs"]);
         assert_eq!(app.content(cx), Content::Doc(Doc::file("a.rs")));
         open_all_docs(cx);
-        // "오른쪽 닫기" is disabled on diff-c.rs, so up up hits "왼쪽 닫기".
-        tab_menu_pick(&app, "diff-c.rs", "up up enter", cx);
+        // "왼쪽 닫기" is the 3rd enabled item on diff-c.rs.
+        tab_menu_pick(&app, "diff-c.rs", "down down down enter", cx);
         assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4", "diff-c.rs"]);
-        // Single file tab: only "닫기" and "모두 닫기" are enabled, so down down hits "모두 닫기".
+        // Single file tab: only "닫기" and "모두 닫기" are enabled among close items, so down down hits "모두 닫기".
         tab_menu_pick(&app, "diff-c.rs", "down down enter", cx);
         assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4"]);
         assert_eq!(app.content(cx), Content::Chat("claude:4".into()));
 
         // Conversation tabs while files stay open beside them.
         open_all_docs(cx);
-        // "오른쪽 닫기" is disabled on tab-claude:4 even with docs to its right, so up up hits "왼쪽 닫기".
-        tab_menu_pick(&app, "tab-claude:4", "up up enter", cx);
+        // "왼쪽 닫기" is the 3rd enabled item on tab-claude:4.
+        tab_menu_pick(&app, "tab-claude:4", "down down down enter", cx);
         assert_eq!(ids(cx), ["tab-claude:4", "doc-a.rs", "doc-b.rs", "diff-c.rs"]);
         assert_eq!(app.content(cx), Content::Doc(Doc::diff("c.rs", false)));
 
@@ -2253,10 +2357,8 @@ mod tests {
         let (app, cx) = open(sample_in(&folder), cx);
         cx.simulate_resize(size(px(1400.), px(800.)));
         cx.run_until_parked();
-        let strip = app.shell.read_with(cx, |shell, _| shell.strip.clone());
-        let dock_strip = app.shell.read_with(cx, |shell, _| shell.dock_strip.clone());
-        let ids = |cx: &mut VisualTestContext| strip.read_with(cx, |strip, _| strip.ids());
-        let active = |cx: &mut VisualTestContext| strip.read_with(cx, |strip, _| strip.active());
+        let ids = |cx: &mut VisualTestContext| app.strip(cx).read_with(cx, |strip, _| strip.ids());
+        let active = |cx: &mut VisualTestContext| app.strip(cx).read_with(cx, |strip, _| strip.active());
         let drag = |from_sel: &'static str, to_sel: &'static str, cx: &mut VisualTestContext| {
             let from = cx.debug_bounds(from_sel).unwrap_or_else(|| panic!("{from_sel} is not drawn")).center();
             let to = cx.debug_bounds(to_sel).unwrap_or_else(|| panic!("{to_sel} is not drawn")).center();
@@ -2327,8 +2429,10 @@ mod tests {
         tab_menu_pick(&app, "tab-codex:2", "down down down enter", cx);
         assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "doc-a.rs", "doc-c.rs", "doc-b.rs"]);
 
-        // Split mode: dock strip also reorders chat tabs via drag.
+        // Beside mode: chat home strip also reorders chat tabs via drag.
         app.click("toggle-chat-beside", MouseButton::Left, cx);
+        let chats_home = app.frame.read_with(cx, |f, _| f.layout().unwrap().home(Kind::Chat).unwrap());
+        let dock_strip = app.strip_of(chats_home, cx);
         assert_eq!(dock_strip.read_with(cx, |s, _| s.ids()), ["tab-codex:2", "tab-antigravity:3"]);
         drag("tab-codex:2", "tab-antigravity:3", cx);
         assert_eq!(dock_strip.read_with(cx, |s, _| s.ids()), ["tab-antigravity:3", "tab-codex:2"]);
@@ -2433,8 +2537,8 @@ mod tests {
         assert_eq!(app.content(cx), Content::Chat(keys[0].clone()));
 
         api.calls.borrow_mut().clear();
-        // Close tabs 1..=3 in one step by choosing "왼쪽 닫기" on tab 4 (up up skips disabled "오른쪽 닫기").
-        tab_menu_pick(&app, "tab-claude:4", "up up enter", cx);
+        // Close tabs 1..=3 in one step by choosing "왼쪽 닫기" on tab 4.
+        tab_menu_pick(&app, "tab-claude:4", "down down down enter", cx);
         assert_eq!(app.tabs(cx), [keys[3].clone()]);
         assert_eq!(app.content(cx), Content::Chat(keys[3].clone()));
         assert_eq!(*api.calls.borrow(), ["resume 4"]);
@@ -2483,7 +2587,7 @@ mod tests {
             code.set_dirty(folder.path(), &Doc::file("c.rs"), true, cx);
         });
         app.click("doc-a.rs", MouseButton::Left, cx);
-        tab_menu_pick(&app, "doc-d.rs", "up up enter", cx);
+        tab_menu_pick(&app, "doc-d.rs", "down down down enter", cx);
         // Clean b.rs closes immediately; dirty a.rs and c.rs wait on one dialog.
         assert_eq!(paths(cx), ["a.rs", "c.rs", "d.rs"]);
         assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
@@ -2502,7 +2606,7 @@ mod tests {
         assert_eq!(paths(cx), ["a.rs", "c.rs", "d.rs"]);
 
         // Repeating and agreeing closes both dirty files in one step and shows d.rs.
-        tab_menu_pick(&app, "doc-d.rs", "up up enter", cx);
+        tab_menu_pick(&app, "doc-d.rs", "down down down enter", cx);
         assert!(app.frame.read_with(cx, |frame, _| frame.asking));
         cx.simulate_keystrokes("tab");
         crate::dialog_keys::press_enter(cx);
@@ -2519,7 +2623,8 @@ mod tests {
             code.set_dirty(folder.path(), &Doc::file("a.rs"), true, cx);
         });
         cx.run_until_parked();
-        tab_menu_pick(&app, "doc-b.rs", "up enter", cx);
+        // On doc-b.rs ("오른쪽 닫기" disabled), "모두 닫기" is 4th enabled item.
+        tab_menu_pick(&app, "doc-b.rs", "down down down down enter", cx);
         assert_eq!(paths(cx), ["a.rs"]);
         assert!(app.frame.read_with(cx, |frame, _| frame.asking));
         cx.simulate_keystrokes("escape");
@@ -2527,7 +2632,7 @@ mod tests {
         assert!(!app.frame.read_with(cx, |frame, _| frame.asking));
         assert_eq!(paths(cx), ["a.rs"]);
         app.open_file("b.rs", cx);
-        tab_menu_pick(&app, "doc-b.rs", "up enter", cx);
+        tab_menu_pick(&app, "doc-b.rs", "down down down down enter", cx);
         assert!(app.frame.read_with(cx, |frame, _| frame.asking));
         assert_eq!(paths(cx), ["a.rs"]);
         cx.simulate_keystrokes("tab");

@@ -12,6 +12,7 @@ use crate::{
     code_edit::EditCommand,
     fuzzy,
     import_dialog,
+    panes::Zone,
     prefs::Prefs,
     quick_open,
     settings::{self, SettingsTab},
@@ -101,6 +102,10 @@ fn has_file(frame: &Frame, cx: &App) -> bool {
     frame.code.read(cx).front().is_some_and(|doc| doc.is_file())
 }
 
+fn has_doc(frame: &Frame, cx: &App) -> bool {
+    frame.code.read(cx).front().is_some()
+}
+
 /// Every command, in the order of the React app; those it has only for its menu bar come last.
 fn all(frame: &Frame, cx: &App) -> Vec<Command> {
     /// A command that is one of the window's actions.
@@ -158,9 +163,19 @@ fn all(frame: &Frame, cx: &App) -> Vec<Command> {
                 state.workspace.as_deref().is_some_and(|folder| frame.tabs.has_finished_tasks(folder, state))
             }),
         on_frame("tab.chat", "탭", "대화 탭으로 이동", Frame::show_chat).words("chat tab").when(has_folder),
-        on_frame("tab.code", "탭", "코드 탭으로 이동", |frame, cx| frame.code.update(cx, |code, cx| code.focus_doc(cx)))
+        on_frame("tab.code", "탭", "코드 탭으로 이동", Frame::focus_doc)
             .words("code editor tab")
             .when(|frame, cx| !frame.code.read(cx).docs().is_empty()),
+        on_frame("tab.splitRight", "탭", "오른쪽으로 나누기", |frame, cx| {
+            frame.split_active(Zone::Right, cx);
+        })
+        .words("split right pane 오른쪽 나누기 분할")
+        .when(|frame, _| frame.can_split_active(Zone::Right)),
+        on_frame("tab.splitDown", "탭", "아래로 나누기", |frame, cx| {
+            frame.split_active(Zone::Bottom, cx);
+        })
+        .words("split down bottom pane 아래 나누기 분할")
+        .when(|frame, _| frame.can_split_active(Zone::Bottom)),
         on_frame("tab.terminal", "탭", "터미널 탭으로 이동", |frame, cx| frame.open_panel(PanelTab::Terminal, cx))
             .words("terminal shell tab")
             .when(has_folder),
@@ -192,6 +207,9 @@ fn all(frame: &Frame, cx: &App) -> Vec<Command> {
         on_frame("view.togglePanel", "보기", "하단 패널 토글", Frame::toggle_panel)
             .words("panel bottom terminal 패널")
             .keys("⌘J", "Ctrl+J")
+            .when(has_folder),
+        on_frame("view.toggleChatBeside", "보기", "대화 옆에 보기", Frame::toggle_chat_beside)
+            .words("chat beside dock split 대화 옆에 보기")
             .when(has_folder),
         on_frame("nav.back", "이동", "뒤로 이동", |frame, cx| frame.step(true, cx))
             .words("back history 뒤로")
@@ -248,6 +266,19 @@ fn all(frame: &Frame, cx: &App) -> Vec<Command> {
         in_editor("editor.copyLinesDown", "줄 아래로 복사", CodeEvent::Edit(EditCommand::CopyLinesDown))
             .words("copy duplicate line down 줄 복사 아래로")
             .keys("⇧⌥↓", "Shift+Alt+↓"),
+        in_editor("editor.nextChange", "다음 변경으로 이동", CodeEvent::NextChange)
+            .words("next change diff hunk git 다음 변경")
+            .keys("⌥F5", "Alt+F5")
+            .when(has_doc),
+        in_editor("editor.prevChange", "이전 변경으로 이동", CodeEvent::PrevChange)
+            .words("prev previous change diff hunk git 이전 변경")
+            .keys("⇧⌥F5", "Shift+Alt+F5")
+            .when(has_doc),
+        in_editor("editor.revertChange", "이 변경 되돌리기", CodeEvent::RevertChange)
+            .words("revert undo change hunk git 되돌리기"),
+        in_editor("editor.sendToChat", "선택한 코드를 채팅으로 보내기", CodeEvent::SendSelectionToChat)
+            .words("send selection chat composer code 채팅 보내기")
+            .keys("⌘L", "Ctrl+L"),
         Command::new("window.close", "화면", "창 닫기", |_, _, cx| cx.dispatch_action(&Quit))
             .words("close window quit")
             .keys("", "Alt+F4")

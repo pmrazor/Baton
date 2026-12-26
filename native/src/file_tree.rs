@@ -173,11 +173,11 @@ struct InlineEdit {
 }
 
 #[derive(Clone)]
-struct DragEntry {
-    folder: String,
-    path: String,
-    name: String,
-    dir: bool,
+pub(crate) struct DragEntry {
+    pub(crate) folder: String,
+    pub(crate) path: String,
+    pub(crate) name: String,
+    pub(crate) dir: bool,
 }
 
 struct DragGhost {
@@ -406,6 +406,11 @@ impl FileTree {
             | CodeEvent::ToggleBlame
             | CodeEvent::Edit(_)
             | CodeEvent::ToggleWrap
+            | CodeEvent::NextChange
+            | CodeEvent::PrevChange
+            | CodeEvent::RevertChange
+            | CodeEvent::SendSelectionToChat
+            | CodeEvent::SendToChat(_)
             | CodeEvent::Problem(_) => {}
         }
     }

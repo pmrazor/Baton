@@ -70,6 +70,8 @@ pub struct Store {
     events: Option<Receiver>,
     /// Conversation being reconnected to its agent.
     attaching: Option<String>,
+    /// Conversations currently visible on screen (across all split panes).
+    visible_chats: Vec<String>,
     /// A new chat asked for meanwhile: agents open one session at a time.
     next_chat: Option<NewChat>,
     /// New key by old key, for conversations that got a new agent session.
@@ -136,6 +138,7 @@ impl Store {
             api: None,
             events: None,
             attaching: None,
+            visible_chats: Vec::new(),
             next_chat: None,
             renamed: HashMap::new(),
             unsent: None,
@@ -210,6 +213,8 @@ impl Store {
                 let mut changes = this.state.apply(Action::Restore { sessions, active_key });
                 changes.merge(this.state.apply(Action::Missing { paths }));
                 this.loaded |= first;
+                // Tabs kept for chats that turned out to be gone are dropped now.
+                changes.session_list_changed |= first;
                 this.commit(changes, cx);
                 this.attach_active(cx);
             })
@@ -546,6 +551,15 @@ impl Store {
         })
     }
 
+    /// Updates the conversations currently visible on screen and reconnects any that need it.
+    pub fn set_visible(&mut self, keys: Vec<String>, cx: &mut Context<Self>) {
+        if self.visible_chats == keys {
+            return;
+        }
+        self.visible_chats = keys;
+        self.attach_active(cx);
+    }
+
     /// Makes the conversation active and reconnects it to its agent if needed.
     pub fn activate(&mut self, key: String, cx: &mut Context<Self>) {
         let key = self.current_key(&key).to_owned();
@@ -556,8 +570,23 @@ impl Store {
         self.attach_active(cx);
     }
 
+    fn needs_attach(&self, key: &str) -> bool {
+        let Some(s) = self.state.session(key) else { return false };
+        !s.attached && !s.draft && s.attach_error.is_none() && !Self::is_read_only(s)
+    }
+
     fn attach_active(&mut self, cx: &mut Context<Self>) {
-        if let Some(key) = self.state.active_key.clone() {
+        if let Some(key) = self.state.active_key.clone()
+            && self.needs_attach(&key)
+        {
+            return self.attach(&key, cx);
+        }
+        let next = self
+            .visible_chats
+            .iter()
+            .map(|k| self.current_key(k).to_owned())
+            .find(|k| self.needs_attach(k));
+        if let Some(key) = next {
             self.attach(&key, cx);
         }
     }

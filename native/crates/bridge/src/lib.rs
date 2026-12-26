@@ -25,12 +25,14 @@ pub mod admin;
 mod team;
 mod terminals;
 mod updater;
+mod watch;
 mod work;
 
 pub use admin::Admin;
 pub use admin::agents::{AdapterCheck, AgentCliInfo, MigrateCandidate, MigrateOrphan, MigrateScan, MigrateSummary};
 pub use terminals::{LoginRequest, TermEvent, TerminalBackend};
 pub use updater::{Channel, Download, Downloading, InstallKind, Release, Updater};
+pub use watch::{FolderWatch, WatchReceiver, WatchTrigger};
 pub use work::Work;
 
 pub use baton_core::edit_history::{EditEntry, EditKind, LoadedHistory};
@@ -42,7 +44,10 @@ pub use baton_core::guide::GuideStatus;
 pub use baton_core::import::{FolderPreview, Imported, Preview, Source};
 pub use baton_core::orchestra::InboxItem;
 pub use baton_core::profiles::Profile;
-pub use baton_core::search::{FileMatches, LineMatch, SearchOptions, SearchResult};
+pub use baton_core::search::{
+    FileMatches, LineMatch, ReplacePreviewCount, ReplaceRequest, ReplaceResult, ReplacedFile, SearchMatcher,
+    SearchOptions, SearchResult, SingleMatchTarget, UndoEntry, UndoResult,
+};
 pub use baton_core::teams::Team;
 pub use baton_core::worktree::{ApplyOutcome, UnmergedPatch};
 pub use baton_core::hub::{AgentInfo, HubError, InstallInfo, Launch};

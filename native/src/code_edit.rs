@@ -1,7 +1,10 @@
 //! Pure text editing commands for the code editor: toggle line comment, select next occurrence,
 //! move lines up/down, and copy lines up/down. All functions assume `\n` line endings.
 
-use std::ops::{Range, RangeInclusive};
+use std::{
+    ops::{Range, RangeInclusive},
+    time::Instant,
+};
 
 /// A UTF-8 byte range and whether the caret is at its start (`reversed`), matching
 /// `EditorState::selections()` / `set_selections()`.
@@ -635,10 +638,73 @@ pub fn copy_lines(text: &str, selections: &[Selection], down: bool) -> Option<Ed
     Some(Edit { range: lines[first].start..lines[last].end, text: new_text, selections: new_selections })
 }
 
+/// 0-based half-open row ranges touched by `selections` (a non-empty selection ending at column 0
+/// of a line does not include that line).
+pub fn touched_rows(text: &str, selections: &[Selection]) -> Vec<Range<usize>> {
+    let lines = split_lines(text);
+    selections
+        .iter()
+        .map(|(range, _)| {
+            let r = selection_lines(&lines, range);
+            *r.start()..*r.end() + 1
+        })
+        .collect()
+}
+
+/// Reverts every Git-diff hunk whose gutter mark overlaps any range in `rows`, returning one atomic [`Edit`].
+/// Uses [`crate::code_text::diff_hunks`] so marks and reverts never disagree.
+pub fn revert_change(base: &str, text: &str, rows: &[Range<usize>], deadline: Instant) -> Option<Edit> {
+    if rows.is_empty() {
+        return None;
+    }
+    let hunks = crate::code_text::diff_hunks(base, text, deadline);
+    let touched: Vec<&crate::code_text::Hunk> = hunks
+        .iter()
+        .filter(|hunk| {
+            rows.iter().any(|r| !r.is_empty() && hunk.mark.rows.start < r.end && r.start < hunk.mark.rows.end)
+        })
+        .collect();
+    if touched.is_empty() {
+        return None;
+    }
+    let old_lines: Vec<&str> = base.split_inclusive('\n').collect();
+    let new_lines: Vec<&str> = text.split_inclusive('\n').collect();
+    let mut new_starts = Vec::with_capacity(new_lines.len() + 1);
+    let mut pos = 0usize;
+    for line in &new_lines {
+        new_starts.push(pos);
+        pos += line.len();
+    }
+    new_starts.push(pos);
+
+    let first_new = touched.first()?.new_rows.start;
+    let last_new = touched.last()?.new_rows.end;
+    let edit_range = new_starts[first_new]..new_starts[last_new];
+
+    let mut replacement = String::new();
+    let mut cursor_row = first_new;
+    for hunk in &touched {
+        if hunk.new_rows.start > cursor_row {
+            for line in &new_lines[cursor_row..hunk.new_rows.start] {
+                replacement.push_str(line);
+            }
+        }
+        for line in &old_lines[hunk.old_rows.clone()] {
+            replacement.push_str(line);
+        }
+        cursor_row = hunk.new_rows.end;
+    }
+
+    let new_total_len = text.len() - edit_range.len() + replacement.len();
+    let caret = edit_range.start.min(new_total_len);
+    Some(Edit { range: edit_range, text: replacement, selections: vec![(caret..caret, false)] })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::code_text::language;
+    use crate::code_text::{from_disk, language, to_disk};
+    use std::time::Duration;
 
     fn apply(text: &str, edit: &Edit) -> String {
         let mut out = String::with_capacity(text.len() - edit.range.len() + edit.text.len());
@@ -913,5 +979,57 @@ mod tests {
         let down = copy_lines(multi, &[(4..5, false), (0..1, false)], true).unwrap();
         assert_eq!(apply(multi, &down), "a\na\nb\nc\nc");
         assert_eq!(down.selections, vec![(8..9, false), (2..3, false)]);
+    }
+
+    #[test]
+    fn revert_change_handles_added_modified_deleted_boundaries_and_crlf() {
+        let deadline = || Instant::now() + Duration::from_secs(5);
+        let run = |base: &str, text: &str, rows: Range<usize>| {
+            revert_change(base, text, std::slice::from_ref(&rows), deadline()).map(|edit| apply(text, &edit))
+        };
+
+        // Unchanged line returns None.
+        assert_eq!(run("a\nb\nc\n", "a\nB\nc\n", 0..1), None);
+        assert_eq!(run("a\nb\n", "a\nb\n", 0..1), None);
+
+        // Modified block.
+        assert_eq!(run("a\nb\nc\n", "a\nB1\nB2\nc\n", 2..3).as_deref(), Some("a\nb\nc\n"));
+
+        // Added block at start, middle, end.
+        assert_eq!(run("a\nb\n", "x\ny\na\nb\n", 0..1).as_deref(), Some("a\nb\n"));
+        assert_eq!(run("a\nb\n", "a\nx\nb\n", 1..2).as_deref(), Some("a\nb\n"));
+        assert_eq!(run("a\nb\n", "a\nb\nx\ny\n", 3..4).as_deref(), Some("a\nb\n"));
+
+        // Deleted block at start, middle, end, and entire file deleted.
+        assert_eq!(run("x\na\nb\n", "a\nb\n", 0..1).as_deref(), Some("x\na\nb\n"));
+        assert_eq!(run("a\nx\nb\n", "a\nb\n", 1..2).as_deref(), Some("a\nx\nb\n"));
+        assert_eq!(run("a\nb\nx\n", "a\nb\n", 1..2).as_deref(), Some("a\nb\nx\n"));
+        assert_eq!(run("a\nb\n", "", 0..1).as_deref(), Some("a\nb\n"));
+        assert_eq!(run("", "a\nb\n", 0..1).as_deref(), Some(""));
+
+        // Missing final newline on either side.
+        assert_eq!(run("a\nb", "a\nb\n", 1..2).as_deref(), Some("a\nb"));
+        assert_eq!(run("a\nb\n", "a\nb", 1..2).as_deref(), Some("a\nb\n"));
+        assert_eq!(run("a", "a\nb", 1..2).as_deref(), Some("a"));
+        assert_eq!(run("a\nb", "a", 0..1).as_deref(), Some("a\nb"));
+
+        // Selection spanning multiple hunks reverts all touched hunks and keeps unchanged lines between them.
+        assert_eq!(
+            run("1\n2\n3\n4\n5\n", "1\nTWO\n3\nFOUR\n5\n", 1..4).as_deref(),
+            Some("1\n2\n3\n4\n5\n")
+        );
+        // Partial selection touches only the first hunk, leaving the second intact.
+        assert_eq!(
+            run("1\n2\n3\n4\n5\n", "1\nTWO\n3\nFOUR\n5\n", 1..3).as_deref(),
+            Some("1\n2\n3\nFOUR\n5\n")
+        );
+
+        // CRLF files: buffers hold `\n`, revert restores `\n`, saving converts back to `\r\n`.
+        let (base, crlf) = from_disk("one\r\ntwo\r\nthree\r\n".into());
+        assert!(crlf);
+        let edited = "one\nTWO\nthree\n";
+        let reverted = run(&base, edited, 1..2).unwrap();
+        assert_eq!(reverted, "one\ntwo\nthree\n");
+        assert_eq!(to_disk(&reverted, crlf), "one\r\ntwo\r\nthree\r\n");
     }
 }

@@ -109,7 +109,7 @@ impl Title {
             forward: frame.tabs.can_step(false, state),
             panel: state.workspace.as_ref().map(|_| frame.panel_open),
             side: frame.side.is_some(),
-            chat: frame.chat_beside,
+            chat: frame.is_beside(),
         };
         if shown != self.shown {
             self.shown = shown;

@@ -170,8 +170,17 @@ pub struct Mark {
     pub kind: MarkKind,
 }
 
-/// What changed from `original` to `text`, from top to bottom. Gives a coarser answer at the deadline.
-pub fn marks(original: &str, text: &str, deadline: Instant) -> Vec<Mark> {
+/// One changed block between `original` and `text`, in both line spaces (`split_inclusive('\n')`).
+/// [`marks`] and change-revert both derive from this so gutter marks and edits never disagree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hunk {
+    pub mark: Mark,
+    pub old_rows: Range<usize>,
+    pub new_rows: Range<usize>,
+}
+
+/// All changed blocks from `original` to `text`, from top to bottom. Gives a coarser answer at the deadline.
+pub fn diff_hunks(original: &str, text: &str, deadline: Instant) -> Vec<Hunk> {
     let [old, new] = [original, text].map(|text| text.split_inclusive('\n').collect::<Vec<_>>());
     let last = new.len().saturating_sub(1);
     capture_diff_slices_deadline(Algorithm::Myers, &old, &new, Some(deadline))
@@ -186,9 +195,121 @@ pub fn marks(original: &str, text: &str, deadline: Instant) -> Vec<Mark> {
                     (MarkKind::Deleted, row..row + 1)
                 }
             };
-            Some(Mark { rows, kind })
+            Some(Hunk {
+                mark: Mark { rows, kind },
+                old_rows: op.old_range(),
+                new_rows: op.new_range(),
+            })
         })
         .collect()
+}
+
+/// What changed from `original` to `text`, from top to bottom. Gives a coarser answer at the deadline.
+#[cfg(test)]
+pub fn marks(original: &str, text: &str, deadline: Instant) -> Vec<Mark> {
+    diff_hunks(original, text, deadline).into_iter().map(|hunk| hunk.mark).collect()
+}
+
+/// The index in `marks` to jump to from 0-based `row`, wrapping around at either end.
+pub fn next_mark(marks: &[Mark], row: usize, forward: bool) -> Option<usize> {
+    if marks.is_empty() {
+        return None;
+    }
+    if forward {
+        Some(marks.iter().position(|mark| mark.rows.start > row).unwrap_or(0))
+    } else {
+        Some(marks.iter().rposition(|mark| mark.rows.end <= row).unwrap_or(marks.len() - 1))
+    }
+}
+
+/// Old lines of a hunk from `original` (without a trailing newline), for preview popovers.
+pub fn hunk_old_text(original: &str, hunk: &Hunk) -> String {
+    if hunk.old_rows.is_empty() {
+        return String::new();
+    }
+    let old: Vec<&str> = original.split_inclusive('\n').collect();
+    let end = hunk.old_rows.end.min(old.len());
+    let start = hunk.old_rows.start.min(end);
+    let joined: String = old[start..end].concat();
+    joined.strip_suffix('\n').unwrap_or(&joined).strip_suffix('\r').unwrap_or(joined.strip_suffix('\n').unwrap_or(&joined)).to_owned()
+}
+
+/// Maximum number of lines sent with full code; selections longer than this send only the reference line.
+pub const MAX_CHAT_SNIPPET_LINES: usize = 300;
+
+/// Formats a selection (or the cursor's current line when empty) as a Markdown reference block for chat.
+pub fn format_chat_snippet(path: &str, text: &str, selection: Range<usize>) -> String {
+    let start_off = selection.start.min(text.len());
+    let end_off = selection.end.min(text.len()).max(start_off);
+    let mut line_starts = vec![0usize];
+    for (at, _) in text.match_indices('\n') {
+        line_starts.push(at + 1);
+    }
+    let row_of = |offset: usize| line_starts.partition_point(|&start| start <= offset).saturating_sub(1);
+    let line_end = |row: usize| {
+        let raw_end = line_starts.get(row + 1).map_or(text.len(), |&next| next - 1);
+        text[line_starts[row]..raw_end].strip_suffix('\r').map_or(raw_end, |s| line_starts[row] + s.len())
+    };
+
+    let (start_row, end_row, code) = if start_off == end_off {
+        let row = row_of(start_off);
+        let code = &text[line_starts[row]..line_end(row)];
+        (row, row, code)
+    } else {
+        let start_row = row_of(start_off);
+        let mut end_row = row_of(end_off);
+        if end_row > start_row && end_off == line_starts[end_row] {
+            end_row -= 1;
+        }
+        let raw = &text[start_off..end_off];
+        let trimmed = raw.strip_suffix('\n').unwrap_or(raw);
+        let trimmed = if raw.ends_with('\n') { trimmed.strip_suffix('\r').unwrap_or(trimmed) } else { trimmed };
+        (start_row, end_row, trimmed)
+    };
+
+    let start_line = start_row + 1;
+    let end_line = end_row + 1;
+    let header = if start_line == end_line {
+        format!("`{path}` {start_line}번째 줄")
+    } else {
+        format!("`{path}` {start_line}-{end_line}번째 줄")
+    };
+    if end_line - start_line + 1 > MAX_CHAT_SNIPPET_LINES {
+        return header;
+    }
+
+    let fence_len = max_backtick_run(code).max(2) + 1;
+    let fence = "`".repeat(fence_len);
+    let lang = match language(path) {
+        "text" => "",
+        other => other,
+    };
+    format!("{header}\n{fence}{lang}\n{code}\n{fence}")
+}
+
+fn max_backtick_run(text: &str) -> usize {
+    let (mut best, mut run) = (0usize, 0usize);
+    for b in text.bytes() {
+        if b == b'`' {
+            run += 1;
+            best = best.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    best
+}
+
+/// The suffix to insert at the end of `existing` composer text so `snippet` is separated by a blank line.
+pub fn append_chat_text(existing: &str, snippet: &str) -> String {
+    let sep = if existing.is_empty() || existing.ends_with("\n\n") {
+        ""
+    } else if existing.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    format!("{sep}{snippet}")
 }
 
 /// The marks that touch `rows`.
@@ -346,5 +467,66 @@ mod tests {
         assert_eq!(blame_line(&hunks, 2, 1000 + 7300).as_deref(), Some("Kim · 2시간 전 · Fix"));
         assert_eq!(blame_line(&hunks, 3, 2000), None);
         assert_eq!(blame_line(&hunks, 9, 2000), None);
+    }
+
+    #[test]
+    fn next_mark_jumps_and_wraps_around() {
+        let m = [Mark { rows: 2..4, kind: MarkKind::Modified }, Mark { rows: 10..12, kind: MarkKind::Added }];
+        assert_eq!(next_mark(&[], 0, true), None);
+        assert_eq!(next_mark(&[], 0, false), None);
+
+        // Forward: before first, inside first, between, at last, after last (wraps).
+        assert_eq!(next_mark(&m, 0, true), Some(0));
+        assert_eq!(next_mark(&m, 2, true), Some(1));
+        assert_eq!(next_mark(&m, 3, true), Some(1));
+        assert_eq!(next_mark(&m, 5, true), Some(1));
+        assert_eq!(next_mark(&m, 10, true), Some(0));
+        assert_eq!(next_mark(&m, 20, true), Some(0));
+
+        // Backward: after last, inside last, at last, between, inside first (wraps), before first (wraps).
+        assert_eq!(next_mark(&m, 20, false), Some(1));
+        assert_eq!(next_mark(&m, 11, false), Some(0));
+        assert_eq!(next_mark(&m, 10, false), Some(0));
+        assert_eq!(next_mark(&m, 5, false), Some(0));
+        assert_eq!(next_mark(&m, 3, false), Some(1));
+        assert_eq!(next_mark(&m, 2, false), Some(1));
+        assert_eq!(next_mark(&m, 0, false), Some(1));
+    }
+
+    #[test]
+    fn chat_snippet_formats_lines_fences_languages_and_limits() {
+        let code = "fn a() {\n    let s = \"```\";\n}\n";
+        // Single line from collapsed cursor.
+        assert_eq!(
+            format_chat_snippet("src/a.rs", code, 0..0),
+            "`src/a.rs` 1번째 줄\n```rust\nfn a() {\n```"
+        );
+        // Backticks inside selection lengthen fence beyond longest run.
+        let line2_start = code.find("    let").unwrap();
+        assert_eq!(
+            format_chat_snippet("src/a.rs", code, line2_start..line2_start),
+            "`src/a.rs` 2번째 줄\n````rust\n    let s = \"```\";\n````"
+        );
+        // Multi-line selection ending at col 0 of next line excludes that line.
+        assert_eq!(
+            format_chat_snippet("src/a.rs", code, 0..code.len()),
+            "`src/a.rs` 1-3번째 줄\n````rust\nfn a() {\n    let s = \"```\";\n}\n````"
+        );
+        // Unknown language leaves fence tag empty.
+        assert_eq!(
+            format_chat_snippet("README.unknown", "hello\nworld", 0..11),
+            "`README.unknown` 1-2번째 줄\n```\nhello\nworld\n```"
+        );
+        // Exactly 300 lines includes code; 301 lines sends only the reference line.
+        let lines_300: String = (1..=300).map(|n| format!("line {n}\n")).collect();
+        assert!(format_chat_snippet("a.rs", &lines_300, 0..lines_300.len()).contains("```rust\n"));
+        let lines_301: String = (1..=301).map(|n| format!("line {n}\n")).collect();
+        assert_eq!(format_chat_snippet("a.rs", &lines_301, 0..lines_301.len()), "`a.rs` 1-301번째 줄");
+
+        // Appending preserves typed text with one blank line between.
+        assert_eq!(append_chat_text("", "SNIP"), "SNIP");
+        assert_eq!(append_chat_text("확인해 주세요", "SNIP"), "\n\nSNIP");
+        assert_eq!(append_chat_text("확인해 주세요\n", "SNIP"), "\nSNIP");
+        assert_eq!(append_chat_text("확인해 주세요\n\n", "SNIP"), "SNIP");
     }
 }

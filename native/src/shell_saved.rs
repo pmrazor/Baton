@@ -12,6 +12,7 @@ use gpui::{App, Bounds, Pixels, Size, WindowBounds, point, px, size};
 use serde_json::{Map, Value, json};
 
 use crate::{
+    panes::Layout,
     shell_frame::{DOCK_MAX, DOCK_MIN, PanelTab, SIDE_MAX, SIDE_MIN, SideView},
     terminal_panel::MIN_HEIGHT,
 };
@@ -24,6 +25,10 @@ const REACHABLE: Pixels = px(80.);
 pub struct Saved {
     pub tabs: BTreeMap<String, Vec<String>>,
     pub last_shown: BTreeMap<String, String>,
+    /// Saved open file paths per folder (diffs and commits are not saved).
+    pub docs: BTreeMap<String, Vec<String>>,
+    /// Saved non-default split-pane layouts per folder.
+    pub layouts: BTreeMap<String, Layout>,
     pub window: Option<WindowBounds>,
     pub panel_open: bool,
     pub panel_tab: PanelTab,
@@ -36,9 +41,9 @@ pub struct Saved {
     pub side_width: Option<Pixels>,
     /// The order of the side view icons in the left bar.
     pub side_order: [SideView; 4],
-    /// Whether the conversation is shown beside a document.
+    /// Default beside mode for folders without a saved layout (also read from old `shell.json`).
     pub chat_beside: bool,
-    /// `None`: the default width.
+    /// Legacy dock width from old `shell.json`; `None` uses the default.
     pub dock_width: Option<Pixels>,
 }
 
@@ -47,6 +52,8 @@ impl Default for Saved {
         Self {
             tabs: BTreeMap::new(),
             last_shown: BTreeMap::new(),
+            docs: BTreeMap::new(),
+            layouts: BTreeMap::new(),
             window: None,
             panel_open: false,
             panel_tab: PanelTab::default(),
@@ -67,7 +74,7 @@ impl Saved {
         fs::read(path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).map_or_else(Self::default, |v| Self::parse(&v))
     }
 
-    fn parse(value: &Value) -> Self {
+    pub(crate) fn parse(value: &Value) -> Self {
         let object = |key: &str| value.get(key).and_then(Value::as_object).into_iter().flatten();
         let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
         let tabs = object("tabs").filter_map(|(folder, list)| {
@@ -80,6 +87,16 @@ impl Saved {
             Some((folder.clone(), keys))
         });
         let last_shown = object("lastShown").filter_map(|(folder, key)| Some((folder.clone(), text(key)?)));
+        let docs = object("docs").filter_map(|(folder, list)| {
+            let mut paths: Vec<String> = Vec::new();
+            for path in list.as_array()?.iter().filter_map(text) {
+                if !path.starts_with('/') && !path.split('/').any(|part| part == "..") && !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+            (!paths.is_empty()).then(|| (folder.clone(), paths))
+        });
+        let layouts = object("layouts").filter_map(|(folder, raw)| Some((folder.clone(), Layout::from_json(raw)?)));
         let panel = |key: &str| value.get("panel").and_then(|panel| panel.get(key));
         let side = |key: &str| value.get("side").and_then(|side| side.get(key));
         let chat = |key: &str| value.get("chat").and_then(|chat| chat.get(key));
@@ -88,6 +105,8 @@ impl Saved {
         Self {
             tabs: tabs.collect(),
             last_shown: last_shown.collect(),
+            docs: docs.collect(),
+            layouts: layouts.collect(),
             window: value.get("window").and_then(parse_window),
             panel_open: panel("open").and_then(Value::as_bool).unwrap_or(false),
             panel_tab: panel("tab").and_then(Value::as_str).and_then(PanelTab::from_id).unwrap_or_default(),
@@ -105,6 +124,14 @@ impl Saved {
         let mut out = Map::new();
         out.insert("tabs".into(), json!(self.tabs));
         out.insert("lastShown".into(), json!(self.last_shown));
+        if !self.docs.is_empty() {
+            out.insert("docs".into(), json!(self.docs));
+        }
+        if !self.layouts.is_empty() {
+            let layouts: Map<String, Value> =
+                self.layouts.iter().map(|(folder, layout)| (folder.clone(), layout.to_json())).collect();
+            out.insert("layouts".into(), Value::Object(layouts));
+        }
         let mut panel = Map::new();
         panel.insert("open".into(), json!(self.panel_open));
         panel.insert("tab".into(), json!(self.panel_tab.id()));
@@ -238,6 +265,8 @@ mod tests {
         let saved = Saved {
             tabs: BTreeMap::from([("/a".into(), vec!["c:1".into()]), ("/b".into(), vec![])]),
             last_shown: BTreeMap::from([("/a".into(), "c:1".into())]),
+            docs: BTreeMap::from([("/a".into(), vec!["src/main.rs".into(), "README.md".into()])]),
+            layouts: BTreeMap::from([("/a".into(), Layout::beside(0.35))]),
             window: Some(WindowBounds::Maximized(Bounds { origin: point(px(-10.), px(20.)), size: size(px(900.), px(700.)) })),
             panel_open: true,
             panel_tab: PanelTab::Logs,
@@ -252,7 +281,8 @@ mod tests {
         let encoded = saved.to_json();
         assert_eq!(encoded["side"]["order"], json!(["git", "files", "history", "search"]));
         let read = Saved::parse(&encoded);
-        assert_eq!((read.tabs, read.last_shown), (saved.tabs, saved.last_shown));
+        assert_eq!((read.tabs, read.last_shown, read.docs), (saved.tabs, saved.last_shown, saved.docs));
+        assert_eq!(read.layouts, saved.layouts);
         assert_eq!(read.window, saved.window);
         assert_eq!((read.panel_open, read.panel_tab, read.panel_height), (true, PanelTab::Logs, Some(px(312.))));
         assert_eq!(
