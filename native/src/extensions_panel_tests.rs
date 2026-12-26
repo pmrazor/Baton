@@ -37,6 +37,10 @@ pub struct FakeApi {
     pub installed: RefCell<Vec<InstalledExtension>>,
     pub files: RefCell<std::collections::HashMap<(String, String), String>>,
     servers: RefCell<Vec<ServerStatus>>,
+    /// What waits for an answer, oldest first: the folder or the id with its reply.
+    pub loads: RefCell<Vec<Later<Result<String, String>>>>,
+    pub syncs: RefCell<Vec<Later<Result<bool, String>>>>,
+    pub creates: RefCell<Vec<Later<Result<String, String>>>>,
 }
 
 impl FakeApi {
@@ -47,7 +51,14 @@ impl FakeApi {
         Box::pin(reply)
     }
 
-    fn take_calls(&self) -> Vec<String> {
+    fn ask<T: Clone>(&self, call: String, waiting: &RefCell<Vec<Later<T>>>) -> Later<T> {
+        self.calls.borrow_mut().push(call);
+        let reply = Later::new();
+        waiting.borrow_mut().push(reply.clone());
+        reply
+    }
+
+    pub fn take_calls(&self) -> Vec<String> {
         std::mem::take(&mut *self.calls.borrow_mut())
     }
 }
@@ -62,6 +73,15 @@ impl ExtensionsApi for FakeApi {
     fn install(&self, url: String, id: String) -> Reply<Result<(), String>> {
         assert_eq!(url, DEFAULT_REGISTRY);
         self.change(format!("install {id}"))
+    }
+    fn load_dev(&self, folder: String) -> Reply<Result<String, String>> {
+        Box::pin(self.ask(format!("load {folder}"), &self.loads))
+    }
+    fn sync_dev(&self, id: String) -> Reply<Result<bool, String>> {
+        Box::pin(self.ask(format!("sync {id}"), &self.syncs))
+    }
+    fn create(&self, parent: String, id: String, name: String) -> Reply<Result<String, String>> {
+        Box::pin(self.ask(format!("create {parent} {id} {name}"), &self.creates))
     }
     fn uninstall(&self, id: String) -> Reply<Result<(), String>> {
         self.change(format!("uninstall {id}"))
@@ -135,17 +155,17 @@ fn registry() -> Registry {
     registry
 }
 
-struct App<'a> {
-    api: Rc<FakeApi>,
-    frame: Entity<Frame>,
+pub struct App<'a> {
+    pub api: Rc<FakeApi>,
+    pub frame: Entity<Frame>,
     /// What `ServersChanged` said, each time.
     changed: Rc<RefCell<Vec<usize>>>,
-    _folder: TempFolder,
-    cx: &'a mut VisualTestContext,
+    pub folder: TempFolder,
+    pub cx: &'a mut VisualTestContext,
 }
 
 /// The window with a folder (or without), the backend connected and nothing answered yet.
-fn open<'a>(name: &str, folder_open: bool, installed: Vec<InstalledExtension>, cx: &'a mut TestAppContext) -> App<'a> {
+pub fn open<'a>(name: &str, folder_open: bool, installed: Vec<InstalledExtension>, cx: &'a mut TestAppContext) -> App<'a> {
     cx.update(gpui_component::init);
     let folder = TempFolder::new(name, &[("main.rs", "fn main() {}\n")]);
     let mut state = sample();
@@ -174,23 +194,23 @@ fn open<'a>(name: &str, folder_open: bool, installed: Vec<InstalledExtension>, c
     cx.update(|window, _| window.activate_window());
     cx.simulate_resize(size(px(1400.), px(1600.)));
     cx.run_until_parked();
-    App { api, frame, changed, _folder: folder, cx }
+    App { api, frame, changed, folder, cx }
 }
 
 impl App<'_> {
-    fn shown(&mut self, selector: &str) -> bool {
+    pub fn shown(&mut self, selector: &str) -> bool {
         self.cx.debug_bounds(selector.to_owned().leak()).is_some()
     }
 
     #[track_caller]
-    fn click(&mut self, selector: &str) {
+    pub fn click(&mut self, selector: &str) {
         let selector: &'static str = selector.to_owned().leak();
         let place = self.cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} isn't there")).center();
         self.cx.simulate_click(place, Modifiers::default());
         self.cx.run_until_parked();
     }
 
-    fn keys(&mut self, keys: &str) {
+    pub fn keys(&mut self, keys: &str) {
         self.cx.simulate_keystrokes(keys);
         self.cx.run_until_parked();
     }
@@ -201,36 +221,36 @@ impl App<'_> {
         crate::dialog_keys::press_enter(self.cx);
     }
 
-    fn show_view(&mut self) {
+    pub fn show_view(&mut self) {
         self.frame.update(self.cx, |frame, cx| frame.go_to_side(SideView::Extensions, cx));
         self.cx.run_until_parked();
     }
 
     /// The view, with the list there.
-    fn with_list(&mut self) {
+    pub fn with_list(&mut self) {
         self.show_view();
         self.answer_list(Ok(registry()));
         self.api.take_calls();
     }
 
-    fn answer_list(&mut self, list: Result<Registry, String>) {
+    pub fn answer_list(&mut self, list: Result<Registry, String>) {
         self.api.registries.borrow().last().unwrap().give(list);
         self.cx.run_until_parked();
     }
 
     /// Answers the change that waits longest.
     #[track_caller]
-    fn finish(&mut self, result: Result<(), String>) {
+    pub fn finish(&mut self, result: Result<(), String>) {
         assert!(!self.api.changes.borrow().is_empty(), "nothing waits");
         self.api.changes.borrow_mut().remove(0).give(result);
         self.cx.run_until_parked();
     }
 
-    fn dialog(&mut self) -> bool {
+    pub fn dialog(&mut self) -> bool {
         self.cx.update(|window, cx| window.has_active_dialog(cx))
     }
 
-    fn busy(&mut self, id: &str) -> Option<Busy> {
+    pub fn busy(&mut self, id: &str) -> Option<Busy> {
         self.frame.read_with(self.cx, |frame, cx| frame.extensions.read(cx).busy(id))
     }
 
@@ -240,7 +260,7 @@ impl App<'_> {
         self.cx.run_until_parked();
     }
 
-    fn front(&mut self) -> Option<Doc> {
+    pub fn front(&mut self) -> Option<Doc> {
         self.frame.read_with(self.cx, |frame, cx| frame.code.read(cx).front().cloned())
     }
 

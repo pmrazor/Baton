@@ -8,7 +8,7 @@ use std::{
     pin::Pin,
     rc::Rc,
     task::{Context as TaskContext, Poll, Waker},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use baton_bridge::{ExtBackend, ExtEvent, ExtReceiver, Work};
@@ -18,7 +18,7 @@ use baton_ext::{
     page::{MAX_TEXT, OpenView, Page, Tone},
     protocol::{Call, Level},
 };
-use gpui::{AppContext as _, Context, Entity, EventEmitter, Subscription, Task};
+use gpui::{AppContext as _, Context, Entity, EventEmitter, SharedString, Subscription, Task};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -75,6 +75,10 @@ pub const MAX_OPENS: usize = 15;
 pub const MAX_WAITING_DIALOGS: usize = 5;
 /// Maximum log entries retained per extension.
 pub const MAX_LOGS: usize = 200;
+/// Maximum characters kept per log entry (preserving line breaks for stack traces).
+pub const MAX_LOG_CHARS: usize = 4_000;
+/// Marker text inserted into a dev extension's logs on each live reload.
+pub const RELOAD_LOG_MARKER: &str = "— 다시 불러왔어요 —";
 /// Maximum serialized byte size of tab params persisted in `shell.json`.
 pub const MAX_SAVED_PARAMS_BYTES: usize = 64 * 1024;
 const MAX_KEY_LEN: usize = 256;
@@ -136,11 +140,17 @@ pub struct ExtCommandEntry {
     pub spec: CommandSpec,
 }
 
-/// One log line emitted by an extension.
+/// One log entry emitted by an extension (or a live-reload divider).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LogEntry {
+    /// Grows with every entry of any extension, so that a page notices new ones also when the buffer is full.
+    pub seq: u64,
+    /// Local wall-clock time formatted as `"HH:MM:SS"`.
+    pub time: String,
     pub level: Level,
-    pub text: String,
+    pub text: SharedString,
+    /// True for the separator line added on each live reload.
+    pub divider: bool,
 }
 
 /// Identifies one rendered page (side views use `key = ""`).
@@ -233,6 +243,8 @@ struct ExtEntry {
     run_gen: u64,
     stops: VecDeque<Instant>,
     auto_start_blocked: bool,
+    /// The last log entry before this run.
+    start_seq: u64,
     toast_times: VecDeque<Instant>,
     open_times: VecDeque<Instant>,
     pending_commands: Vec<PendingCommand>,
@@ -291,6 +303,7 @@ pub struct ExtHost {
     visible: HashSet<PageKey>,
     /// Per-extension ring buffer of recent logs.
     logs: HashMap<String, VecDeque<LogEntry>>,
+    log_seq: u64,
     /// Currently open dialog request, if any.
     active_dialog: Option<ExtDialogRequest>,
     /// Queued dialogs waiting for the active one to close (max [`MAX_WAITING_DIALOGS`]).
@@ -320,6 +333,7 @@ impl Default for ExtHost {
             pages: HashMap::new(),
             visible: HashSet::new(),
             logs: HashMap::new(),
+            log_seq: 0,
             active_dialog: None,
             dialog_queue: VecDeque::new(),
             pending_requests: HashSet::new(),
@@ -389,14 +403,20 @@ impl ExtHost {
     pub fn sync_installed(&mut self, installed: &[InstalledExtension], loaded: bool, cx: &mut Context<Self>) {
         self.loaded = loaded;
         let mut next_errors = HashMap::new();
-        let mut next_enabled: HashMap<String, (String, ExtSig, Contributions)> = HashMap::new();
+        let mut next_enabled: HashMap<String, (String, ExtSig, Contributions, bool)> = HashMap::new();
         let mut next_order = Vec::new();
 
         for one in installed {
             let id = one.manifest.id.clone();
+            let is_dev = one.dev_folder().is_some();
             match Contributions::read(&one.manifest.contributes) {
                 Ok(None) => {}
                 Err(error) => {
+                    // Its author saved a mistake: what runs goes on, with its tabs, until the next save.
+                    if let Some(cur) = self.exts.get(&id).filter(|_| is_dev && one.enabled) {
+                        next_order.push(id.clone());
+                        next_enabled.insert(id.clone(), (cur.name.clone(), cur.sig.clone(), cur.contrib.clone(), true));
+                    }
                     next_errors.insert(id, error);
                 }
                 Ok(Some(contrib)) => {
@@ -407,7 +427,7 @@ impl ExtHost {
                             installed_at: one.installed_at,
                         };
                         next_order.push(id.clone());
-                        next_enabled.insert(id, (one.manifest.name.clone(), sig, contrib));
+                        next_enabled.insert(id, (one.manifest.name.clone(), sig, contrib, is_dev));
                     }
                 }
             }
@@ -419,7 +439,7 @@ impl ExtHost {
         for id in old_ids {
             match next_enabled.get(&id) {
                 None => removed.push(id),
-                Some((_, sig, _)) if self.exts.get(&id).is_some_and(|cur| cur.sig != *sig) => {
+                Some((_, sig, _, _)) if self.exts.get(&id).is_some_and(|cur| cur.sig != *sig) => {
                     updated.push(id);
                 }
                 Some(_) => {}
@@ -436,26 +456,47 @@ impl ExtHost {
             cx.emit(ExtHostEvent::Removed { ext: id.clone() });
         }
 
+        let mut restarts = Vec::new();
+        let mut run_gens = HashMap::new();
         for id in &updated {
-            // Its side view and tabs stay, with what they were opened with; views it no longer has go
-            // when the window hears of the change.
+            let was_active = self.exts.get(id).is_some_and(|cur| !matches!(cur.state, ExtState::Idle));
+            let is_dev = next_enabled.get(id).is_some_and(|(_, _, _, dev)| *dev);
+            // Its side view and tabs stay, keeping the previous page visible until the new one arrives
+            // so a live reload never flashes empty or shows an error state in between.
             let kept: Vec<(PageKey, PageEntry)> = self
                 .pages
                 .iter()
                 .filter(|(key, _)| key.ext == *id)
                 .map(|(key, page)| {
-                    let (params, open_title) = (page.params.clone(), page.open_title.clone());
-                    (key.clone(), PageEntry { params, open_title, stale: true, ..PageEntry::default() })
+                    (
+                        key.clone(),
+                        PageEntry {
+                            page: page.page.clone(),
+                            params: page.params.clone(),
+                            open_title: page.open_title.clone(),
+                            stale: true,
+                            ..PageEntry::default()
+                        },
+                    )
                 })
                 .collect();
             self.stop_and_drop(id, "확장이 업데이트되어 중지됐어요.", cx);
             self.pages.extend(kept);
-            self.exts.remove(id);
+            // Goes on counting, so that late answers to the old run aren't taken for the new one's.
+            if let Some(old) = self.exts.remove(id) {
+                run_gens.insert(id.clone(), old.run_gen);
+            }
+            if is_dev {
+                self.push_entry(id, Level::Info, RELOAD_LOG_MARKER.into(), true);
+                if was_active {
+                    restarts.push(id.clone());
+                }
+            }
             changed = true;
         }
 
         for id in &next_order {
-            if let Some((name, sig, contrib)) = next_enabled.remove(id) {
+            if let Some((name, sig, contrib, _)) = next_enabled.remove(id) {
                 match self.exts.get_mut(id) {
                     Some(entry) => {
                         if entry.name != name || entry.contrib != contrib {
@@ -472,9 +513,10 @@ impl ExtHost {
                                 sig,
                                 contrib,
                                 state: ExtState::Idle,
-                                run_gen: 0,
+                                run_gen: run_gens.get(id).copied().unwrap_or_default(),
                                 stops: VecDeque::new(),
                                 auto_start_blocked: false,
+                                start_seq: 0,
                                 toast_times: VecDeque::new(),
                                 open_times: VecDeque::new(),
                                 pending_commands: Vec::new(),
@@ -489,6 +531,12 @@ impl ExtHost {
 
         if changed {
             cx.emit(ExtHostEvent::ContributionsChanged);
+            // One that its author saved runs again, also if it had failed or was blocked for failing.
+            for id in restarts {
+                if self.exts.contains_key(&id) {
+                    self.start_ext(&id, cx);
+                }
+            }
             // Any already-visible page of a newly loaded extension can now lazily start.
             let visible: Vec<PageKey> = self.visible.iter().cloned().collect();
             for key in visible {
@@ -574,6 +622,17 @@ impl ExtHost {
 
     pub fn logs(&self, ext: &str) -> Vec<LogEntry> {
         self.logs.get(ext).map(|buf| buf.iter().cloned().collect()).unwrap_or_default()
+    }
+
+    /// The number of the last entry, to notice new ones.
+    pub fn last_log(&self, ext: &str) -> Option<u64> {
+        self.logs.get(ext)?.back().map(|entry| entry.seq)
+    }
+
+    pub fn clear_logs(&mut self, ext: &str, cx: &mut Context<Self>) {
+        if self.logs.remove(ext).is_some() {
+            cx.notify();
+        }
     }
 
     /// Cached state of one page for drawing.
@@ -752,6 +811,7 @@ impl ExtHost {
             return;
         }
         entry.run_gen += 1;
+        entry.start_seq = self.log_seq;
         let run_gen = entry.run_gen;
         let main = entry.contrib.code.main.clone();
         let ext_id = ext.to_owned();
@@ -772,6 +832,7 @@ impl ExtHost {
                     for pending in entry.pending_commands.drain(..) {
                         pending.done.send(Err(error.clone()));
                     }
+                    this.log_failure(&ext_id, error);
                     cx.notify();
                 }
             });
@@ -861,8 +922,12 @@ impl ExtHost {
         cx.spawn(async move |this, cx| {
             let raw = fut.await;
             let parsed = match raw {
-                Ok(value) => cx.background_spawn(async move { Page::read(value) }).await,
-                Err(err) => Err(err),
+                Ok(value) => {
+                    let read = cx.background_spawn(async move { Page::read(value) }).await;
+                    read.map_err(|error| (format!("화면의 형식이 맞지 않아요: {error}"), true))
+                }
+                // What the function threw was logged by the helper.
+                Err(error) => Err((error, false)),
             };
             let _ = this.update(cx, |this, cx| {
                 // Drop late pages from an old folder, stopped run, or invalidated page.
@@ -882,16 +947,22 @@ impl ExtHost {
                 }
                 entry.in_flight = false;
                 entry.loading = false;
+                let mut log = None;
                 match parsed {
                     Ok(page) => {
                         entry.page = Some(Rc::new(page));
                         entry.error = None;
                     }
-                    Err(err) => {
-                        entry.error = Some(err);
+                    Err((error, unlogged)) => {
+                        // Once, not for every refresh.
+                        log = (unlogged && entry.error.as_ref() != Some(&error)).then(|| error.clone());
+                        entry.error = Some(error);
                     }
                 }
                 let again = std::mem::take(&mut entry.waiting);
+                if let Some(error) = log {
+                    this.push_log(&key.ext, Level::Error, format!("{}: {error}", key.view));
+                }
                 cx.notify();
                 if again && this.visible.contains(&key) {
                     this.request_page(key, false, cx);
@@ -1116,7 +1187,7 @@ impl ExtHost {
                         page.throttle_task = None;
                     }
                 }
-                self.push_log(&ext, Level::Error, msg);
+                self.log_failure(&ext, msg);
                 self.cancel_dialogs_for(Some(&ext), "확장이 중지됐어요.", cx);
                 cx.notify();
             }
@@ -1130,12 +1201,27 @@ impl ExtHost {
         }
     }
 
+    /// A failed start is told up to three times: logged by the helper with its place, as the answer to the
+    /// start, and as the end of the extension. The first is enough.
+    fn log_failure(&mut self, ext: &str, error: String) {
+        let started = self.exts.get(ext).map_or(0, |entry| entry.start_seq);
+        let last = self.logs.get(ext).and_then(VecDeque::back).filter(|last| last.seq > started);
+        if !last.is_some_and(|last| last.level == Level::Error && last.text.contains(error.trim())) {
+            self.push_log(ext, Level::Error, error);
+        }
+    }
+
     fn push_log(&mut self, ext: &str, level: Level, text: String) {
+        self.push_entry(ext, level, cut_log(&text).into(), false);
+    }
+
+    fn push_entry(&mut self, ext: &str, level: Level, text: SharedString, divider: bool) {
+        self.log_seq += 1;
         let buf = self.logs.entry(ext.to_owned()).or_default();
         while buf.len() >= MAX_LOGS {
             buf.pop_front();
         }
-        buf.push_back(LogEntry { level, text: cut_line(&text) });
+        buf.push_back(LogEntry { seq: self.log_seq, time: now_hms(), level, text, divider });
     }
 
     fn reply_once(&mut self, id: u64, result: Result<Value, String>) {
@@ -1203,7 +1289,10 @@ impl ExtHost {
                 let now = self.now();
                 let entry = self.exts.get_mut(&ext);
                 if !entry.is_some_and(|entry| take_slot(&mut entry.toast_times, now, TOAST_WINDOW, MAX_TOASTS)) {
-                    self.reply_once(id, Err("알림을 너무 자주 보냈어요.".into()));
+                    // Left out quietly: the command that ends with it has done its work.
+                    let text = format!("알림을 너무 자주 보내서 띄우지 않았어요: {}", cut_line(&p.text));
+                    self.push_log(&ext, Level::Warn, text);
+                    self.reply_once(id, Ok(Value::Null));
                     return;
                 }
                 let tone = parse_tone(p.tone.as_deref());
@@ -1440,6 +1529,22 @@ fn cut_line(text: &str) -> String {
 
 fn cut_text(text: &str) -> String {
     text.chars().take(MAX_TEXT).collect()
+}
+
+/// Unlike the other texts it keeps its lines: a stack has to be read in full.
+fn cut_log(text: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = text.trim_end();
+    match text.char_indices().nth(MAX_LOG_CHARS) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_owned(),
+    }
+}
+
+fn now_hms() -> String {
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let dt = crate::history::local_datetime(ms);
+    format!("{:02}:{:02}:{:02}", dt.hour, dt.minute, dt.second)
 }
 
 /// Validates an extension id (`[a-z0-9-]+`, 1..=64) matching `baton_core::extensions`.

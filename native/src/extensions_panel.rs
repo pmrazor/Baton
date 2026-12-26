@@ -16,10 +16,11 @@ use gpui_kit_assets::IconName;
 
 use crate::{
     code::{Code, Doc},
+    extension_dev,
     extensions_store::{Busy, Extension, ExtensionsStore},
     settings::{self, SettingsTab},
     shell_frame::Frame,
-    shell_menu::{Trigger, icon_button},
+    shell_menu::{Trigger, icon_button, tip},
     shell_tabs::base_name,
     side_ui,
     theme::{text, tokens},
@@ -55,10 +56,15 @@ pub fn head_buttons(frame: &Entity<Frame>, cx: &App) -> Div {
     let store = frame.read(cx).extensions.clone();
     let frame = frame.clone();
     let button = |id, icon: IconName, name: &'static str| icon_button(id, icon, 14., 24., cx).rounded(px(6.)).cursor_pointer().named(name).tab_index(0);
+    let loading = frame.clone();
     div()
         .flex()
         .flex_none()
         .gap(px(2.))
+        .child(
+            button("extensions-load", IconName::Plus, "폴더에서 확장 불러오기")
+                .on_click(move |_, window, cx| extension_dev::pick_and_load(&loading, window, cx)),
+        )
         .child(
             button("extensions-refresh", IconName::RefreshCw, "새로고침")
                 .on_click(move |_, _, cx| store.update(cx, |store, cx| store.refresh(cx))),
@@ -93,6 +99,21 @@ pub fn tile(one: &Extension, side: f32, cx: &App) -> Div {
         .bg(t.surface_3)
         .text_color(color)
         .child(Icon::new(icon).size(px(side * 0.55)))
+}
+
+/// Tells an extension that its author is working on from the others.
+pub fn dev_pill(cx: &App) -> Div {
+    let t = tokens(cx);
+    div()
+        .flex_none()
+        .px(px(6.))
+        .rounded_full()
+        .bg(t.accent_soft)
+        .text_color(t.accent)
+        .text_size(text(10.5))
+        .line_height(text(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .child("개발 중")
 }
 
 /// What is being done, in the place of the buttons.
@@ -157,6 +178,9 @@ pub fn problem(store: &Entity<ExtensionsStore>, prefix: &str, id: &str, cx: &App
     Some(column.debug_selector(move || selector.clone()).child(div().w_full().child(words)).children(held))
 }
 
+/// Removes an extension that is being made; its folder stays.
+pub const UNLIST: &str = "목록에서 빼기";
+
 /// The gear of an installed extension.
 fn manage(store: &Entity<ExtensionsStore>, one: &Extension, cx: &App) -> impl IntoElement + use<> {
     let t = tokens(cx);
@@ -181,12 +205,16 @@ type Act = Box<dyn Fn(&mut ExtensionsStore, &str, &mut Window, &mut Context<Exte
 fn manage_menu(menu: PopupMenu, store: &Entity<ExtensionsStore>, id: &str, enabled: bool, cx: &App) -> PopupMenu {
     let state = store.read(cx);
     let (installable, removable) = (state.installable(id), state.removable(id));
+    let dev = state.extension(id, cx).is_some_and(|one| one.is_dev());
     let item = |label: &'static str, run: Act| {
         let (store, id) = (store.clone(), id.to_owned());
         PopupMenuItem::new(label).on_click(move |_, window, cx| store.update(cx, |store, cx| run(store, &id, window, cx)))
     };
     let toggle = if enabled { "사용 안 함" } else { "사용" };
     let mut menu = menu.min_w(px(160.)).item(item(toggle, Box::new(|store, id, _, cx| store.toggle(id, cx))));
+    if dev {
+        menu = menu.item(item("다시 불러오기", Box::new(|store, id, _, cx| store.reload_dev(id, cx))));
+    }
     if !installable.is_empty() {
         let run = move |store: &mut ExtensionsStore, id: &str, window: &mut Window, cx: &mut Context<ExtensionsStore>| {
             store.download(id, installable.clone(), window, cx)
@@ -199,7 +227,8 @@ fn manage_menu(menu: PopupMenu, store: &Entity<ExtensionsStore>, id: &str, enabl
         };
         menu = menu.item(item("언어 서버 삭제", Box::new(run)));
     }
-    menu.separator().item(item("삭제", Box::new(|store, id, _, cx| store.uninstall(id, cx))))
+    let remove = if dev { UNLIST } else { "삭제" };
+    menu.separator().item(item(remove, Box::new(|store, id, _, cx| store.uninstall(id, cx))))
 }
 
 /// The names of the files that are open in the selected folder, in their order.
@@ -295,6 +324,8 @@ impl ExtensionsView {
         };
         let line = |words: String| div().w_full().truncate().child(words);
         let version_notice = (!one.installed() || one.update.is_some()).then(|| one.baton_notice()).flatten();
+        let name = line(one.name.clone()).text_size(text(13.)).font_weight(FontWeight::MEDIUM);
+        let name = if one.is_dev() { self.dev_name(one, name, cx) } else { name };
         let words = div()
             .flex()
             .flex_col()
@@ -304,7 +335,7 @@ impl ExtensionsView {
             .child(
                 div()
                     .when(off, |d| d.opacity(0.55))
-                    .child(line(one.name.clone()).text_size(text(13.)).font_weight(FontWeight::MEDIUM))
+                    .child(name)
                     .children(one.description.clone().map(|words| line(words).text_size(text(12.)).text_color(t.text_2))),
             )
             .child(
@@ -347,6 +378,32 @@ impl ExtensionsView {
             .on_click(cx.listener(move |this, _, _, cx| this.open(&id, cx)))
             .child(tile(one, 32., cx).mt(px(2.)).when(off, |d| d.opacity(0.55)))
             .child(words)
+    }
+
+    /// The name with the marks of an extension that is being made.
+    fn dev_name(&self, one: &Extension, name: Div, cx: &App) -> Div {
+        let t = tokens(cx);
+        let pill = format!("dev-{}", one.id);
+        let problem = self.store.read(cx).dev_problem(&one.id, cx).map(|words| {
+            let selector = format!("dev-problem-{}", one.id);
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .role(Role::Image)
+                .aria_label(words.clone())
+                .flex_none()
+                .text_color(t.warn)
+                .tooltip(tip(words))
+                .child(Icon::new(IconName::TriangleAlert).size(px(13.)))
+        });
+        div()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            // Takes only as much as the name needs, so that the marks follow it.
+            .child(name.w_auto().min_w_0())
+            .child(dev_pill(cx).debug_selector(move || pill.clone()))
+            .children(problem)
     }
 
     fn head(&self, section: Section, count: usize, updates: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {

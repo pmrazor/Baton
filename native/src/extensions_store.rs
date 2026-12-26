@@ -4,13 +4,19 @@
 //!
 //! The installed extensions themselves are kept by [`crate::themes`], which needs them for the colours.
 
-use std::{cmp::Ordering, collections::HashMap, rc::Rc};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    time::Duration,
+};
 
 use baton_bridge::Admin;
 use baton_core::{
     extensions::{InstalledExtension, Registry, RegistryEntry},
     lang_servers::{self, ServerInstall, ServerSource, ServerSpec, ServerStatus},
 };
+use baton_ext::manifest::Contributions;
 use gpui::{prelude::*, *};
 use gpui_component::WindowExt as _;
 use serde_json::{Value, json};
@@ -29,11 +35,16 @@ pub const FILE_ICONS: &str = file_icons::KIND;
 pub const CODE: &str = "code";
 pub const VIEWS: &str = "views";
 pub const COMMANDS: &str = "commands";
+/// How often enabled dev extensions are checked for saved changes.
+pub const DEV_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// What the extensions need from the backend; faked in the tests.
 pub trait ExtensionsApi {
     fn registry(&self, url: String) -> Reply<Result<Registry, String>>;
     fn install(&self, url: String, id: String) -> Reply<Result<(), String>>;
+    fn load_dev(&self, folder: String) -> Reply<Result<String, String>>;
+    fn sync_dev(&self, id: String) -> Reply<Result<bool, String>>;
+    fn create(&self, parent: String, id: String, name: String) -> Reply<Result<String, String>>;
     fn uninstall(&self, id: String) -> Reply<Result<(), String>>;
     fn enable(&self, id: String, enabled: bool) -> Reply<Result<(), String>>;
     fn installed(&self) -> Reply<Result<Vec<InstalledExtension>, String>>;
@@ -49,6 +60,15 @@ impl ExtensionsApi for Admin {
     }
     fn install(&self, url: String, id: String) -> Reply<Result<(), String>> {
         Box::pin(self.install_extension(url, id))
+    }
+    fn load_dev(&self, folder: String) -> Reply<Result<String, String>> {
+        Box::pin(self.load_dev_extension(folder))
+    }
+    fn sync_dev(&self, id: String) -> Reply<Result<bool, String>> {
+        Box::pin(self.sync_dev_extension(id))
+    }
+    fn create(&self, parent: String, id: String, name: String) -> Reply<Result<String, String>> {
+        Box::pin(self.create_extension(parent, id, name))
     }
     fn uninstall(&self, id: String) -> Reply<Result<(), String>> {
         Box::pin(self.uninstall_extension(id))
@@ -86,6 +106,9 @@ pub enum Busy {
     Download,
     RemoveServer,
     Check,
+    Reload,
+    /// Taking an extension that is being made out of the list.
+    Unlist,
 }
 
 impl Busy {
@@ -97,6 +120,8 @@ impl Busy {
             Self::Uninstall | Self::RemoveServer => "삭제 중…",
             Self::Toggle => "바꾸는 중…",
             Self::Check => "확인 중…",
+            Self::Reload => "불러오는 중…",
+            Self::Unlist => "빼는 중…",
         }
     }
 }
@@ -139,11 +164,17 @@ pub struct Extension {
     pub enabled: Option<bool>,
     /// The newer version that the list has for an installed one.
     pub update: Option<String>,
+    /// Author's folder if loaded as a dev extension.
+    pub dev_folder: Option<String>,
 }
 
 impl Extension {
     pub fn installed(&self) -> bool {
         self.enabled.is_some()
+    }
+
+    pub fn is_dev(&self) -> bool {
+        self.dev_folder.is_some()
     }
 
     /// Notice when this extension (or its update) requires a newer Baton than the running app.
@@ -299,7 +330,6 @@ pub fn is_default(url: &str) -> bool {
     [DEFAULT_REGISTRY, OLD_REGISTRY].contains(&url)
 }
 
-#[derive(Default)]
 pub struct ExtensionsStore {
     /// `None` in the demo and in tests of other parts.
     api: Option<Rc<dyn ExtensionsApi>>,
@@ -316,6 +346,36 @@ pub struct ExtensionsStore {
     servers: Vec<ServerStatus>,
     busy: HashMap<String, Busy>,
     failures: HashMap<String, Failure>,
+    /// Last live-sync or reload error per dev extension, cleared on the next success.
+    dev_errors: HashMap<String, String>,
+    /// Dev extension ids with a `sync_dev` call currently in flight.
+    syncing_dev: HashSet<String>,
+    /// Whether the window is currently visible (pauses live-reload polling while minimized/hidden).
+    window_visible: bool,
+    /// Active ~1s live-reload polling task; `None` when no enabled dev extensions exist or window is hidden.
+    dev_poll: Option<Task<()>>,
+}
+
+impl Default for ExtensionsStore {
+    fn default() -> Self {
+        Self {
+            api: None,
+            catalog: None,
+            loading: false,
+            fetched: 0,
+            load_error: None,
+            read: 0,
+            answered: 0,
+            installed_error: None,
+            servers: Vec::new(),
+            busy: HashMap::new(),
+            failures: HashMap::new(),
+            dev_errors: HashMap::new(),
+            syncing_dev: HashSet::new(),
+            window_visible: true,
+            dev_poll: None,
+        }
+    }
 }
 
 impl EventEmitter<ServersChanged> for ExtensionsStore {}
@@ -360,7 +420,11 @@ impl ExtensionsStore {
                     cx.emit(ServersChanged(servers));
                 }
                 let list = themes::installed(cx).to_vec();
+                this.dev_errors.retain(|id, _| {
+                    list.iter().any(|one| one.manifest.id == *id && one.dev_folder().is_some())
+                });
                 file_icons::sync(&api, &list, cx);
+                this.update_dev_polling(cx);
                 cx.notify();
             });
             done
@@ -442,6 +506,8 @@ impl ExtensionsStore {
     fn of_installed(&self, installed: &InstalledExtension, cx: &App) -> Extension {
         let manifest = &installed.manifest;
         let listed = self.listed(&manifest.id, cx);
+        let dev_folder = installed.dev_folder().map(str::to_owned);
+        let is_dev = dev_folder.is_some();
         Extension {
             id: manifest.id.clone(),
             name: manifest.name.clone(),
@@ -456,9 +522,14 @@ impl ExtensionsStore {
             servers: manifest.contributes.contains_key(lang_servers::KIND),
             file_icons: manifest.contributes.contains_key(FILE_ICONS),
             code: manifest.contributes.contains_key(CODE),
-            baton: listed.and_then(|entry| entry.baton.clone()),
+            baton: if is_dev { None } else { listed.and_then(|entry| entry.baton.clone()) },
             enabled: Some(installed.enabled),
-            update: listed.filter(|entry| is_newer(&entry.version, &manifest.version)).map(|entry| entry.version.clone()),
+            update: if is_dev {
+                None
+            } else {
+                listed.filter(|entry| is_newer(&entry.version, &manifest.version)).map(|entry| entry.version.clone())
+            },
+            dev_folder,
         }
     }
 
@@ -480,13 +551,16 @@ impl ExtensionsStore {
             baton: entry.baton.clone(),
             enabled: None,
             update: None,
+            dev_folder: None,
         }
     }
 
-    /// The installed extensions with themes or language servers; the others are grammars for the
-    /// desktop app's editor, which this one can't use.
+    /// The installed extensions with themes, file icons, code or language servers (plus all dev extensions);
+    /// the others are grammars for the desktop app's editor, which this one can't use.
     pub fn installed(&self, cx: &App) -> Vec<Extension> {
-        let shown = themes::installed(cx).iter().filter(|one| one.manifest.contributes.keys().any(|kind| shown_kind(kind)));
+        let shown = themes::installed(cx)
+            .iter()
+            .filter(|one| one.dev_folder().is_some() || one.manifest.contributes.keys().any(|kind| shown_kind(kind)));
         shown.map(|one| self.of_installed(one, cx)).collect()
     }
 
@@ -533,6 +607,176 @@ impl ExtensionsStore {
 
     pub fn failure(&self, id: &str) -> Option<&Failure> {
         self.failures.get(id)
+    }
+
+    /// Last live-sync or reload error for a dev extension, if any.
+    pub fn dev_error(&self, id: &str) -> Option<&str> {
+        self.dev_errors.get(id).map(String::as_str)
+    }
+
+    /// The same, or else what is wrong in the manifest of the copy that is installed.
+    pub fn dev_problem(&self, id: &str, cx: &App) -> Option<String> {
+        self.dev_error(id).map(str::to_owned).or_else(|| {
+            let installed = themes::installed(cx).iter().find(|one| one.manifest.id == id && one.dev_folder().is_some())?;
+            Contributions::read(&installed.manifest.contributes).err()
+        })
+    }
+
+    /// Enabled dev extensions that should be polled for saved changes.
+    pub fn enabled_dev_ids(&self, cx: &App) -> Vec<String> {
+        themes::installed(cx)
+            .iter()
+            .filter(|one| one.enabled && one.dev_folder().is_some())
+            .map(|one| one.manifest.id.clone())
+            .collect()
+    }
+
+    /// Whether the live-reload polling loop is currently active.
+    #[cfg(test)]
+    pub fn is_polling_dev(&self) -> bool {
+        self.dev_poll.is_some()
+    }
+
+    /// Tracks window visibility so live-reload polling pauses while minimized or hidden.
+    pub fn set_window_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.window_visible == visible {
+            return;
+        }
+        self.window_visible = visible;
+        self.update_dev_polling(cx);
+        if visible {
+            for id in self.enabled_dev_ids(cx) {
+                self.sync_dev(id, cx).detach();
+            }
+        }
+    }
+
+    fn update_dev_polling(&mut self, cx: &mut Context<Self>) {
+        let should_poll = self.api.is_some() && self.window_visible && !self.enabled_dev_ids(cx).is_empty();
+        if !should_poll {
+            self.dev_poll = None;
+            return;
+        }
+        if self.dev_poll.is_some() {
+            return;
+        }
+        self.dev_poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(DEV_POLL_INTERVAL).await;
+                let ids = match this.update(cx, |this, cx| {
+                    if !this.window_visible || this.api.is_none() {
+                        this.dev_poll = None;
+                        return Vec::new();
+                    }
+                    let ids = this.enabled_dev_ids(cx);
+                    if ids.is_empty() {
+                        this.dev_poll = None;
+                    }
+                    ids
+                }) {
+                    Ok(ids) if !ids.is_empty() => ids,
+                    _ => break,
+                };
+                for id in ids {
+                    let _ = this.update(cx, |this, cx| {
+                        this.sync_dev(id, cx).detach();
+                    });
+                }
+            }
+        }));
+    }
+
+    /// Creates a starter extension folder at `<parent>/<id>` without loading it.
+    pub fn create(&mut self, parent: String, id: String, name: String, cx: &mut Context<Self>) -> Task<Result<String, String>> {
+        let Some(api) = self.api.clone() else {
+            return Task::ready(Err("확장 기능이 연결되지 않았어요.".to_owned()));
+        };
+        let fut = api.create(parent, id, name);
+        cx.spawn(async move |_, _| fut.await)
+    }
+
+    /// Loads an extension from a local folder and reloads the installed list.
+    pub fn load_dev(&mut self, folder: String, cx: &mut Context<Self>) -> Task<Result<String, String>> {
+        let Some(api) = self.api.clone() else {
+            return Task::ready(Err("확장 기능이 연결되지 않았어요.".to_owned()));
+        };
+        let fut = api.load_dev(folder);
+        cx.spawn(async move |this, cx| {
+            let id = fut.await?;
+            let reload = this.update(cx, |this, cx| {
+                this.dev_errors.remove(&id);
+                this.failures.remove(&id);
+                this.reload(cx)
+            });
+            if let Ok(reload) = reload {
+                let _ = reload.await;
+            }
+            Ok(id)
+        })
+    }
+
+    /// Syncs one dev extension from its folder if anything changed; skips if a sync is already in flight.
+    pub fn sync_dev(&mut self, id: String, cx: &mut Context<Self>) -> Task<Result<bool, String>> {
+        let Some(api) = self.api.clone() else {
+            return Task::ready(Ok(false));
+        };
+        if self.syncing_dev.contains(&id) || self.busy.contains_key(&id) {
+            return Task::ready(Ok(false));
+        }
+        self.syncing_dev.insert(id.clone());
+        let fut = api.sync_dev(id.clone());
+        cx.spawn(async move |this, cx| {
+            let res = fut.await;
+            let reload = this.update(cx, |this, cx| {
+                this.syncing_dev.remove(&id);
+                match &res {
+                    Ok(changed) => {
+                        let cleared = this.dev_errors.remove(&id).is_some();
+                        if *changed {
+                            return Some(this.reload(cx));
+                        }
+                        if cleared {
+                            cx.notify();
+                        }
+                    }
+                    // It may have been taken out of the list meanwhile.
+                    Err(err) if this.enabled_dev_ids(cx).contains(&id) => {
+                        if this.dev_errors.get(&id).map(String::as_str) != Some(err.as_str()) {
+                            this.dev_errors.insert(id.clone(), err.clone());
+                            cx.notify();
+                        }
+                    }
+                    Err(_) => {}
+                }
+                None
+            });
+            if let Ok(Some(reload)) = reload {
+                let _ = reload.await;
+            }
+            res
+        })
+    }
+
+    /// Loads a dev extension from its folder again, whether something changed or not.
+    pub fn reload_dev(&mut self, id: &str, cx: &mut Context<Self>) {
+        let installed = themes::installed(cx).iter().find(|one| one.manifest.id == id);
+        let Some(folder) = installed.and_then(InstalledExtension::dev_folder).map(str::to_owned) else { return };
+        if self.start(id, Busy::Reload, cx).is_none() {
+            return;
+        }
+        let load = self.load_dev(folder, cx);
+        let id = id.to_owned();
+        cx.spawn(async move |this, cx| {
+            let loaded = load.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy.remove(&id);
+                if let Err(error) = loaded {
+                    this.dev_errors.insert(id, error);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Marks the extension as being worked on; `None` if it is already, or without a backend.
@@ -662,8 +906,12 @@ impl ExtensionsStore {
     }
 
     /// Removes the extension, and first the language servers Baton installed for it: nothing else
-    /// could remove those afterwards.
+    /// could remove those afterwards. The folder of one that is being made stays.
     pub fn uninstall(&mut self, id: &str, cx: &mut Context<Self>) {
+        let (busy, failed) = match self.extension(id, cx).is_some_and(|one| one.is_dev()) {
+            true => (Busy::Unlist, "확장을 목록에서 빼지 못했어요"),
+            false => (Busy::Uninstall, "확장을 삭제하지 못했어요"),
+        };
         let (extension, servers) = (id.to_owned(), self.removable(id));
         let work = async move |api: Rc<dyn ExtensionsApi>| {
             for server in servers {
@@ -671,7 +919,7 @@ impl ExtensionsStore {
             }
             api.uninstall(extension).await
         };
-        self.change(id, Busy::Uninstall, "확장을 삭제하지 못했어요", work, cx);
+        self.change(id, busy, failed, work, cx);
     }
 
     /// Turns the extension on or off.

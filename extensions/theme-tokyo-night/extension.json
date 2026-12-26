@@ -1,10 +1,10 @@
 {
   "id": "theme-tokyo-night",
   "name": "Tokyo Night",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Tokyo Night color themes: Night, Storm, Moon and Day",
   "publisher": "baton",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "author": "Folke Lemaitre (tokyonight.nvim)",
   "homepage": "https://github.com/folke/tokyonight.nvim",
   "contributes": {

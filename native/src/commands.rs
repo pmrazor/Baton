@@ -11,7 +11,7 @@ use crate::{
     code::CodeEvent,
     code_edit::EditCommand,
     code_lsp::LanguageCommand,
-    fuzzy,
+    extension_dev, fuzzy,
     import_dialog,
     panes::Zone,
     prefs::Prefs,
@@ -107,6 +107,10 @@ fn has_file(frame: &Frame, cx: &App) -> bool {
 
 fn has_doc(frame: &Frame, cx: &App) -> bool {
     frame.code.read(cx).front().is_some_and(|doc| !doc.is_virtual())
+}
+
+fn has_extensions(frame: &Frame, cx: &App) -> bool {
+    frame.extensions.read(cx).connected()
 }
 
 fn can_run(frame: &Frame, cx: &App) -> bool {
@@ -222,6 +226,12 @@ fn all(frame: &Frame, cx: &App) -> Vec<Command> {
         on_frame("view.extensions", "보기", "확장 보기", |frame, cx| frame.go_to_side(SideView::Extensions, cx))
             .words("extensions plugins themes language server 확장 테마 언어 서버")
             .keys("⌘⇧X", "Ctrl+Shift+X"),
+        Command::new("extensions.create", "확장", extension_dev::CREATE, extension_dev::open_create)
+            .words("new extension create make plugin develop 확장 개발 만들기")
+            .when(has_extensions),
+        Command::new("extensions.loadFolder", "확장", extension_dev::LOAD, extension_dev::pick_and_load)
+            .words("load unpacked extension folder develop plugin 확장 개발 불러오기")
+            .when(has_extensions),
         on_frame("view.toggleSidebar", "보기", "사이드바 토글", Frame::toggle_side)
             .words("sidebar toggle 사이드바")
             .keys("⌘B", "Ctrl+B")

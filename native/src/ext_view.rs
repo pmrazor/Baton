@@ -1097,6 +1097,8 @@ mod tests {
             let asset = ShellAssets.load(&resolved.path()).expect("load should not error");
             assert!(asset.is_some(), "ShellAssets missing SVG for {name} ({})", resolved.path());
         }
+        let typed = baton_ext::template::TYPES.lines().filter_map(|line| line.strip_prefix("  | \"")?.strip_suffix('"'));
+        assert!(typed.eq(icon_names()), "the icon names in baton.d.ts must be those of ICONS, in the same order");
         assert_eq!(icon_by_name(Some("list-checks")), IconName::ListChecks);
         assert_eq!(icon_by_name(Some("no-such-icon")), IconName::Blocks);
         assert_eq!(icon_by_name(None), IconName::Blocks);

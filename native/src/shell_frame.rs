@@ -23,6 +23,7 @@ use serde_json::Value;
 use crate::{
     code::{Code, CodeEvent, Doc, DocKind, Place},
     ext_host::{ExtHost, ExtHostEvent, valid_ext_id, valid_view_id},
+    extension_dev::MAIN,
     extensions_store::ExtensionsStore,
     history::History,
     import_offer::ImportOffer,
@@ -1679,6 +1680,27 @@ impl Frame {
             });
         })
         .detach();
+    }
+
+    /// Opens the folder of an extension that was just made: its script, and in front of it the page of
+    /// the extension if it could be loaded.
+    pub fn open_new_extension(&mut self, folder: String, id: Option<&str>, cx: &mut Context<Self>) {
+        self.store.update(cx, |store, cx| store.open_workspace(folder, cx));
+        // The store's event comes only later, and the documents belong to the new folder.
+        self.sync(cx);
+        self.code.update(cx, |code, cx| code.open(Doc::file(MAIN), None, cx));
+        if let Some(id) = id {
+            self.open_extension_page(id, cx);
+        }
+    }
+
+    /// Shows the page of an extension; without a folder there is no place for it.
+    pub fn open_extension_page(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        self.code.update(cx, |code, cx| {
+            let possible = code.folder().is_some();
+            code.open(Doc::extension(id), None, cx);
+            possible
+        })
     }
 
     pub fn window_moved(&mut self, bounds: WindowBounds, cx: &mut Context<Self>) {

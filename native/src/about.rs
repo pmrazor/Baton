@@ -18,11 +18,13 @@ actions!(baton_about, [OpenAbout]);
 pub const REPO_URL: &str = "https://github.com/Baton-IDE/Baton";
 const LICENSES: &str = include_str!("../assets/licenses.json");
 const ROW_HEIGHT: Pixels = px(28.);
+const TEXT_SEPARATOR: &str = "\n\n────\n\n";
 
 #[derive(Deserialize)]
 struct Licenses {
     fonts: Vec<Notice>,
     icons: Vec<Notice>,
+    texts: Vec<SharedString>,
     packages: Vec<Package>,
 }
 
@@ -40,39 +42,67 @@ struct Package {
     version: SharedString,
     license: SharedString,
     url: SharedString,
+    texts: Vec<usize>,
+}
+
+struct Data {
+    rows: Vec<Row>,
+    texts: Vec<SharedString>,
 }
 
 struct Row {
     name: SharedString,
     version: Option<SharedString>,
     license: SharedString,
-    target: Target,
+    url: Option<SharedString>,
+    body: Body,
 }
 
-/// What clicking a row shows.
-enum Target {
-    /// The licence text, in the dialog.
-    Text(SharedString),
-    /// The package's page, in the browser.
-    Link(SharedString),
+/// Licence text(s) shown when a row is opened.
+enum Body {
+    /// A single bundled text (fonts and icons).
+    Single(SharedString),
+    /// Indexes into `Data::texts` (packages).
+    Indexed(Vec<usize>),
 }
 
 /// Fonts and icons first, then the packages.
-fn rows(json: &str) -> Result<Vec<Row>, serde_json::Error> {
-    let Licenses { fonts, icons, packages } = serde_json::from_str(json)?;
+fn load(json: &str) -> Result<Data, serde_json::Error> {
+    let Licenses { fonts, icons, texts, packages } = serde_json::from_str(json)?;
     let notices = fonts.into_iter().chain(icons).map(|notice| Row {
         name: notice.name,
         version: None,
         license: notice.license,
-        target: Target::Text(notice.text),
+        url: None,
+        body: Body::Single(notice.text),
     });
     let packages = packages.into_iter().map(|package| Row {
         name: package.name,
         version: Some(package.version),
         license: package.license,
-        target: Target::Link(package.url),
+        url: Some(package.url),
+        body: Body::Indexed(package.texts),
     });
-    Ok(notices.chain(packages).collect())
+    Ok(Data { rows: notices.chain(packages).collect(), texts })
+}
+
+fn join_texts(row: &Row, texts: &[SharedString]) -> SharedString {
+    match &row.body {
+        Body::Single(text) => text.clone(),
+        Body::Indexed(indexes) if indexes.len() == 1 => {
+            texts.get(indexes[0]).cloned().unwrap_or_default()
+        }
+        Body::Indexed(indexes) => indexes
+            .iter()
+            .filter_map(|&idx| texts.get(idx).map(SharedString::as_ref))
+            .collect::<Vec<_>>()
+            .join(TEXT_SEPARATOR)
+            .into(),
+    }
+}
+
+fn is_web_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
 }
 
 /// The rows whose name or licence contains the query, in any case.
@@ -85,10 +115,12 @@ fn matching(rows: &[Row], query: &str) -> Vec<usize> {
 /// The last tab of the settings.
 pub struct About {
     rows: Vec<Row>,
+    texts: Vec<SharedString>,
     /// The rows the search leaves.
     shown: Vec<usize>,
-    /// The row whose licence text is open.
+    /// The row whose licence text is open, and its joined text cached on open.
     reading: Option<usize>,
+    open_text: SharedString,
     search: Entity<InputState>,
     scroll: UniformListScrollHandle,
     _subscription: Subscription,
@@ -97,8 +129,8 @@ pub struct About {
 impl About {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // A broken file is caught by the tests; the dialog then has an empty list.
-        let rows = rows(LICENSES).unwrap_or_default();
-        let shown = (0..rows.len()).collect();
+        let data = load(LICENSES).unwrap_or(Data { rows: Vec::new(), texts: Vec::new() });
+        let shown = (0..data.rows.len()).collect();
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("이름이나 라이선스로 찾기"));
         let subscription = cx.subscribe(&search, |this, search, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
@@ -110,29 +142,30 @@ impl About {
         // Later: a dialog that opens takes the focus first.
         let focused = search.clone();
         window.defer(cx, move |window, cx| focused.update(cx, |search, cx| search.focus(window, cx)));
-        Self { rows, shown, reading: None, search, scroll: UniformListScrollHandle::new(), _subscription: subscription }
+        Self {
+            rows: data.rows,
+            texts: data.texts,
+            shown,
+            reading: None,
+            open_text: SharedString::default(),
+            search,
+            scroll: UniformListScrollHandle::new(),
+            _subscription: subscription,
+        }
     }
 
     fn choose(&mut self, at: usize, cx: &mut Context<Self>) {
-        match &self.rows[at].target {
-            Target::Text(_) => {
-                self.reading = Some(at);
-                cx.notify();
-            }
-            Target::Link(url) => {
-                if ["https://", "http://"].iter().any(|scheme| url.starts_with(scheme)) {
-                    cx.open_url(url);
-                }
-            }
-        }
+        self.open_text = join_texts(&self.rows[at], &self.texts);
+        self.reading = Some(at);
+        cx.notify();
     }
 
     fn row(&self, at: usize, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let (t, index) = (tokens(cx), *self.shown.get(at)?);
         let row = &self.rows[index];
-        let name_colour = match row.target {
-            Target::Text(_) => t.text,
-            Target::Link(_) => t.accent,
+        let name_colour = match row.url {
+            Some(_) => t.accent,
+            None => t.text,
         };
         Some(
             div()
@@ -172,14 +205,19 @@ impl About {
     /// One licence text with the way back to the list; as tall as the list and its search.
     fn text(&self, at: usize, height: Pixels, cx: &mut Context<Self>) -> Div {
         let (t, row) = (tokens(cx), &self.rows[at]);
-        let text = match &row.target {
-            Target::Text(text) => text.clone(),
-            Target::Link(_) => SharedString::default(),
-        };
         let back = Button::new("license-back").ghost().label("← 목록").on_click(cx.listener(|this, _, _, cx| {
             this.reading = None;
+            this.open_text = SharedString::default();
             cx.notify();
         }));
+        let link = row.url.as_ref().filter(|url| is_web_url(url)).cloned().map(|url| {
+            div().flex_none().debug_selector(|| "license-link".into()).child(
+                Button::new("license-url")
+                    .link()
+                    .label("웹사이트 열기")
+                    .on_click(move |_, _, cx| cx.open_url(&url)),
+            )
+        });
         let head = div()
             .flex()
             .items_center()
@@ -187,7 +225,8 @@ impl About {
             .h(px(32.))
             .child(back)
             .child(div().min_w_0().truncate().child(row.name.clone()))
-            .child(div().flex_none().text_color(t.muted).child(row.license.clone()));
+            .child(div().flex_1().min_w_0().truncate().text_right().text_color(t.muted).child(row.license.clone()))
+            .children(link);
         let body = div()
             .id(("license-text", at))
             .debug_selector(|| "license-text".into())
@@ -200,7 +239,7 @@ impl About {
             .bg(t.code_bg)
             .text_size(crate::theme::text(12.))
             .line_height(relative(1.5))
-            .child(text);
+            .child(self.open_text.clone());
         div().flex().flex_col().gap(px(6.)).child(head).child(body)
     }
 }
@@ -273,32 +312,43 @@ mod tests {
 
     #[test]
     fn the_bundled_licences_can_be_read() {
-        let rows = rows(LICENSES).unwrap();
-        let notices: Vec<_> = rows.iter().filter(|row| matches!(row.target, Target::Text(_))).collect();
+        let data = load(LICENSES).unwrap();
+        let notices: Vec<_> = data.rows.iter().filter(|row| matches!(row.body, Body::Single(_))).collect();
         let names: Vec<_> = notices.iter().map(|row| row.name.as_ref()).collect();
         assert_eq!(names, ["Pretendard", "JetBrains Mono", "D2Coding", "Lucide"]);
         for row in notices {
-            let Target::Text(text) = &row.target else { unreachable!() };
+            let Body::Single(text) = &row.body else { unreachable!() };
             assert!(text.contains("Copyright"), "{}", row.name);
         }
-        let packages: Vec<_> = rows.iter().filter(|row| matches!(row.target, Target::Link(_))).collect();
+        let packages: Vec<_> = data.rows.iter().filter(|row| matches!(row.body, Body::Indexed(_))).collect();
         assert!(packages.iter().any(|row| row.name == "gpui-component"));
         // Neither the app's own crates nor the Tauri app's.
         assert!(packages.iter().all(|row| !row.name.starts_with("baton") && row.name != "tauri"));
         assert!(packages.iter().all(|row| row.version.is_some() && !row.license.is_empty()));
+        // Every package must have at least one valid, non-empty text.
+        for row in &packages {
+            let Body::Indexed(indexes) = &row.body else { unreachable!() };
+            assert!(!indexes.is_empty(), "{} has no license text", row.name);
+            for &idx in indexes {
+                let text = data.texts.get(idx).unwrap_or_else(|| panic!("{} has invalid index {idx}", row.name));
+                assert!(!text.trim().is_empty(), "{} has empty text at index {idx}", row.name);
+            }
+        }
     }
 
     #[test]
     fn the_search_looks_at_names_and_licences() {
-        let json = r#"{"fonts":[{"name":"D2Coding","license":"OFL","text":"t"}],"icons":[],"packages":[
-            {"name":"serde","version":"1.0.0","license":"MIT OR Apache-2.0","url":"https://example.com"},
-            {"name":"ring","version":"0.17.0","license":"ISC","url":"https://example.com"}]}"#;
-        let rows = rows(json).unwrap();
-        assert_eq!(matching(&rows, ""), [0, 1, 2]);
-        assert_eq!(matching(&rows, " d2 "), [0]);
-        assert_eq!(matching(&rows, "apache"), [1]);
-        assert_eq!(matching(&rows, "RING"), [2]);
-        assert!(matching(&rows, "없음").is_empty());
+        let json = r#"{"fonts":[{"name":"D2Coding","license":"OFL","text":"t"}],"icons":[],"texts":["mit","apache"],"packages":[
+            {"name":"serde","version":"1.0.0","license":"MIT OR Apache-2.0","url":"https://example.com","texts":[0,1]},
+            {"name":"ring","version":"0.17.0","license":"ISC","url":"https://example.com","texts":[0]}]}"#;
+        let data = load(json).unwrap();
+        assert_eq!(matching(&data.rows, ""), [0, 1, 2]);
+        assert_eq!(matching(&data.rows, " d2 "), [0]);
+        assert_eq!(matching(&data.rows, "apache"), [1]);
+        assert_eq!(matching(&data.rows, "RING"), [2]);
+        assert!(matching(&data.rows, "없음").is_empty());
+        assert_eq!(join_texts(&data.rows[1], &data.texts).as_ref(), "mit\n\n────\n\napache");
+        assert_eq!(join_texts(&data.rows[2], &data.texts).as_ref(), "mit");
     }
 
     #[gpui::test]
@@ -315,7 +365,7 @@ mod tests {
         assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
         assert!(cx.debug_bounds("license-row-0").is_some(), "the list is drawn");
 
-        // Searching narrows the list; a font's row shows its text.
+        // Searching narrows the list; a font's row shows its text without a website link.
         cx.simulate_input("d2coding");
         cx.run_until_parked();
         assert!(cx.debug_bounds("license-row-1").is_none());
@@ -323,6 +373,22 @@ mod tests {
         cx.simulate_click(row, Modifiers::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds("license-text").is_some());
+        assert!(cx.debug_bounds("license-link").is_none());
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+
+        // A package row shows its text and offers a website link button.
+        cx.dispatch_action(OpenAbout);
+        cx.run_until_parked();
+        cx.simulate_input("serde_json");
+        cx.run_until_parked();
+        let row = cx.debug_bounds("license-row-0").expect("serde_json").center();
+        cx.simulate_click(row, Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("license-text").is_some());
+        assert!(cx.debug_bounds("license-link").is_some());
 
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();

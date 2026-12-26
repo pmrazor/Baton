@@ -192,6 +192,7 @@ pub struct LocalDateTime {
     pub date: LocalDate,
     pub hour: u32,
     pub minute: u32,
+    pub second: u32,
 }
 
 /// Converts epoch milliseconds to local calendar date and time.
@@ -204,7 +205,12 @@ pub fn local_datetime(ms: u64) -> LocalDateTime {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let date = civil_from_days(days);
-    LocalDateTime { date, hour: (rem / 3600) as u32, minute: ((rem % 3600) / 60) as u32 }
+    LocalDateTime {
+        date,
+        hour: (rem / 3600) as u32,
+        minute: ((rem % 3600) / 60) as u32,
+        second: (rem % 60) as u32,
+    }
 }
 
 #[cfg(unix)]
@@ -223,6 +229,7 @@ fn os_local_datetime(secs: i64) -> Option<LocalDateTime> {
         },
         hour: tm.tm_hour.clamp(0, 23) as u32,
         minute: tm.tm_min.clamp(0, 59) as u32,
+        second: tm.tm_sec.clamp(0, 59) as u32,
     })
 }
 
@@ -242,6 +249,7 @@ fn os_local_datetime(secs: i64) -> Option<LocalDateTime> {
         },
         hour: tm.tm_hour.clamp(0, 23) as u32,
         minute: tm.tm_min.clamp(0, 59) as u32,
+        second: tm.tm_sec.clamp(0, 59) as u32,
     })
 }
 

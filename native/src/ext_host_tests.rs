@@ -235,6 +235,32 @@ fn lazy_start_runs_only_when_view_shown_or_command_invoked(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn a_page_of_the_wrong_form_is_logged_once(cx: &mut TestAppContext) {
+    let Harness { host, api, clock, .. } = setup(Some("/ws"), vec![todo_ext(true)], cx);
+    host.update(cx, |h, cx| h.set_visible(HashSet::from([PageKey::side("todo-ext", "todos")]), cx));
+    api.resolve_last_start(Ok(()));
+    host.update(cx, |h, cx| h.on_event(ExtEvent::Started { ext: "todo-ext".into() }, cx));
+    cx.run_until_parked();
+    let wrong = json!({ "body": { "type": "list", "rows": [{ "id": "1", "title": "a", "tone": "loud" }] } });
+    api.resolve_call(0, Ok(wrong.clone()));
+    cx.run_until_parked();
+    clock.advance(Duration::from_secs(1));
+    let params = json!({ "view": "todos" });
+    let refresh = ExtEvent::Request { id: 1, ext: "todo-ext".into(), method: "views.refresh".into(), params };
+    host.update(cx, |h, cx| h.on_event(refresh, cx));
+    cx.run_until_parked();
+    api.resolve_call(1, Ok(wrong));
+    cx.run_until_parked();
+    host.read_with(cx, |host, _| {
+        let error = host.page("todo-ext", "todos", "").error.unwrap();
+        assert!(error.starts_with("화면의 형식이 맞지 않아요: ") && error.contains("loud"), "{error}");
+        let logs = host.logs("todo-ext");
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert_eq!(logs[0].text, format!("todos: {error}"));
+    });
+}
+
+#[gpui::test]
 fn refresh_throttling_dedupes_in_flight_and_defers_hidden_pages(cx: &mut TestAppContext) {
     let Harness { host, api, clock, .. } = setup(Some("/ws"), vec![todo_ext(true)], cx);
     let key = PageKey::side("todo-ext", "todos");
@@ -479,7 +505,11 @@ fn requests_are_each_answered_once_and_foreign_views_and_bad_paths_refused(cx: &
     }
     assert!(api.reply_for(10).unwrap().is_ok());
     assert!(api.reply_for(12).unwrap().is_ok());
-    assert!(api.reply_for(13).unwrap().is_err(), "4th toast in 10s must fail");
+    assert!(api.reply_for(13).unwrap().is_ok(), "a toast too many is left out without failing the command");
+    host.read_with(cx, |host, _| {
+        let logs = host.logs("todo-ext");
+        assert!(logs.last().unwrap().text.starts_with("알림을 너무 자주 보내서"), "{logs:?}");
+    });
     assert!(events.borrow().iter().any(|ev| matches!(ev, ExtHostEvent::Toast { text, tone: Tone::Warn } if text == "TODO 모아보기: 알림 10")));
     clock.advance(Duration::from_secs(11));
     host.update(cx, |h, cx| {
@@ -640,4 +670,158 @@ fn an_update_keeps_tabs_and_an_extension_cannot_open_dialogs_without_end(cx: &mu
     });
     assert_eq!(h.api.reply_for(1000), Some(Ok(json!(false))));
     assert!(matches!(h.api.reply_for(1000 + MAX_OPENS as u64), Some(Err(_))));
+}
+
+/// The extension as its author has it after the save number `at`.
+fn dev_ext(at: u64) -> InstalledExtension {
+    InstalledExtension { installed_at: at, source: "dev:/made/todo".into(), ..todo_ext(true) }
+}
+
+fn started(h: &Harness, cx: &mut TestAppContext) {
+    h.api.resolve_last_start(Ok(()));
+    h.host.update(cx, |host, cx| host.on_event(ExtEvent::Started { ext: "todo-ext".into() }, cx));
+    cx.run_until_parked();
+}
+
+fn stopped(h: &Harness, error: &str, cx: &mut TestAppContext) {
+    h.host.update(cx, |host, cx| host.on_event(ExtEvent::Stopped { ext: "todo-ext".into(), error: error.into() }, cx));
+    cx.run_until_parked();
+}
+
+fn save(h: &Harness, one: InstalledExtension, cx: &mut TestAppContext) {
+    h.host.update(cx, |host, cx| host.sync_installed(&[one], true, cx));
+    cx.run_until_parked();
+}
+
+/// The first row of the side view, and whether an error is shown instead of or above it.
+fn side(h: &Harness, cx: &mut TestAppContext) -> (Option<String>, bool) {
+    h.host.read_with(cx, |host, _| {
+        let page = host.page("todo-ext", "todos", "");
+        let row = page.page.as_ref().and_then(|page| match &page.body {
+            Body::List { rows, .. } => rows.first().map(|row| row.title.clone()),
+            _ => None,
+        });
+        (row, page.error.is_some() || matches!(host.state("todo-ext"), ExtState::Failed(_)))
+    })
+}
+
+#[gpui::test]
+fn a_saved_extension_restarts_with_its_old_page_until_the_new_one_is_there(cx: &mut TestAppContext) {
+    let h = setup(Some("/ws"), vec![dev_ext(1)], cx);
+    let view = SideView::Extension(ExtViewId::new("todo-ext", "todos"));
+    h.frame.update(cx, |frame, cx| frame.reveal_side(view.clone(), cx));
+    h.host.update(cx, |host, cx| {
+        host.set_visible([PageKey::side("todo-ext", "todos")].into(), cx);
+        host.open_own_view("todo-ext", OpenView { view: "detail".into(), key: "k".into(), title: None, params: Value::Null }, cx).unwrap();
+    });
+    started(&h, cx);
+    h.api.resolve_call(0, Ok(list_page(None, "예전")));
+    cx.run_until_parked();
+    let docs = h.frame.read_with(cx, |frame, cx| frame.code.read(cx).docs().len());
+
+    save(&h, dev_ext(2), cx);
+    assert_eq!((h.api.start_count("todo-ext"), h.api.stops.borrow().len()), (2, 1));
+    assert_eq!(side(&h, cx), (Some("예전".into()), false), "while it starts");
+    // The answer to the run before comes late.
+    h.api.starts.borrow()[0].3.give(Err("확장이 중지됐어요.".into()));
+    cx.run_until_parked();
+    assert_eq!(side(&h, cx), (Some("예전".into()), false));
+    started(&h, cx);
+    assert_eq!(side(&h, cx), (Some("예전".into()), false), "while the page is asked for");
+    h.api.resolve_call(1, Ok(list_page(None, "새것")));
+    cx.run_until_parked();
+    assert_eq!(side(&h, cx), (Some("새것".into()), false));
+    assert_eq!(h.frame.read_with(cx, |frame, _| frame.side.clone()), Some(view.clone()));
+    assert_eq!(h.frame.read_with(cx, |frame, cx| frame.code.read(cx).docs().len()), docs);
+
+    // Saved again before the last start was over: its answer counts for nothing.
+    save(&h, dev_ext(3), cx);
+    save(&h, dev_ext(4), cx);
+    h.api.starts.borrow()[2].3.give(Err("확장이 중지됐어요.".into()));
+    cx.run_until_parked();
+    assert_eq!(h.host.read_with(cx, |host, _| host.state("todo-ext")), ExtState::Starting);
+    started(&h, cx);
+
+    // A mistake in the manifest leaves everything as it is, and the next save goes on.
+    let starts = h.api.start_count("todo-ext");
+    let mut wrong = dev_ext(5);
+    wrong.manifest.contributes.insert("views".into(), json!("x"));
+    save(&h, wrong, cx);
+    assert!(h.host.read_with(cx, |host, _| host.manifest_error("todo-ext").is_some() && host.state("todo-ext") == ExtState::Running));
+    assert_eq!(h.frame.read_with(cx, |frame, _| frame.side.clone()), Some(view));
+    save(&h, dev_ext(6), cx);
+    assert_eq!(h.api.start_count("todo-ext"), starts + 1);
+    assert!(h.host.read_with(cx, |host, _| host.manifest_error("todo-ext").is_none()));
+    assert!(!h.events.borrow().iter().any(|event| matches!(event, ExtHostEvent::Removed { .. })));
+
+    let logs = h.host.read_with(cx, |host, _| host.logs("todo-ext"));
+    assert_eq!(logs.iter().filter(|entry| entry.divider && entry.text == RELOAD_LOG_MARKER).count(), 4);
+    assert_eq!(logs.len(), 4, "a reload is no error");
+}
+
+#[gpui::test]
+fn saves_do_not_count_as_stops_and_a_fix_starts_a_blocked_extension(cx: &mut TestAppContext) {
+    let h = setup(Some("/ws"), vec![dev_ext(1)], cx);
+    h.host.update(cx, |host, cx| host.set_visible([PageKey::side("todo-ext", "todos")].into(), cx));
+    for at in 2..7 {
+        started(&h, cx);
+        stopped(&h, "boom", cx);
+        assert!(side(&h, cx).1, "a script error is shown");
+        assert!(!h.host.read_with(cx, |host, _| host.auto_start_blocked("todo-ext")));
+        save(&h, dev_ext(at), cx);
+    }
+
+    for _ in 0..MAX_CRASHES {
+        stopped(&h, "boom", cx);
+    }
+    assert!(h.host.read_with(cx, |host, _| host.auto_start_blocked("todo-ext")));
+    // Also when it isn't on screen.
+    h.host.update(cx, |host, cx| host.set_visible(HashSet::new(), cx));
+    let starts = h.api.start_count("todo-ext");
+    save(&h, dev_ext(9), cx);
+    assert_eq!(h.api.start_count("todo-ext"), starts + 1);
+    assert!(!h.host.read_with(cx, |host, _| host.auto_start_blocked("todo-ext")));
+    started(&h, cx);
+    assert_eq!(h.host.read_with(cx, |host, _| host.state("todo-ext")), ExtState::Running);
+
+    // One from the registry still waits until it is needed.
+    h.host.update(cx, |host, cx| host.sync_installed(&[InstalledExtension { installed_at: 10, ..todo_ext(true) }], true, cx));
+    cx.run_until_parked();
+    assert_eq!(h.api.start_count("todo-ext"), starts + 1);
+}
+
+#[gpui::test]
+fn logs_keep_their_lines_and_a_failed_start_is_logged_once(cx: &mut TestAppContext) {
+    let h = setup(Some("/ws"), vec![dev_ext(1)], cx);
+    let log = |text: &str, cx: &mut TestAppContext| {
+        let text = text.to_owned();
+        h.host.update(cx, |host, cx| host.on_event(ExtEvent::Log { ext: "todo-ext".into(), level: Level::Error, text }, cx));
+    };
+    log("Error: x\r\n    at a (main.js:1:2)\n    at b (main.js:3:4)", cx);
+    log(&"가".repeat(MAX_LOG_CHARS + 5), cx);
+    let logs = h.host.read_with(cx, |host, _| host.logs("todo-ext"));
+    assert_eq!(logs[0].text, "Error: x\n    at a (main.js:1:2)\n    at b (main.js:3:4)");
+    assert_eq!(logs[1].text.chars().count(), MAX_LOG_CHARS + 1, "cut, with a mark");
+    assert!(logs[0].seq < logs[1].seq);
+    let time: Vec<_> = logs[0].time.split(':').collect();
+    assert!(time.len() == 3 && time.iter().all(|part| part.len() == 2 && part.parse::<u32>().is_ok()), "{time:?}");
+
+    h.host.update(cx, |host, cx| host.clear_logs("todo-ext", cx));
+    h.host.update(cx, |host, cx| host.set_visible([PageKey::side("todo-ext", "todos")].into(), cx));
+    // The helper tells it as the answer and as an event, in this order or the other.
+    h.api.resolve_last_start(Err("SyntaxError".into()));
+    cx.run_until_parked();
+    stopped(&h, "SyntaxError", cx);
+    let texts = |cx: &mut TestAppContext| h.host.read_with(cx, |host, _| host.logs("todo-ext").into_iter().map(|entry| entry.text).collect::<Vec<_>>());
+    assert_eq!(texts(cx), ["SyntaxError"]);
+    h.host.update(cx, |host, cx| host.restart("todo-ext", cx));
+    stopped(&h, "SyntaxError", cx);
+    h.api.resolve_last_start(Err("SyntaxError".into()));
+    cx.run_until_parked();
+    assert_eq!(texts(cx), ["SyntaxError", "SyntaxError"]);
+    // One that the helper logged with its place isn't told again.
+    h.host.update(cx, |host, cx| host.restart("todo-ext", cx));
+    log("SyntaxError\n    at main.js:1:2\n", cx);
+    stopped(&h, "SyntaxError", cx);
+    assert_eq!(texts(cx).last().unwrap(), "SyntaxError\n    at main.js:1:2");
 }

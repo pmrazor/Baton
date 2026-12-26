@@ -186,7 +186,7 @@ struct Shell {
     mode: WindowMode,
     auth: Option<(AuthPrompt, DialogId)>,
     ext_dialog: Option<(u64, DialogId)>,
-    _subscriptions: [Subscription; 13],
+    _subscriptions: [Subscription; 14],
 }
 
 impl Shell {
@@ -221,6 +221,11 @@ impl Shell {
                 if window.is_window_active() {
                     this.frame.update(cx, Frame::disk_changed);
                 }
+            }),
+            // An extension that is being made is not looked after while nobody can see it.
+            cx.observe_window_visibility(window, |this, visibility, _, cx| {
+                let extensions = this.frame.read(cx).extensions.clone();
+                extensions.update(cx, |extensions, cx| extensions.set_window_visible(visibility.is_visible(), cx));
             }),
             cx.subscribe_in(&terminals, window, |this, _, event, window, cx| match event {
                 TerminalsEvent::LoginEnded { tab, code } => {

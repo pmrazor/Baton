@@ -177,7 +177,12 @@ async fn run_step(frame: &Entity<Frame>, step: &str, arg: &str, cx: &mut AsyncWi
             cx.update(|window, cx| crate::settings::open(&frame, tab, window, cx))?;
         }
         "import" => cx.update(|window, cx| window.dispatch_action(Box::new(crate::import_dialog::OpenImport), cx))?,
-        "snap" => cx.update(|window, _| window.render_to_image().map(|image| image.save(arg)))???,
+        "snap" => cx.update(|window, cx| {
+            // A window behind others isn't drawn by itself.
+            window.refresh();
+            window.draw(cx).clear(cx);
+            window.render_to_image().map(|image| image.save(arg))
+        })???,
         "quit" => cx.update(|_, cx| cx.quit())?,
         _ => return Err("unknown step".into()),
     }

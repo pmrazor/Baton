@@ -1,7 +1,7 @@
 {
   "id": "theme-catppuccin",
   "name": "Catppuccin",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Catppuccin color themes: Latte, Frappé, Macchiato and Mocha",
   "publisher": "baton",
   "license": "MIT",

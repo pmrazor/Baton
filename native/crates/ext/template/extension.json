@@ -1,0 +1,16 @@
+{
+  "id": "__ID__",
+  "name": "__NAME__",
+  "version": "0.1.0",
+  "description": "열린 폴더마다 메모를 적어 둬요.",
+  "contributes": {
+    "code": { "api": 1, "main": "main.js" },
+    "views": [
+      { "id": "notes", "title": "__NAME__", "icon": "file-text", "place": "side" },
+      { "id": "detail", "title": "메모", "icon": "file-text", "place": "tab" }
+    ],
+    "commands": [
+      { "id": "add", "title": "메모 추가" }
+    ]
+  }
+}

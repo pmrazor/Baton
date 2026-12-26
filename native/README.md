@@ -27,7 +27,7 @@ cargo test --locked --workspace && cargo clippy --locked --workspace --all-targe
 
 - `assets/fonts/`의 글꼴을 실행 파일에 넣어요: 화면은 Pretendard(400/500/600/700, 고정 OTF), 코드와 터미널은 Baton Mono(영문은 JetBrains Mono, 한글은 D2Coding. 기존 앱의 글꼴 조합을 `scripts/build-mono-font.py`로 한 파일에 합친 것이에요. 400/700). 설치된 같은 이름의 글꼴보다 먼저 써요(macOS·Windows. Linux는 둘 중 하나). 없는 글자(이모지, 한자 등)는 시스템 글꼴이 채워요.
 - 한글은 영문 두 칸보다 조금 좁아요(13px 기준 13px / 7.8px × 2). 터미널은 두 칸의 가운데에 그려요. 기존 앱과 같아요.
-- `assets/licenses.json`은 `npm run licenses`가 만들어요(세 운영체제의 실행용 크레이트, 글꼴·아이콘 라이선스 전문). 의존성이 바뀌면 다시 만들어요.
+- `assets/licenses.json`은 `npm run licenses`가 만들어요(세 운영체제의 실행용 크레이트·글꼴·아이콘 라이선스 전문, 중복 제거). 크레이트에 라이선스 파일이 없으면 같은 저장소 크레이트의 파일을 쓰고, 그것도 없으면 `scripts/license-texts/`의 표준 본문을 써요. 의존성이 바뀌면 다시 만들어요.
 
 ## 버전
 

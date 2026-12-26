@@ -663,7 +663,7 @@
     {
       "id": "theme-catppuccin",
       "name": "Catppuccin",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "description": "Catppuccin color themes: Latte, Frappé, Macchiato and Mocha",
       "publisher": "baton",
       "license": "MIT",
@@ -688,15 +688,20 @@
       "files": [
         {
           "path": "extension.json",
-          "sha256": "48042b186bc372b2ef4556dd3a02cd7c2fc361fcae04b6eec5da6c164d2814d8",
+          "sha256": "ea643bb1b8288e5e272c72941d7e6db339e88293c5ec9993b66b961d8f075662",
           "size": 8163
+        },
+        {
+          "path": "LICENSE",
+          "sha256": "814096d2c34cc216c624738a49356f32b7237733b4f7edb0685f4e50ef5074ba",
+          "size": 1067
         }
       ]
     },
     {
       "id": "theme-dracula",
       "name": "Dracula",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "description": "Dracula dark color theme",
       "publisher": "baton",
       "license": "MIT",
@@ -714,15 +719,20 @@
       "files": [
         {
           "path": "extension.json",
-          "sha256": "7662560aa19d9046f502ced14709ee8366691e2ccf0dcebd05424264de5327ab",
+          "sha256": "ffe4bb0b905ae1d3b66f4f1e1ae5c68861fb55afab44ed998f0c306422d24ba7",
           "size": 2226
+        },
+        {
+          "path": "LICENSE",
+          "sha256": "38b806a7e799cca4e9821e6f8d65cf0d8bfaaddbe454b41f12e5baad52d310f1",
+          "size": 1080
         }
       ]
     },
     {
       "id": "theme-gruvbox",
       "name": "Gruvbox",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "description": "Gruvbox dark and light color themes",
       "publisher": "baton",
       "license": "MIT",
@@ -741,15 +751,20 @@
       "files": [
         {
           "path": "extension.json",
-          "sha256": "402cbbf1a2aaef6df38b5884a1fdc407b5c7c12ff58bb6f9333d3e66ab2f8156",
+          "sha256": "3dfc9d3d9924d27a3aacdad47c2267368859d12e7b9804813a6c02bf86196e33",
           "size": 4217
+        },
+        {
+          "path": "LICENSE",
+          "sha256": "3548069fa3aee405dcc3e759a789526558f224f07408496db79eeaefbd6a465a",
+          "size": 1085
         }
       ]
     },
     {
       "id": "theme-nord",
       "name": "Nord",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "description": "Nord dark color theme",
       "publisher": "baton",
       "license": "MIT",
@@ -767,15 +782,20 @@
       "files": [
         {
           "path": "extension.json",
-          "sha256": "dc73ca4768f9bac7b88bf9a37a650dbb6143fc27dcbef649fc22b3cd56f20333",
+          "sha256": "b4943cd338a9eccf10b8761666493bcafdbf329cc83710b3741b539e6a50eeb4",
           "size": 2219
+        },
+        {
+          "path": "LICENSE",
+          "sha256": "25ac8188d670bd2ad2ce2f4f55ab88573010ee9f7a4502543cb1eea1e2274f8a",
+          "size": 1132
         }
       ]
     },
     {
       "id": "theme-one-dark",
       "name": "One Dark",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "description": "One Dark color theme",
       "publisher": "baton",
       "license": "MIT",
@@ -793,18 +813,23 @@
       "files": [
         {
           "path": "extension.json",
-          "sha256": "7526ebb66a9a1eb70e32fe36d72dbf36d9d62376e18de75546278cdf2b41b362",
+          "sha256": "ad6b2b30843655f20d6ab4a065b05aff8e082fd897ae8e1ce2a9f56a064a1912",
           "size": 2225
+        },
+        {
+          "path": "LICENSE",
+          "sha256": "e1bd6bab503e4d7990504df1e646f6e7465a9096648304335e4c0b55c88f1f54",
+          "size": 1055
         }
       ]
     },
     {
       "id": "theme-tokyo-night",
       "name": "Tokyo Night",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "description": "Tokyo Night color themes: Night, Storm, Moon and Day",
       "publisher": "baton",
-      "license": "MIT",
+      "license": "Apache-2.0",
       "author": "Folke Lemaitre (tokyonight.nvim)",
       "homepage": "https://github.com/folke/tokyonight.nvim",
       "kinds": [
@@ -826,8 +851,18 @@
       "files": [
         {
           "path": "extension.json",
-          "sha256": "806e1f42cc83b33efb25a9100561badaa9d65786530c4e188f072b200be4123a",
-          "size": 8180
+          "sha256": "e526d55282782c1f52a64e046db132e1e5135404899c95cd5df9ac8d9830d39d",
+          "size": 8187
+        },
+        {
+          "path": "LICENSE",
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4",
+          "size": 11357
+        },
+        {
+          "path": "NOTICE",
+          "sha256": "4186d1a9770a98c78fb1c6670a4b734f289059db9c2617bd975e4fe3b094a76a",
+          "size": 203
         }
       ]
     }

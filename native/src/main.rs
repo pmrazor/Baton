@@ -30,6 +30,7 @@ mod edition;
 mod ext_host;
 mod ext_view;
 mod extension_page;
+mod extension_dev;
 mod extensions_panel;
 mod extensions_store;
 mod file_icons;

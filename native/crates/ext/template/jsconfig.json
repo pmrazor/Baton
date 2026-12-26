@@ -1,0 +1,10 @@
+{
+  "compilerOptions": {
+    "checkJs": true,
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "types": []
+  },
+  "include": ["**/*.js", "baton.d.ts"],
+  "exclude": ["node_modules"]
+}

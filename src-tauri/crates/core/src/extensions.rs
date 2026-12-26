@@ -9,8 +9,13 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
+
+#[path = "extensions_dev.rs"]
+mod dev;
+pub use dev::{ext_dev_load, ext_dev_sync};
 
 const MAX_INDEX_BYTES: usize = 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
@@ -21,6 +26,15 @@ const STATE_FILE: &str = "state.json";
 
 /// Serializes read-modify-write of `state.json`.
 static STATE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Held while an extension's folder and its state change together, and by whoever reads both: otherwise a
+/// list read in the middle of a swap would miss the extension, and a sync could bring back a deleted one.
+/// Taken before [`STATE_LOCK`].
+static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+
+fn install_lock() -> MutexGuard<'static, ()> {
+    INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -92,6 +106,16 @@ pub struct InstalledExtension {
     pub enabled: bool,
     pub installed_at: u64,
     pub source: String,
+}
+
+/// Before the folder's path in [`InstalledExtension::source`]: an extension its author is working on.
+pub const DEV_SOURCE: &str = "dev:";
+
+impl InstalledExtension {
+    /// The author's folder an extension was loaded from; what is installed is a copy of it.
+    pub fn dev_folder(&self) -> Option<&str> {
+        self.source.strip_prefix(DEV_SOURCE)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -381,9 +405,11 @@ fn with_state<T>(root: &Path, f: impl FnOnce(&mut State) -> T) -> Result<T, FsEr
 
 /// Writes files into a temp folder and swaps it into `<root>/<id>`.
 fn place_files(root: &Path, id: &str, files: &[(String, Vec<u8>)]) -> Result<(), FsError> {
+    static PLACE_SEQ: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(root).map_err(|e| FsError::io(format!("확장 폴더를 만들지 못했어요: {e}")))?;
     let stamp = now_ms();
-    let tmp = root.join(format!(".tmp-{id}-{stamp}"));
+    let seq = PLACE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = root.join(format!(".tmp-{id}-{stamp}-{seq}"));
     let io = |e: std::io::Error| FsError::io(format!("확장을 설치하지 못했어요: {e}"));
     let write_all = || -> Result<(), FsError> {
         for (path, bytes) in files {
@@ -400,7 +426,7 @@ fn place_files(root: &Path, id: &str, files: &[(String, Vec<u8>)]) -> Result<(),
         return Err(e);
     }
     let target = root.join(id);
-    let old = root.join(format!(".old-{id}-{stamp}"));
+    let old = root.join(format!(".old-{id}-{stamp}-{seq}"));
     let had_old = target.exists();
     if had_old {
         if let Err(e) = std::fs::rename(&target, &old) {
@@ -419,6 +445,17 @@ fn place_files(root: &Path, id: &str, files: &[(String, Vec<u8>)]) -> Result<(),
         let _ = std::fs::remove_dir_all(&old);
     }
     Ok(())
+}
+
+/// Notes that `id` was just installed from `source`; keeps whether it is enabled. Gives that and `installed_at`,
+/// which is always later than the last one: whoever runs the extension tells by it that the files are new.
+fn record_install(root: &Path, id: &str, source: &str) -> Result<(bool, u64), FsError> {
+    with_state(root, |state| {
+        let (enabled, last) = state.get(id).map_or((true, 0), |s| (s.enabled, s.installed_at));
+        let installed_at = now_ms().max(last.saturating_add(1));
+        state.insert(id.to_owned(), StateEntry { enabled, installed_at, source: source.to_owned() });
+        (enabled, installed_at)
+    })
 }
 
 async fn install_inner(root: PathBuf, app_version: String, url: String, id: String) -> Result<InstalledExtension, FsError> {
@@ -447,13 +484,10 @@ async fn install_inner(root: PathBuf, app_version: String, url: String, id: Stri
     check_app_version(manifest.baton.as_deref(), &app_version)?;
 
     tokio::task::spawn_blocking(move || {
+        let _installing = install_lock();
         place_files(&root, &entry.id, &files)?;
-        let installed_at = now_ms();
-        let enabled = with_state(&root, |state| {
-            let enabled = state.get(&entry.id).map(|s| s.enabled).unwrap_or(true);
-            state.insert(entry.id.clone(), StateEntry { enabled, installed_at, source: url.clone() });
-            enabled
-        })?;
+        let (enabled, installed_at) = record_install(&root, &entry.id, &url)?;
+        dev::clear_sync_cache(&root, &entry.id);
         Ok(InstalledExtension { manifest, enabled, installed_at, source: url })
     })
     .await
@@ -461,6 +495,7 @@ async fn install_inner(root: PathBuf, app_version: String, url: String, id: Stri
 }
 
 pub(crate) fn list_inner(root: &Path) -> Vec<InstalledExtension> {
+    let _installing = install_lock();
     let state = load_state(root);
     let Ok(rd) = std::fs::read_dir(root) else { return Vec::new() };
     let mut out = Vec::new();
@@ -493,6 +528,7 @@ pub(crate) fn list_inner(root: &Path) -> Vec<InstalledExtension> {
 fn read_file_inner(root: &Path, id: &str, path: &str) -> Result<String, FsError> {
     check_id(id)?;
     check_rel_path(path)?;
+    let _installing = install_lock();
     let base = std::fs::canonicalize(root.join(id)).map_err(|_| FsError::not_found("설치된 확장을 찾을 수 없어요."))?;
     let full = std::fs::canonicalize(base.join(path)).map_err(|_| FsError::not_found("파일을 찾을 수 없어요."))?;
     if !full.starts_with(&base) {
@@ -504,10 +540,12 @@ fn read_file_inner(root: &Path, id: &str, path: &str) -> Result<String, FsError>
 
 fn uninstall_inner(root: &Path, id: &str) -> Result<(), FsError> {
     check_id(id)?;
+    let _installing = install_lock();
     let dir = root.join(id);
     if dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(|e| FsError::io(format!("확장을 삭제하지 못했어요: {e}")))?;
     }
+    dev::clear_sync_cache(root, id);
     with_state(root, |s| {
         s.remove(id);
     })

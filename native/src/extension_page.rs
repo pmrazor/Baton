@@ -14,13 +14,16 @@ use gpui_component::{
 use serde_json::Value;
 
 use crate::{
-    ext_host::ExtState,
+    ext_host::{ExtState, LogEntry},
     ext_view::icon_by_name,
-    extensions_panel::{install_button, problem, progress, tile},
+    extension_dev::short_path,
+    extensions_panel::{UNLIST, dev_pill, install_button, problem, progress, tile},
     extensions_store::{Extension, ExtensionsStore, FILE_ICONS, THEMES, server_specs, size_text, source_text},
     file_icons::{self, FileIconManifest, FileIcons},
+    recent_folders::same_folder,
     settings::{self, SettingsTab},
     shell_frame::Frame,
+    shell_menu::tip,
     theme::{MONO_FONT, text, tokens},
     themes::{self, ThemeData},
 };
@@ -61,6 +64,9 @@ pub struct ExtensionPage {
     id: String,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    log_scroll: ScrollHandle,
+    /// The last log entry that was drawn.
+    last_log: Option<u64>,
     asked: bool,
     _subscriptions: [Subscription; 3],
 }
@@ -74,13 +80,24 @@ impl ExtensionPage {
             cx.observe(&ext_host, |_, _, cx| cx.notify()),
             cx.observe_global::<FileIcons>(|_, cx| cx.notify()),
         ];
-        Self { frame, store, id, focus: cx.focus_handle(), scroll: ScrollHandle::new(), asked: false, _subscriptions: subscriptions }
+        Self {
+            frame,
+            store,
+            id,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            log_scroll: ScrollHandle::new(),
+            last_log: None,
+            asked: false,
+            _subscriptions: subscriptions,
+        }
     }
 
     pub fn set_id(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.id != id {
             self.id = id.to_owned();
             self.scroll.set_offset(Point::default());
+            self.last_log = None;
             cx.notify();
         }
     }
@@ -109,8 +126,68 @@ impl ExtensionPage {
                     button("toggle", if enabled { "사용 안 함" } else { "사용" })
                         .on_click(move |_, _, cx| toggle.update(cx, |store, cx| store.toggle(&toggled, cx))),
                 )
-                .child(button("delete", "삭제").on_click(move |_, _, cx| remove.update(cx, |store, cx| store.uninstall(&removed, cx))))
+                .when(one.is_dev(), |row| {
+                    let (store, id) = (self.store.clone(), one.id.clone());
+                    let reload = button("reload", "다시 불러오기");
+                    row.child(reload.on_click(move |_, _, cx| store.update(cx, |store, cx| store.reload_dev(&id, cx))))
+                })
+                .child(button("delete", if one.is_dev() { UNLIST } else { "삭제" }).on_click(move |_, _, cx| remove.update(cx, |store, cx| store.uninstall(&removed, cx))))
             })
+    }
+
+    /// Where an extension that is being made comes from, and why its last save isn't in use.
+    fn dev_folder(&self, one: &Extension, cx: &App) -> Option<Div> {
+        let folder = one.dev_folder.clone()?;
+        let t = tokens(cx);
+        let store = self.frame.read(cx).store.clone();
+        let is_open = store.read(cx).state.workspace.as_deref().is_some_and(|open| same_folder(open, &folder));
+        let (frame, target) = (self.frame.clone(), folder.clone());
+        let open = Button::new("page-open-folder")
+            .debug_selector(|| "page-open-folder".into())
+            .xsmall()
+            .label("폴더 열기")
+            .disabled(is_open)
+            .on_click(move |_, _, cx| frame.update(cx, |frame, cx| frame.open_recent_folder(target.clone(), cx)));
+        let error = self.store.read(cx).dev_error(&one.id).map(|error| {
+            div()
+                .debug_selector(|| "page-dev-error".into())
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .text_size(text(12.))
+                .child(div().text_color(t.danger).child(format!("폴더의 내용을 불러오지 못했어요: {error}")))
+                .child(div().text_color(t.muted).child("고쳐서 저장할 때까지 마지막으로 불러온 내용을 써요."))
+        });
+        let path = div()
+            .id("page-dev-path")
+            .debug_selector(|| "page-dev-path".into())
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .font_family(MONO_FONT)
+            .text_size(text(12.))
+            .child(short_path(&folder))
+            .tooltip(tip(folder));
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(10.))
+            .border_1()
+            .border_color(t.border)
+            .rounded(px(8.))
+            .child(div().flex().items_center().gap(px(8.)).child(path).child(open))
+            .children(error)
+            .child(
+                div()
+                    .text_size(text(12.))
+                    .text_color(t.muted)
+                    .child(match one.enabled {
+                        Some(true) => "파일을 저장하면 바로 반영돼요. 목록에서 빼도 이 폴더는 지워지지 않아요.",
+                        _ => "사용하지 않는 동안에는 저장해도 반영되지 않아요. 목록에서 빼도 이 폴더는 지워지지 않아요.",
+                    }),
+            );
+        Some(section("개발 폴더", cx).child(card))
     }
 
     fn server(&self, server: &ServerStatus, cx: &App) -> Div {
@@ -398,50 +475,76 @@ impl ExtensionPage {
         Some(out)
     }
 
-    /// Recent logs emitted by a code extension (last 200 entries).
+    /// Recent logs emitted by a code extension (last 200 entries), the newest at the bottom.
     fn logs_section(&self, one: &Extension, cx: &App) -> Option<Div> {
-        let logs = self.frame.read(cx).ext_host.read(cx).logs(&one.id);
+        let ext_host = self.frame.read(cx).ext_host.clone();
+        let logs = ext_host.read(cx).logs(&one.id);
         if logs.is_empty() && !(one.code && one.installed()) {
             return None;
         }
+        if logs.is_empty() {
+            return Some(section("기록", cx).child(note("아직 기록이 없어요.", cx)));
+        }
         let t = tokens(cx);
-        let content: AnyElement = if logs.is_empty() {
-            note("아직 기록이 없어요.", cx).into_any_element()
-        } else {
-            let lines = logs.into_iter().map(|entry| {
-                let (tag, color) = match entry.level {
-                    Level::Info => ("INFO", t.text_2),
-                    Level::Warn => ("WARN", t.warn),
-                    Level::Error => ("ERR ", t.danger),
-                };
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(8.))
-                    .text_color(color)
-                    .child(div().flex_none().child(tag))
-                    .child(div().flex_1().min_w_0().child(entry.text))
-            });
+        let button = |name: &'static str, label: &'static str| Button::new(name).debug_selector(move || name.into()).xsmall().label(label);
+        let (host, id) = (ext_host.clone(), one.id.clone());
+        let copy = button("page-logs-copy", "복사").on_click(move |_, _, cx| {
+            let words = logs_text(&host.read(cx).logs(&id));
+            cx.write_to_clipboard(ClipboardItem::new_string(words));
+        });
+        let id = one.id.clone();
+        let clear = button("page-logs-clear", "지우기")
+            .on_click(move |_, _, cx| ext_host.update(cx, |host, cx| host.clear_logs(&id, cx)));
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(section_title("기록", cx).flex_1())
+            .child(copy)
+            .child(clear);
+        let lines = logs.into_iter().map(|entry| {
+            let (tag, color) = if entry.divider { ("", t.muted) } else { level_look(entry.level, cx) };
             div()
-                .id("page-ext-logs")
-                .debug_selector(|| "page-ext-logs".into())
                 .flex()
-                .flex_col()
-                .gap(px(2.))
-                .max_h(px(240.))
-                .overflow_y_scroll()
-                .p(px(10.))
-                .rounded(px(8.))
-                .border_1()
-                .border_color(t.border)
-                .bg(t.code_bg)
-                .font_family(MONO_FONT)
-                .text_size(text(11.5))
-                .line_height(text(16.))
-                .children(lines)
-                .into_any_element()
-        };
-        Some(section("기록", cx).child(content))
+                .items_start()
+                .gap(px(8.))
+                .text_color(color)
+                .child(div().flex_none().text_color(t.muted).child(entry.time))
+                .when(!entry.divider, |line| line.child(div().flex_none().w(px(32.)).child(tag)))
+                .child(div().flex_1().min_w_0().child(entry.text))
+        });
+        let content = div()
+            .id("page-ext-logs")
+            .debug_selector(|| "page-ext-logs".into())
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .max_h(px(240.))
+            .track_scroll(&self.log_scroll)
+            .overflow_y_scroll()
+            .p(px(10.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(t.border)
+            .bg(t.code_bg)
+            .font_family(MONO_FONT)
+            .text_size(text(11.5))
+            .line_height(text(16.))
+            .children(lines);
+        Some(div().flex().flex_col().gap(px(8.)).child(head).child(content))
+    }
+
+    /// Follows the newest log entry, unless the user has scrolled up to read.
+    fn follow_logs(&mut self, cx: &App) {
+        let last = self.frame.read(cx).ext_host.read(cx).last_log(&self.id);
+        if last == self.last_log {
+            return;
+        }
+        let below = self.log_scroll.max_offset().y + self.log_scroll.offset().y;
+        if self.last_log.is_none() || below < px(8.) {
+            self.log_scroll.scroll_to_bottom();
+        }
+        self.last_log = last;
     }
 
     fn details(&self, one: &Extension, cx: &App) -> Div {
@@ -480,6 +583,10 @@ impl ExtensionPage {
                 .into_any_element()
         });
         let files = supported_files(one, cx);
+        // One just made says nothing of itself yet.
+        if one.author.is_none() && one.license.is_none() && homepage.is_none() && files.is_empty() {
+            return div();
+        }
         section("정보", cx)
             .gap(px(0.))
             .text_size(text(12.5))
@@ -493,9 +600,32 @@ impl ExtensionPage {
     }
 }
 
+fn section_title(title: &'static str, cx: &App) -> Div {
+    div().text_size(text(13.)).font_weight(FontWeight::MEDIUM).text_color(tokens(cx).muted).child(title)
+}
+
 fn section(title: &'static str, cx: &App) -> Div {
-    let head = div().text_size(text(13.)).font_weight(FontWeight::MEDIUM).text_color(tokens(cx).muted);
-    div().flex().flex_col().gap(px(8.)).child(head.child(title))
+    div().flex().flex_col().gap(px(8.)).child(section_title(title, cx))
+}
+
+fn level_look(level: Level, cx: &App) -> (&'static str, Rgba) {
+    let t = tokens(cx);
+    match level {
+        Level::Info => ("INFO", t.text_2),
+        Level::Warn => ("WARN", t.warn),
+        Level::Error => ("ERR", t.danger),
+    }
+}
+
+/// The logs as they are copied.
+fn logs_text(logs: &[LogEntry]) -> String {
+    let lines = logs.iter().map(|entry| match (entry.divider, entry.level) {
+        (true, _) => format!("{} {}\n", entry.time, entry.text),
+        (false, Level::Info) => format!("{} INFO {}\n", entry.time, entry.text),
+        (false, Level::Warn) => format!("{} WARN {}\n", entry.time, entry.text),
+        (false, Level::Error) => format!("{} ERROR {}\n", entry.time, entry.text),
+    });
+    lines.collect()
 }
 
 fn note(words: &'static str, cx: &App) -> Div {
@@ -518,6 +648,7 @@ impl Render for ExtensionPage {
                 }
             });
         }
+        self.follow_logs(cx);
         let state = self.store.read(cx);
         let page = div()
             .id("extension-page")
@@ -553,7 +684,14 @@ impl Render for ExtensionPage {
                     .flex_1()
                     .min_w_0()
                     .gap(px(6.))
-                    .child(div().text_size(text(20.)).font_weight(FontWeight::SEMIBOLD).child(one.name.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(div().min_w_0().text_size(text(20.)).font_weight(FontWeight::SEMIBOLD).child(one.name.clone()))
+                            .children(one.is_dev().then(|| dev_pill(cx).debug_selector(|| "page-dev".into()))),
+                    )
                     .child(
                         div()
                             .text_size(text(12.5))
@@ -582,6 +720,7 @@ impl Render for ExtensionPage {
             }))
             .children(problem(&self.store, "page-", &one.id, cx))
             .children(one.description.clone().map(|words| div().text_size(text(13.5)).child(words)))
+            .children(self.dev_folder(&one, cx))
             .children(self.code_section(&one, cx))
             .children(self.themes(&one, cx))
             .children(self.file_icons(&one, cx))
