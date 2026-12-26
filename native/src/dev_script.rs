@@ -6,12 +6,12 @@
 //! `lead` / `task` (show the first lead or task chat), `merge` (the first task with changes), `allow` (first option of the first permission request), `idle` (until no agent works or one asks something),
 //! `panel terminal|activity|logs`, `side files|search|git`, `file <path>`, `diff <path>` (unstaged changes), `front` (closes the front document),
 //! `wait <ms>`, `gap <ms>` (waits and prints how long the main thread was blocked at most), `click <x> <y>`,
-//! `right <x> <y>` (right click), `about` (the settings' last tab), `settings <tab>` (ids in `settings.rs`), `import` (the import dialog), `snap <file.png>`, `quit`.
+//! `right <x> <y>` (right click), `drag <x> <y> <to x> <to y>` (keeps holding), `drop <x> <y>`, `about` (the settings' last tab), `settings <tab>` (ids in `settings.rs`), `import` (the import dialog), `snap <file.png>`, `quit`.
 
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AsyncWindowContext, Entity, Keystroke, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, Window, point, px,
+    App, AsyncWindowContext, Entity, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, Window, point, px,
 };
 
 use crate::{
@@ -140,6 +140,25 @@ async fn run_step(frame: &Entity<Frame>, step: &str, arg: &str, cx: &mut AsyncWi
                 let up = MouseUpEvent { button, position, click_count: 1, ..Default::default() };
                 window.dispatch_event(PlatformInput::MouseUp(up), cx);
             })?;
+        }
+        "drag" => {
+            let at: Vec<f32> = arg.split_whitespace().map(str::parse).collect::<Result<_, _>>()?;
+            let &[x, y, to_x, to_y] = at.as_slice() else { return Err("four numbers".into()) };
+            let (button, from, to) = (MouseButton::Left, point(px(x), px(y)), point(px(to_x), px(to_y)));
+            let down = MouseDownEvent { button, position: from, click_count: 1, ..Default::default() };
+            cx.update(|window, cx| window.dispatch_event(PlatformInput::MouseDown(down), cx))?;
+            // The first move starts the drag, the second is over the place to drop it.
+            for position in [from + point(px(4.), px(0.)), to] {
+                let moved = MouseMoveEvent { position, pressed_button: Some(button), ..Default::default() };
+                cx.update(|window, cx| window.dispatch_event(PlatformInput::MouseMove(moved), cx))?;
+                cx.background_executor().timer(pause(100)).await;
+            }
+        }
+        "drop" => {
+            let (x, y) = arg.split_once(' ').ok_or("two numbers")?;
+            let position = point(px(x.parse()?), px(y.parse()?));
+            let up = MouseUpEvent { button: MouseButton::Left, position, click_count: 1, ..Default::default() };
+            cx.update(|window, cx| window.dispatch_event(PlatformInput::MouseUp(up), cx))?;
         }
         "about" => cx.update(|window, cx| window.dispatch_action(Box::new(crate::about::OpenAbout), cx))?,
         "settings" => {

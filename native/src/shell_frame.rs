@@ -345,6 +345,17 @@ impl Frame {
         self.changed(cx);
     }
 
+    /// Moves a conversation tab to another tab's place in the same folder.
+    pub fn move_tab(&mut self, key: &str, to_key: &str, cx: &mut Context<Self>) {
+        let moved = {
+            let store = self.store.read(cx);
+            self.tabs.move_tab(store.current_key(key), store.current_key(to_key), &store.state)
+        };
+        if moved {
+            self.changed(cx);
+        }
+    }
+
     /// Closes the tabs of the selected folder's task conversations that are over (not working, not
     /// waiting for the user). The conversations stay.
     pub fn close_finished_tasks(&mut self, cx: &mut Context<Self>) {

@@ -35,6 +35,70 @@ enum Target {
     Doc(Doc),
 }
 
+impl Target {
+    fn same_group(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::Chat(_), Self::Chat(_)) | (Self::Doc(_), Self::Doc(_)))
+    }
+}
+
+#[derive(Clone)]
+struct DragTab {
+    target: Target,
+    folder: String,
+    title: SharedString,
+    /// Position of the dragged tab in the strip, to pick left vs right drop line.
+    index: usize,
+}
+
+struct DragTabGhost {
+    title: SharedString,
+}
+
+impl Render for DragTabGhost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = tokens(cx);
+        div()
+            .flex()
+            .items_center()
+            .max_w(px(190.))
+            .h(px(26.))
+            .px(px(10.))
+            .rounded_full()
+            .border_1()
+            .border_color(t.border)
+            .bg(t.surface)
+            .shadow_md()
+            .text_size(text(12.))
+            .text_color(t.text)
+            .child(div().min_w_0().truncate().child(self.title.clone()))
+    }
+}
+
+fn can_drop_tab(drag: &DragTab, folder: Option<&str>, target: &Target) -> bool {
+    folder.is_some_and(|f| f == drag.folder) && drag.target.same_group(target) && drag.target != *target
+}
+
+fn drop_tab(frame: &Entity<Frame>, drag: &DragTab, onto: &Target, cx: &mut App) {
+    if !drag.target.same_group(onto) || drag.target == *onto {
+        return;
+    }
+    frame.update(cx, |frame, cx| match (&drag.target, onto) {
+        (Target::Chat(from), Target::Chat(to)) => {
+            if frame.store.read(cx).state.workspace.as_deref() == Some(drag.folder.as_str()) {
+                frame.move_tab(from, to, cx);
+            }
+        }
+        (Target::Doc(from), Target::Doc(to)) => {
+            frame.code.update(cx, |code, cx| {
+                if code.folder() == Some(drag.folder.as_str()) {
+                    code.move_doc(from, to, cx);
+                }
+            });
+        }
+        _ => {}
+    });
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mark {
     None,
@@ -101,6 +165,7 @@ fn doc_icon(doc: &Doc) -> IconName {
 pub struct TabStrip {
     frame: Entity<Frame>,
     kind: StripKind,
+    folder: Option<String>,
     tabs: Vec<Tab>,
     /// Index of the first document tab when both groups share this strip.
     divider_at: Option<usize>,
@@ -116,6 +181,7 @@ impl TabStrip {
         let mut this = Self {
             frame,
             kind,
+            folder: None,
             tabs: Vec::new(),
             divider_at: None,
             scroll: ScrollHandle::new(),
@@ -140,6 +206,7 @@ impl TabStrip {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let frame = self.frame.read(cx);
         let split = frame.is_split();
+        let folder = frame.store.read(cx).state.workspace.clone();
         let (tabs, divider_at) = if self.kind == StripKind::Chats && !split {
             (Vec::new(), None)
         } else {
@@ -185,7 +252,7 @@ impl TabStrip {
                 (StripKind::Chats, false) => unreachable!(),
             }
         };
-        if tabs == self.tabs && divider_at == self.divider_at {
+        if tabs == self.tabs && divider_at == self.divider_at && folder == self.folder {
             return;
         }
         let place = |tabs: &[Tab]| tabs.iter().position(|tab| tab.active).map(|at| (at, tabs.len()));
@@ -193,12 +260,13 @@ impl TabStrip {
             let item = at + usize::from(divider_at.is_some_and(|div| at >= div));
             self.scroll.scroll_to_item(item);
         }
+        self.folder = folder;
         self.tabs = tabs;
         self.divider_at = divider_at;
         cx.notify();
     }
 
-    fn tab(&self, tab: &Tab, cx: &App) -> impl IntoElement + use<> {
+    fn tab(&self, index: usize, tab: &Tab, cx: &App) -> impl IntoElement + use<> {
         let t = tokens(cx);
         let group = tab.id.clone();
         let (frame, target) = (self.frame.clone(), tab.target.clone());
@@ -217,6 +285,15 @@ impl TabStrip {
         };
         let middle = close.clone();
         let (menu_frame, menu_target) = (self.frame.clone(), tab.target.clone());
+        let drag = self.folder.clone().map(|folder| DragTab {
+            target: tab.target.clone(),
+            folder,
+            title: tab.title.clone(),
+            index,
+        });
+        let (check_folder, check_target) = (self.folder.clone(), tab.target.clone());
+        let (style_folder, style_target) = (self.folder.clone(), tab.target.clone());
+        let (drop_frame, drop_target) = (self.frame.clone(), tab.target.clone());
         let icon = Icon::new(match &tab.target {
             Target::Doc(doc) => doc_icon(doc),
             Target::Chat(_) if tab.lead => IconName::Workflow,
@@ -232,6 +309,7 @@ impl TabStrip {
         div()
             .id(group.clone())
             .group(group.clone())
+            .relative()
             .debug_selector(|| group.to_string())
             .role(accesskit::Role::Tab)
             .aria_selected(tab.active)
@@ -256,6 +334,18 @@ impl TabStrip {
             .on_aux_click(move |event, _, cx| {
                 if event.is_middle_click() {
                     middle(cx);
+                }
+            })
+            .when_some(drag, |d, drag| {
+                d.on_drag(drag, |drag, _, _, cx| cx.new(|_| DragTabGhost { title: drag.title.clone() }))
+            })
+            .can_drop(move |value, _, _| {
+                value.downcast_ref::<DragTab>().is_some_and(|drag| can_drop_tab(drag, check_folder.as_deref(), &check_target))
+            })
+            .on_drop(move |drag: &DragTab, _, cx| {
+                if drag.target.same_group(&drop_target) && drag.target != drop_target {
+                    cx.stop_propagation();
+                    drop_tab(&drop_frame, drag, &drop_target, cx);
                 }
             })
             .child(icon.size(px(13.)).flex_none().text_color(icon_color))
@@ -292,6 +382,22 @@ impl TabStrip {
                             })
                             .child(Icon::new(IconName::Close).size(px(12.))),
                     ),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .drag_over::<DragTab>(move |style, drag, _, _| {
+                        if can_drop_tab(drag, style_folder.as_deref(), &style_target) {
+                            if drag.index < index {
+                                style.border_r_2().border_color(t.accent)
+                            } else {
+                                style.border_l_2().border_color(t.accent)
+                            }
+                        } else {
+                            style
+                        }
+                    }),
             )
             .context_menu(move |menu, _, cx| tab_menu(menu, &menu_frame, &menu_target, cx))
             .occlude(true)
@@ -364,8 +470,45 @@ impl Render for TabStrip {
                         .into_any_element(),
                 );
             }
-            children.push(self.tab(tab, cx).into_any_element());
+            children.push(self.tab(i, tab, cx).into_any_element());
         }
+        let tail = self.tabs.last().map(|last| {
+            let folder = self.folder.clone();
+            let target = last.target.clone();
+            let (check_folder, check_target) = (folder.clone(), target.clone());
+            let (style_folder, style_target) = (folder, target.clone());
+            let frame = self.frame.clone();
+            let tail_id = match self.kind {
+                StripKind::Main => "tabs-tail",
+                StripKind::Chats => "dock-tabs-tail",
+            };
+            div()
+                .debug_selector(move || tail_id.into())
+                .relative()
+                .flex_1()
+                .h_full()
+                .can_drop(move |value, _, _| {
+                    value.downcast_ref::<DragTab>().is_some_and(|drag| can_drop_tab(drag, check_folder.as_deref(), &check_target))
+                })
+                .on_drop(move |drag: &DragTab, _, cx| {
+                    if drag.target.same_group(&target) && drag.target != target {
+                        cx.stop_propagation();
+                        drop_tab(&frame, drag, &target, cx);
+                    }
+                })
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .drag_over::<DragTab>(move |style, drag, _, _| {
+                            if can_drop_tab(drag, style_folder.as_deref(), &style_target) {
+                                style.border_l_2().border_color(t.accent)
+                            } else {
+                                style
+                            }
+                        }),
+                )
+        });
         let close = (self.kind == StripKind::Chats).then(|| {
             let frame = self.frame.clone();
             div().flex().flex_none().items_center().px(px(4.)).child(
@@ -393,7 +536,8 @@ impl Render for TabStrip {
                     .min_w_0()
                     .overflow_x_scroll()
                     .track_scroll(&self.scroll)
-                    .children(children),
+                    .children(children)
+                    .children(tail),
             )
             .children(close)
     }

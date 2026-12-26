@@ -151,6 +151,26 @@ impl Code {
         }
     }
 
+    /// Moves an open document tab to another document's place in the selected folder.
+    pub fn move_doc(&mut self, doc: &Doc, to_doc: &Doc, cx: &mut Context<Self>) -> bool {
+        if doc == to_doc {
+            return false;
+        }
+        let Some(folder) = self.folder.as_ref().and_then(|path| self.folders.get_mut(path)) else {
+            return false;
+        };
+        let (Some(from), Some(to)) = (
+            folder.open.iter().position(|open| open.doc == *doc),
+            folder.open.iter().position(|open| open.doc == *to_doc),
+        ) else {
+            return false;
+        };
+        let entry = folder.open.remove(from);
+        folder.open.insert(to, entry);
+        cx.notify();
+        true
+    }
+
     /// Returns whether a document should receive keyboard focus and clears the request.
     pub fn take_focus(&mut self) -> bool {
         std::mem::take(&mut self.focus_doc)
@@ -419,6 +439,45 @@ pub mod tests {
             // Stale doc list is a no-op.
             code.close_now_many(folder.path(), &[Doc::file("missing")], None, cx);
             assert_eq!(remaining(code), [docs[3].clone(), docs[1].clone()]);
+        });
+    }
+
+    #[gpui::test]
+    fn moving_docs_reorders_and_keeps_front_behind_and_dirty(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("tabs-move", &[]);
+        let code = code_on(&folder, cx);
+        let docs = [Doc::file("a"), Doc::diff("b", false), Doc::file("c")];
+        let remaining = |code: &Code| code.docs().iter().map(|open| (open.doc.clone(), open.dirty)).collect::<Vec<_>>();
+        code.update(cx, |code, cx| {
+            for doc in &docs {
+                code.open(doc.clone(), None, cx);
+            }
+            code.set_dirty(folder.path(), &docs[0], true, cx);
+            code.open(docs[1].clone(), None, cx);
+            assert_eq!(code.front(), Some(&docs[1]));
+
+            // Move right: a -> c.
+            assert!(code.move_doc(&docs[0], &docs[2], cx));
+            assert_eq!(remaining(code), [(docs[1].clone(), false), (docs[2].clone(), false), (docs[0].clone(), true)]);
+            assert_eq!(code.front(), Some(&docs[1]));
+
+            // Move left: a -> b.
+            assert!(code.move_doc(&docs[0], &docs[1], cx));
+            assert_eq!(remaining(code), [(docs[0].clone(), true), (docs[1].clone(), false), (docs[2].clone(), false)]);
+            assert_eq!(code.front(), Some(&docs[1]));
+
+            // Moving while chat is in front preserves `behind`.
+            code.show_chat(cx);
+            assert_eq!(code.front(), None);
+            assert!(code.move_doc(&docs[2], &docs[0], cx));
+            assert_eq!(remaining(code), [(docs[2].clone(), false), (docs[0].clone(), true), (docs[1].clone(), false)]);
+            code.show_doc(cx);
+            assert_eq!(code.front(), Some(&docs[1]));
+
+            // Onto itself or unknown doc: no-op.
+            assert!(!code.move_doc(&docs[1], &docs[1], cx));
+            assert!(!code.move_doc(&Doc::file("missing"), &docs[1], cx));
+            assert!(!code.move_doc(&docs[1], &Doc::file("missing"), cx));
         });
     }
 }

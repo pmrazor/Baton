@@ -119,6 +119,28 @@ impl Tabs {
         }
     }
 
+    /// Moves `key` to `to_key`'s place in the same folder's tab list.
+    /// Hidden (unloaded) keys keep their places relative to neighbours.
+    pub fn move_tab(&mut self, key: &str, to_key: &str, state: &AppState) -> bool {
+        if key == to_key {
+            return false;
+        }
+        let (Some(session), Some(target)) = (state.session(key), state.session(to_key)) else {
+            return false;
+        };
+        let folder = home(session, state);
+        if home(target, state) != folder {
+            return false;
+        }
+        let Some(keys) = self.open.get_mut(folder) else { return false };
+        let (Some(from), Some(to)) = (keys.iter().position(|k| k == key), keys.iter().position(|k| k == to_key)) else {
+            return false;
+        };
+        let item = keys.remove(from);
+        keys.insert(to, item);
+        true
+    }
+
     /// Closes a tab, keeping the conversation. Returns the neighbour to show if it was the shown one.
     #[cfg(test)]
     pub fn close(&mut self, key: &str, state: &AppState) -> Option<String> {
@@ -597,6 +619,51 @@ mod tests {
         let mut tabs = Tabs::default();
         (0..60).for_each(|i| tabs.push_history(&i.to_string()));
         assert_eq!((tabs.history.len(), tabs.at, tabs.history[0].as_str()), (50, 49, "10"));
+    }
+
+    #[test]
+    fn moving_tabs_reorders_within_folder_and_preserves_hidden_and_saved_order() {
+        let mut state = state(vec![
+            session("c:1", "/a", 1),
+            session("c:2", "/a", 2),
+            session("c:3", "/a", 3),
+            session("c:4", "/b", 4),
+        ]);
+        let saved = BTreeMap::from([
+            ("/a".to_owned(), vec!["c:1".to_owned(), "c:hidden".to_owned(), "c:2".to_owned(), "c:3".to_owned()]),
+            ("/b".to_owned(), vec!["c:4".to_owned()]),
+        ]);
+        let mut tabs = Tabs::new(saved, BTreeMap::new());
+        assert_eq!(keys(&tabs, &state), ["c:1", "c:2", "c:3"]);
+
+        // Move right: c:1 lands at c:2's place, keeping c:hidden before c:2.
+        assert!(tabs.move_tab("c:1", "c:2", &state));
+        assert_eq!(keys(&tabs, &state), ["c:2", "c:1", "c:3"]);
+        assert_eq!(tabs.open["/a"], ["c:hidden", "c:2", "c:1", "c:3"]);
+
+        // Move left: c:3 lands at c:2's place, keeping c:hidden ahead of c:3 and c:2.
+        assert!(tabs.move_tab("c:3", "c:2", &state));
+        assert_eq!(keys(&tabs, &state), ["c:3", "c:2", "c:1"]);
+        assert_eq!(tabs.open["/a"], ["c:hidden", "c:3", "c:2", "c:1"]);
+
+        // Onto itself, unknown key, or another folder: no change.
+        assert!(!tabs.move_tab("c:2", "c:2", &state));
+        assert!(!tabs.move_tab("c:missing", "c:2", &state));
+        assert!(!tabs.move_tab("c:2", "c:missing", &state));
+        assert!(!tabs.move_tab("c:hidden", "c:2", &state));
+        assert!(!tabs.move_tab("c:1", "c:4", &state));
+        assert!(!tabs.move_tab("c:4", "c:1", &state));
+        assert_eq!(tabs.open["/a"], ["c:hidden", "c:3", "c:2", "c:1"]);
+
+        // Order survives to_save -> new.
+        let (saved_open, saved_last) = tabs.to_save(&state);
+        assert_eq!(saved_open["/a"], ["c:hidden", "c:3", "c:2", "c:1"]);
+        let restored = Tabs::new(saved_open, saved_last);
+        assert_eq!(keys(&restored, &state), ["c:3", "c:2", "c:1"]);
+
+        // Loading the hidden conversation reveals it in its preserved place.
+        state.sessions.push(session("c:hidden", "/a", 0));
+        assert_eq!(keys(&restored, &state), ["c:hidden", "c:3", "c:2", "c:1"]);
     }
 
     #[test]

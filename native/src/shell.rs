@@ -89,6 +89,11 @@ enum Content {
     NoChat,
 }
 
+/// Faint app logo shown in empty cards.
+fn empty_logo(cx: &App) -> Svg {
+    svg().path(shell_menu::LOGO).size(px(144.)).text_color(tokens(cx).muted).opacity(0.18)
+}
+
 /// Empty state for no open conversation, shared by the content card and the right dock.
 pub(super) fn no_chat_view(frame: Entity<Frame>, cx: &App) -> AnyElement {
     div()
@@ -101,7 +106,7 @@ pub(super) fn no_chat_view(frame: Entity<Frame>, cx: &App) -> AnyElement {
         .p(px(24.))
         .text_center()
         .line_height(relative(1.6))
-        .child(div().text_color(tokens(cx).muted).child("열린 대화가 없어요."))
+        .child(empty_logo(cx))
         .child(
             Button::new("first-chat")
                 .debug_selector(|| "first-chat".into())
@@ -711,10 +716,7 @@ impl Shell {
                 None => div().into_any_element(),
             },
             Content::Doc(_) => self.code.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
-            Content::NoDoc => middle()
-                .debug_selector(|| "no-doc".into())
-                .child(svg().path(shell_menu::LOGO).size(px(144.)).text_color(muted).opacity(0.18))
-                .into_any_element(),
+            Content::NoDoc => middle().debug_selector(|| "no-doc".into()).child(empty_logo(cx)).into_any_element(),
             Content::NoChat => no_chat_view(frame, cx),
         }
     }
@@ -2235,6 +2237,94 @@ mod tests {
         cx.update(|window, cx| shell_menu::close_docs(&app.frame, &Doc::file("missing.rs"), crate::terminal_panel::Close::All, window, cx));
         cx.run_until_parked();
         assert_eq!(ids(cx), before);
+    }
+
+    #[gpui::test]
+    fn dragging_tabs_reorders_within_group_and_keeps_active_tab(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("shell-tab-drag", &[("a.rs", "fn a() {}\n"), ("b.rs", "fn b() {}\n"), ("c.rs", "fn c() {}\n")]);
+        let (app, cx) = open(sample_in(&folder), cx);
+        cx.simulate_resize(size(px(1400.), px(800.)));
+        cx.run_until_parked();
+        let strip = app.shell.read_with(cx, |shell, _| shell.strip.clone());
+        let dock_strip = app.shell.read_with(cx, |shell, _| shell.dock_strip.clone());
+        let ids = |cx: &mut VisualTestContext| strip.read_with(cx, |strip, _| strip.ids());
+        let active = |cx: &mut VisualTestContext| strip.read_with(cx, |strip, _| strip.active());
+        let drag = |from_sel: &'static str, to_sel: &'static str, cx: &mut VisualTestContext| {
+            let from = cx.debug_bounds(from_sel).unwrap_or_else(|| panic!("{from_sel} is not drawn")).center();
+            let to = cx.debug_bounds(to_sel).unwrap_or_else(|| panic!("{to_sel} is not drawn")).center();
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+            cx.run_until_parked();
+        };
+
+        app.click("chat-codex:2", MouseButton::Left, cx);
+        app.click("chat-antigravity:3", MouseButton::Left, cx);
+        app.click("chat-claude:4", MouseButton::Left, cx);
+        app.open_file("a.rs", cx);
+        app.open_file("b.rs", cx);
+        app.open_file("c.rs", cx);
+        assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4", "doc-a.rs", "doc-b.rs", "doc-c.rs"]);
+        assert_eq!(active(cx), ["doc-c.rs"]);
+
+        // Dragging an inactive chat tab right onto another chat tab reorders and keeps doc-c.rs active.
+        drag("tab-codex:2", "tab-claude:4", cx);
+        assert_eq!(ids(cx), ["tab-antigravity:3", "tab-claude:4", "tab-codex:2", "doc-a.rs", "doc-b.rs", "doc-c.rs"]);
+        assert_eq!(active(cx), ["doc-c.rs"]);
+        assert_eq!(app.content(cx), Content::Doc(Doc::file("c.rs")));
+
+        // Dragging a chat tab left onto another chat tab reorders and keeps active tab.
+        drag("tab-codex:2", "tab-antigravity:3", cx);
+        assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4", "doc-a.rs", "doc-b.rs", "doc-c.rs"]);
+        assert_eq!(active(cx), ["doc-c.rs"]);
+
+        // Dragging a chat tab onto a file tab (and vice versa) changes nothing.
+        drag("tab-codex:2", "doc-a.rs", cx);
+        assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4", "doc-a.rs", "doc-b.rs", "doc-c.rs"]);
+        assert_eq!(active(cx), ["doc-c.rs"]);
+        drag("doc-a.rs", "tab-codex:2", cx);
+        assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4", "doc-a.rs", "doc-b.rs", "doc-c.rs"]);
+        assert_eq!(active(cx), ["doc-c.rs"]);
+
+        // Dragging a file tab onto another file tab reorders and keeps active tab.
+        drag("doc-a.rs", "doc-b.rs", cx);
+        assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4", "doc-b.rs", "doc-a.rs", "doc-c.rs"]);
+        assert_eq!(active(cx), ["doc-c.rs"]);
+
+        // Dropping a file tab on the empty trailing space moves it to the end; chat tab does nothing there.
+        drag("tab-codex:2", "tabs-tail", cx);
+        assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4", "doc-b.rs", "doc-a.rs", "doc-c.rs"]);
+        drag("doc-b.rs", "tabs-tail", cx);
+        assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4", "doc-a.rs", "doc-c.rs", "doc-b.rs"]);
+        assert_eq!(active(cx), ["doc-c.rs"]);
+
+        // Dragging a tab out and dropping back onto itself neither reorders nor activates it.
+        let from = cx.debug_bounds("tab-codex:2").unwrap().center();
+        let over = cx.debug_bounds("tab-claude:4").unwrap().center();
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(over, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(from, MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(from, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+        assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "tab-claude:4", "doc-a.rs", "doc-c.rs", "doc-b.rs"]);
+        assert_eq!(active(cx), ["doc-c.rs"]);
+
+        // A plain click still opens a tab, and "왼쪽 닫기" follows the new order.
+        app.click("tab-antigravity:3", MouseButton::Left, cx);
+        assert_eq!(active(cx), ["tab-antigravity:3"]);
+        assert_eq!(app.content(cx), Content::Chat("antigravity:3".into()));
+        drag("tab-claude:4", "tab-codex:2", cx);
+        assert_eq!(ids(cx), ["tab-claude:4", "tab-codex:2", "tab-antigravity:3", "doc-a.rs", "doc-c.rs", "doc-b.rs"]);
+        assert_eq!(active(cx), ["tab-antigravity:3"]);
+        tab_menu_pick(&app, "tab-codex:2", "down down down enter", cx);
+        assert_eq!(ids(cx), ["tab-codex:2", "tab-antigravity:3", "doc-a.rs", "doc-c.rs", "doc-b.rs"]);
+
+        // Split mode: dock strip also reorders chat tabs via drag.
+        app.click("toggle-chat-beside", MouseButton::Left, cx);
+        assert_eq!(dock_strip.read_with(cx, |s, _| s.ids()), ["tab-codex:2", "tab-antigravity:3"]);
+        drag("tab-codex:2", "tab-antigravity:3", cx);
+        assert_eq!(dock_strip.read_with(cx, |s, _| s.ids()), ["tab-antigravity:3", "tab-codex:2"]);
+        assert_eq!(dock_strip.read_with(cx, |s, _| s.active()), ["tab-antigravity:3"]);
     }
 
     #[gpui::test]
