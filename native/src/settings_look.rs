@@ -134,7 +134,7 @@ impl Render for LookPanel {
             .gap(px(16.))
             .child(self.font_size_picker(cx))
             .when(themes::entries(cx).is_empty(), |panel| {
-                let hint = settings::note("설정 → 확장에서 테마를 설치할 수 있어요", cx);
+                let hint = settings::note("왼쪽 확장 탭에서 테마를 설치할 수 있어요", cx);
                 panel.child(hint.debug_selector(|| "theme-hint".into()))
             })
             .child(self.picker(Scheme::Light, "밝은 화면일 때", cx))
@@ -145,9 +145,39 @@ impl Render for LookPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{extensions_store::ExtensionsStore, extensions_panel::tests::FakeApi, themes::tests::extension};
     use gpui_component::{ActiveTheme as _, Root};
     use serde_json::json;
-    use std::prelude::v1::test;
+    use std::{prelude::v1::test, rc::Rc};
+
+    #[gpui::test]
+    fn the_look_tab_offers_the_installed_themes(cx: &mut TestAppContext) {
+        cx.update(gpui_component::init);
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            theme::apply(window, cx);
+            Root::new(cx.new(|cx| LookPanel::new(window, cx)), window, cx)
+        });
+        cx.run_until_parked();
+        let shown = |selector: &'static str, cx: &mut VisualTestContext| cx.debug_bounds(selector).is_some();
+        let click = |selector: &'static str, cx: &mut VisualTestContext| {
+            let place = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} not drawn")).center();
+            cx.simulate_click(place, Modifiers::default());
+            cx.run_until_parked();
+        };
+        assert!(shown("theme-hint", cx) && shown("theme-light-default", cx) && shown("theme-dark-default", cx));
+
+        let api = Rc::new(FakeApi::default());
+        *api.installed.borrow_mut() = vec![extension("theme-nord")];
+        let store = cx.update(|_, cx| cx.new(|_| ExtensionsStore::default()));
+        store.update(cx, |store, cx| store.connect(api, cx));
+        cx.run_until_parked();
+        assert!(!shown("theme-hint", cx) && !shown("theme-light-credit", cx));
+        click("theme-light-theme-nord:nord", cx);
+        assert!(shown("theme-light-credit", cx) && !shown("theme-dark-credit", cx));
+        assert!(cx.update(|_, cx| tokens(cx).bg == gpui::rgb(0x2e3440)));
+        click("theme-light-default", cx);
+        assert!(cx.update(|_, cx| tokens(cx).bg == gpui::rgb(0xffffff)));
+    }
 
     #[gpui::test]
     fn font_size_buttons_and_keys_update_theme_and_prefs(cx: &mut TestAppContext) {

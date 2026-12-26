@@ -40,7 +40,7 @@ pub struct Saved {
     /// `None`: the default width.
     pub side_width: Option<Pixels>,
     /// The order of the side view icons in the left bar.
-    pub side_order: [SideView; 4],
+    pub side_order: [SideView; 5],
     /// Default beside mode for folders without a saved layout (also read from old `shell.json`).
     pub chat_beside: bool,
     /// Legacy dock width from old `shell.json`; `None` uses the default.
@@ -173,7 +173,7 @@ impl Saved {
 }
 
 /// Parses `side.order`: ignores unknown or duplicate ids and appends missing views in default order.
-fn parse_side_order(value: Option<&Value>) -> [SideView; 4] {
+fn parse_side_order(value: Option<&Value>) -> [SideView; 5] {
     let mut order = SideView::ALL;
     let Some(items) = value.and_then(Value::as_array) else { return order };
     let mut len = 0;
@@ -274,12 +274,12 @@ mod tests {
             side: None,
             last_side: SideView::Git,
             side_width: Some(px(300.)),
-            side_order: [SideView::Git, SideView::Files, SideView::History, SideView::Search],
+            side_order: [SideView::Git, SideView::Files, SideView::History, SideView::Search, SideView::Extensions],
             chat_beside: true,
             dock_width: Some(px(420.)),
         };
         let encoded = saved.to_json();
-        assert_eq!(encoded["side"]["order"], json!(["git", "files", "history", "search"]));
+        assert_eq!(encoded["side"]["order"], json!(["git", "files", "history", "search", "extensions"]));
         let read = Saved::parse(&encoded);
         assert_eq!((read.tabs, read.last_shown, read.docs), (saved.tabs, saved.last_shown, saved.docs));
         assert_eq!(read.layouts, saved.layouts);
@@ -305,15 +305,24 @@ mod tests {
         }
         assert_eq!(
             parse_side_order(Some(&json!(["history", "git", "search", "files"]))),
-            [SideView::History, SideView::Git, SideView::Search, SideView::Files]
+            [SideView::History, SideView::Git, SideView::Search, SideView::Files, SideView::Extensions]
         );
         assert_eq!(
             parse_side_order(Some(&json!(["git", "mail", 3, null, "git", "files"]))),
-            [SideView::Git, SideView::Files, SideView::Search, SideView::History]
+            [SideView::Git, SideView::Files, SideView::Search, SideView::History, SideView::Extensions]
         );
         assert_eq!(
             parse_side_order(Some(&json!(["search", "files", "git"]))),
-            [SideView::Search, SideView::Files, SideView::Git, SideView::History]
+            [SideView::Search, SideView::Files, SideView::Git, SideView::History, SideView::Extensions]
+        );
+        // Saved before there were extensions.
+        assert_eq!(
+            parse_side_order(Some(&json!(["history", "git", "search", "files"]))).last(),
+            Some(&SideView::Extensions)
+        );
+        assert_eq!(
+            parse_side_order(Some(&json!(["extensions", "git"]))),
+            [SideView::Extensions, SideView::Git, SideView::Files, SideView::Search, SideView::History]
         );
     }
 

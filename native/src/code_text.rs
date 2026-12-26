@@ -32,6 +32,10 @@ pub fn language(path: &str) -> &'static str {
         Some("toml") => "toml",
         Some("yaml" | "yml") => "yaml",
         Some("diff" | "patch") => "diff",
+        Some("go") => "go",
+        Some("c" | "h") => "c",
+        Some("cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx") => "cpp",
+        Some("lua") => "lua",
         _ => "text",
     }
 }
@@ -355,6 +359,10 @@ mod tests {
             ("Cargo.lock", "toml"),
             ("a/.zshrc", "bash"),
             ("x.patch", "diff"),
+            ("a/main.go", "go"),
+            ("x.H", "c"),
+            ("x.hpp", "cpp"),
+            ("x.lua", "lua"),
             ("LICENSE", "text"),
             ("a.rs/data", "text"),
         ] {

@@ -1,8 +1,8 @@
 //! The dialog that opens a file or a conversation of the folder by name, or goes to a line. After `>`
 //! it lists commands ([`crate::commands`]), after `#` messages of past conversations
-//! ([`crate::chat_search`]). `quick_open_rows.rs` draws it.
+//! ([`crate::chat_search`]), after `@` and `%` symbols (`quick_open_places.rs`). `quick_open_rows.rs` draws it.
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{collections::HashSet, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{prelude::*, *};
 use gpui_component::{
@@ -20,6 +20,11 @@ use crate::{
     shell_tabs::home,
     store::StoreEvent,
 };
+
+#[path = "quick_open_places.rs"]
+mod places;
+
+pub use places::open_places;
 
 const LIMIT: usize = 50;
 /// Main-thread time one step of reading the conversations may take, and the pause after it.
@@ -43,6 +48,12 @@ pub(crate) enum Target {
     Message(usize, Option<usize>),
     /// Lists the rest of its hits.
     More(usize),
+    /// A symbol of the file in front.
+    Symbol(usize),
+    /// A symbol found in the folder.
+    FolderSymbol(usize),
+    /// One of the places that were given.
+    Place(usize),
 }
 
 #[derive(Clone)]
@@ -79,6 +90,9 @@ pub(crate) enum Mode {
     Names,
     Commands,
     Chats,
+    /// Symbols of the file in front, and of the folder.
+    Symbols,
+    FolderSymbols,
 }
 
 /// The mode and the query without the character for it.
@@ -87,6 +101,10 @@ pub(crate) fn mode_of(query: &str) -> (Mode, &str) {
         (Mode::Commands, rest.trim())
     } else if let Some(rest) = query.strip_prefix('#') {
         (Mode::Chats, rest.trim())
+    } else if let Some(rest) = query.strip_prefix('@') {
+        (Mode::Symbols, rest.trim())
+    } else if let Some(rest) = query.strip_prefix('%') {
+        (Mode::FolderSymbols, rest.trim())
     } else {
         (Mode::Names, query)
     }
@@ -156,6 +174,7 @@ pub(crate) struct QuickOpen {
     /// The conversations that list all their hits.
     unfolded: HashSet<String>,
     index: Index,
+    pub(crate) symbols: places::Symbols,
     /// Conversations are being read into `index`. Unlike a ranking it isn't dropped when more is typed.
     reading: Option<Task<()>>,
     /// The ranking for what is typed now; replacing it drops an older one's result.
@@ -173,7 +192,7 @@ pub fn toggle(frame: &Entity<Frame>, window: &mut Window, cx: &mut App) {
     open(frame, "", window, cx);
 }
 
-/// Opens the dialog with `start` typed: `>`, `#`, `:` or nothing. If it is open it turns to that, or
+/// Opens the dialog with `start` typed: `>`, `#`, `:`, `@`, `%` or nothing. If it is open it turns to that, or
 /// closes if it shows that already.
 pub fn open(frame: &Entity<Frame>, start: &'static str, window: &mut Window, cx: &mut App) {
     let frame = frame.clone();
@@ -242,7 +261,7 @@ impl QuickOpen {
         sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
         let chats = sessions.iter().map(|s| (s.key.clone(), s.title.clone())).collect();
 
-        let placeholder = "파일, 대화 검색 · > 명령 · :줄 번호 · # 대화 내용";
+        let placeholder = "파일, 대화 검색 · > 명령 · :줄 번호 · @ 심볼 · # 대화 내용";
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let subscriptions = [
             cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
@@ -268,7 +287,7 @@ impl QuickOpen {
                         Ok(files) => this.files = Arc::new(files),
                         Err(error) => this.error = Some(error.message),
                     }
-                    if this.mode(cx) == Mode::Names {
+                    if this.mode(cx) == Mode::Names && this.symbols.places.is_none() {
                         this.refresh(window, cx);
                     }
                 });
@@ -293,6 +312,7 @@ impl QuickOpen {
             found: Found::default(),
             unfolded: HashSet::new(),
             index: Index::default(),
+            symbols: places::Symbols::default(),
             reading: None,
             ranking: None,
             chosen_early: false,
@@ -344,6 +364,9 @@ impl QuickOpen {
         if mode != Mode::Names {
             self.line = None;
         }
+        if let Some(places) = self.symbols.places.clone() {
+            return self.find_places(&typed, &places);
+        }
         match mode {
             Mode::Names => self.find_names(query, window, cx),
             Mode::Commands => {
@@ -356,6 +379,8 @@ impl QuickOpen {
                 self.commands = found.into_iter().map(|(command, _)| command).collect();
             }
             Mode::Chats => self.find_chats(query.to_owned(), window, cx),
+            Mode::Symbols => self.find_file_symbols(query, window, cx),
+            Mode::FolderSymbols => self.find_folder_symbols(query.to_owned(), window, cx),
         }
     }
 
@@ -481,7 +506,8 @@ impl QuickOpen {
     }
 
     pub(crate) fn choose(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ranking.is_some() || (self.reading.is_some() && self.mode(cx) == Mode::Chats) {
+        let asking = self.mode(cx) == Mode::Symbols && self.is_asking();
+        if asking || self.ranking.is_some() || (self.reading.is_some() && self.mode(cx) == Mode::Chats) {
             self.chosen_early = true;
             return;
         }
@@ -499,6 +525,7 @@ impl QuickOpen {
             }
             _ => {}
         }
+        let found = self.chosen_place(&hit.target, cx);
         let command = self.commands.iter().find(|command| hit.target == Target::Command(command.id.clone())).cloned();
         let message = match hit.target {
             Target::Message(group, message) => {
@@ -518,6 +545,9 @@ impl QuickOpen {
         }
         if self.code.read(cx).folder() != self.folder.as_deref() {
             return;
+        }
+        if let Some((path, place)) = found {
+            return self.code.update(cx, |code, cx| code.open(Doc::file(path), place, cx));
         }
         let place = self.line.map(|line| Place { line, column: 1 });
         match hit.target {

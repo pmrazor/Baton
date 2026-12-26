@@ -411,6 +411,9 @@ impl FileTree {
             | CodeEvent::RevertChange
             | CodeEvent::SendSelectionToChat
             | CodeEvent::SendToChat(_)
+            | CodeEvent::Note(_)
+            | CodeEvent::Language(_)
+            | CodeEvent::Places(_)
             | CodeEvent::Problem(_) => {}
         }
     }

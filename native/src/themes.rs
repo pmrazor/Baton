@@ -12,8 +12,8 @@ use gpui::{App, Global, Rgba, SharedString, Task, hsla, rgba};
 use serde_json::{Map, Value, json};
 
 use crate::{
+    extensions_store::ExtensionsApi,
     prefs::Prefs,
-    settings_extensions::ExtensionsApi,
     theme::{self, Look, Tokens},
 };
 
@@ -319,8 +319,10 @@ pub struct Themes {
     /// `None` until they were read.
     installed: Option<Vec<InstalledExtension>>,
     entries: Vec<ThemeEntry>,
-    /// Counts the times the list was asked for, so that an older answer doesn't replace a newer one.
+    /// Counts the times the list was asked for, and which of those answers is in use, so that an older
+    /// one doesn't replace a newer one.
     asked: u64,
+    answered: u64,
 }
 
 impl Global for Themes {}
@@ -366,7 +368,9 @@ pub fn reload(api: &Rc<dyn ExtensionsApi>, cx: &mut App) -> Task<Result<(), Stri
     cx.spawn(async move |cx| {
         let list = list.await?;
         cx.update(|cx| {
-            if cx.global::<Themes>().asked == asked {
+            // Not only the latest one: whoever asked goes on to use what came.
+            if asked > cx.global::<Themes>().answered {
+                cx.default_global::<Themes>().answered = asked;
                 set_installed(list, cx);
             }
         });

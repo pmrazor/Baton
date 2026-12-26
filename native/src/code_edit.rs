@@ -50,7 +50,8 @@ pub fn comment_style(language: &str, path: &str) -> Option<CommentStyle> {
         return Some(CommentStyle::Line("//"));
     }
     match language {
-        "rust" | "typescript" | "tsx" | "javascript" | "json" => Some(CommentStyle::Line("//")),
+        "rust" | "typescript" | "tsx" | "javascript" | "json" | "go" | "c" | "cpp" => Some(CommentStyle::Line("//")),
+        "lua" => Some(CommentStyle::Line("--")),
         "python" | "bash" | "yaml" | "toml" => Some(CommentStyle::Line("#")),
         "css" => Some(CommentStyle::Block("/*", "*/")),
         "html" | "markdown" => Some(CommentStyle::Block("<!--", "-->")),

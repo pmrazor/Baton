@@ -8,8 +8,9 @@ use serde_json::Value;
 
 use crate::{
     about::REPO_URL,
-    code::CodeEvent,
+    code::{CodeEvent, DocKind},
     code_edit::EditCommand,
+    code_lsp::LanguageCommand,
     fuzzy,
     import_dialog,
     panes::Zone,
@@ -103,7 +104,7 @@ fn has_file(frame: &Frame, cx: &App) -> bool {
 }
 
 fn has_doc(frame: &Frame, cx: &App) -> bool {
-    frame.code.read(cx).front().is_some()
+    frame.code.read(cx).front().is_some_and(|doc| doc.kind != DocKind::Extension)
 }
 
 /// Every command, in the order of the React app; those it has only for its menu bar come last.
@@ -185,6 +186,10 @@ fn all(frame: &Frame, cx: &App) -> Vec<Command> {
         on_frame("tab.logs", "탭", "로그 탭으로 이동", |frame, cx| frame.open_panel(PanelTab::Logs, cx))
             .words("logs output tab")
             .when(has_chat),
+        on_frame("view.problems", "보기", "문제 보기", |frame, cx| frame.open_panel(PanelTab::Problems, cx))
+            .words("problems errors warnings diagnostics 문제 오류 경고 탭")
+            .keys("⌘⇧M", "Ctrl+Shift+M")
+            .when(has_folder),
         on_frame("view.files", "보기", "익스플로러 보기", |frame, cx| frame.go_to_side(SideView::Files, cx))
             .words("files explorer tree sidebar")
             .keys("⌘⇧E", "Ctrl+Shift+E")
@@ -200,6 +205,9 @@ fn all(frame: &Frame, cx: &App) -> Vec<Command> {
         on_frame("view.history", "보기", "히스토리 보기", |frame, cx| frame.go_to_side(SideView::History, cx))
             .words("history modified recent edits 히스토리 수정 기록")
             .when(has_folder),
+        on_frame("view.extensions", "보기", "확장 보기", |frame, cx| frame.go_to_side(SideView::Extensions, cx))
+            .words("extensions plugins themes language server 확장 테마 언어 서버")
+            .keys("⌘⇧X", "Ctrl+Shift+X"),
         on_frame("view.toggleSidebar", "보기", "사이드바 토글", Frame::toggle_side)
             .words("sidebar toggle 사이드바")
             .keys("⌘B", "Ctrl+B")
@@ -221,6 +229,14 @@ fn all(frame: &Frame, cx: &App) -> Vec<Command> {
             .when(|frame, cx| frame.tabs.can_step(false, &frame.store.read(cx).state)),
         box_with("center.files", "이동", "파일로 이동…", "").words("file quick open").keys("⌘P", "Ctrl+P").when(has_folder),
         box_with("center.line", "이동", "줄로 이동…", ":").words("line goto").when(has_file),
+        box_with("center.symbol", "이동", "파일의 함수·심볼로 이동…", "@")
+            .words("symbol function outline goto 함수 심볼 개요 @")
+            .keys("⌘⇧O", "Ctrl+Shift+O")
+            .when(has_file),
+        box_with("center.folderSymbol", "이동", "프로젝트 심볼 검색…", "%")
+            .words("workspace symbol search function class 심볼 함수 찾기 %")
+            .keys("⌘T", "Ctrl+T")
+            .when(has_folder),
         on_frame("workspace.add", "워크스페이스", "폴더 열기…", Frame::pick_folder)
             .words("folder workspace open")
             .keys("⌘O", "Ctrl+O"),
@@ -276,6 +292,29 @@ fn all(frame: &Frame, cx: &App) -> Vec<Command> {
             .when(has_doc),
         in_editor("editor.revertChange", "이 변경 되돌리기", CodeEvent::RevertChange)
             .words("revert undo change hunk git 되돌리기"),
+        in_editor("editor.nextProblem", "다음 문제로 이동", CodeEvent::Language(LanguageCommand::NextProblem))
+            .words("next problem error warning diagnostic 문제 오류")
+            .keys("F8", "F8"),
+        in_editor("editor.prevProblem", "이전 문제로 이동", CodeEvent::Language(LanguageCommand::PrevProblem))
+            .words("prev previous problem error warning diagnostic 문제 오류")
+            .keys("⇧F8", "Shift+F8"),
+        in_editor("editor.definition", "정의로 이동", CodeEvent::Language(LanguageCommand::Definition))
+            .words("go to definition declaration 정의 선언")
+            .keys("F12", "F12"),
+        in_editor("editor.references", "참조 찾기", CodeEvent::Language(LanguageCommand::References))
+            .words("find references usages 참조 사용")
+            .keys("⇧F12", "Shift+F12"),
+        in_editor("editor.rename", "이름 바꾸기…", CodeEvent::Language(LanguageCommand::Rename))
+            .words("rename symbol refactor 이름 변경")
+            .keys("F2", "F2"),
+        in_editor("editor.format", "문서 서식 맞추기", CodeEvent::Language(LanguageCommand::Format))
+            .words("format document prettier rustfmt 서식 정렬")
+            .keys("⇧⌥F", "Shift+Alt+F"),
+        in_editor("editor.complete", "자동 완성 열기", CodeEvent::Language(LanguageCommand::Complete))
+            .words("suggest completion autocomplete intellisense 자동 완성 제안")
+            .keys("⌃Space", "Ctrl+Space"),
+        in_editor("editor.restartServers", "언어 서버 다시 시작", CodeEvent::Language(LanguageCommand::Restart))
+            .words("restart language server lsp 언어 서버"),
         in_editor("editor.sendToChat", "선택한 코드를 채팅으로 보내기", CodeEvent::SendSelectionToChat)
             .words("send selection chat composer code 채팅 보내기")
             .keys("⌘L", "Ctrl+L"),

@@ -16,6 +16,8 @@ use gpui_kit_assets::IconName;
 use crate::{
     chat_pane::{COLUMN, OpenDiff},
     chat_tool::{Details, ToolHost, details, has_details, tool_row},
+    lsp::{Lsp, LspUpdate},
+    problems_view::{self, ProblemsView},
     shell_frame::{Frame, PanelTab},
     shell_menu::icon_button,
     shell_strip::RADIUS,
@@ -39,14 +41,16 @@ pub struct PanelHead {
     frame: Entity<Frame>,
     tab: PanelTab,
     started: bool,
+    /// Errors and warnings in the folder.
+    problems: usize,
     #[cfg(test)]
     pub renders: usize,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl PanelHead {
     pub fn new(frame: Entity<Frame>, cx: &mut Context<Self>) -> Self {
-        let _subscription = cx.observe(&frame, |this, frame, cx| {
+        let follow = cx.observe(&frame, |this, frame, cx| {
             let frame = frame.read(cx);
             let now = (frame.panel_tab, started(frame, cx).is_some());
             if now != (this.tab, this.started) {
@@ -54,14 +58,32 @@ impl PanelHead {
                 cx.notify();
             }
         });
+        let code = frame.read(cx).code.clone();
+        let mut _subscriptions = vec![follow, cx.observe(&code, |this, _, cx| this.count_problems(cx))];
+        _subscriptions.extend(Lsp::global(cx).map(|lsp| {
+            cx.subscribe(&lsp, |this, _, update: &LspUpdate, cx| {
+                if matches!(update, LspUpdate::Problems { .. }) {
+                    this.count_problems(cx);
+                }
+            })
+        }));
+        let problems = problems_view::count(code.read(cx).folder(), cx);
         let (tab, started) = (frame.read(cx).panel_tab, started(frame.read(cx), cx).is_some());
         Self {
             frame,
             tab,
             started,
+            problems,
             #[cfg(test)]
             renders: 0,
-            _subscription,
+            _subscriptions,
+        }
+    }
+
+    fn count_problems(&mut self, cx: &mut Context<Self>) {
+        let now = problems_view::count(self.frame.read(cx).code.read(cx).folder(), cx);
+        if std::mem::replace(&mut self.problems, now) != now {
+            cx.notify();
         }
     }
 }
@@ -74,11 +96,12 @@ impl Render for PanelHead {
         }
         let t = tokens(cx);
         let tabs = PanelTab::ALL.map(|tab| {
-            let (active, disabled) = (tab == self.tab, tab != PanelTab::Terminal && !self.started);
+            let (active, disabled) = (tab == self.tab, tab.needs_chat() && !self.started);
             let label = match tab {
                 PanelTab::Terminal => "터미널",
                 PanelTab::Activity => "활동",
                 PanelTab::Logs => "로그",
+                PanelTab::Problems => "문제",
             };
             div()
                 .id(tab.id())
@@ -102,6 +125,10 @@ impl Render for PanelHead {
                     })),
                 })
                 .child(label)
+                .when(tab == PanelTab::Problems && self.problems > 0, |d| {
+                    let count = div().ml(px(5.)).px(px(5.)).rounded(px(999.)).bg(t.surface_2).text_size(text(11.));
+                    d.child(count.child(self.problems.to_string()))
+                })
         });
         let close = icon_button("close-panel", IconName::Close, 14., 26., cx)
             .cursor_pointer()
@@ -129,6 +156,7 @@ enum Shown {
     /// The view and what forwards the files clicked in it.
     Activity { view: Entity<ActivityView>, _clicks: Subscription },
     Logs(Entity<LogsView>),
+    Problems(Entity<ProblemsView>),
 }
 
 pub struct PanelPage {
@@ -161,6 +189,10 @@ impl PanelPage {
             (None, _) => match self.shown {
                 Shown::Nothing => return,
                 _ => Shown::Nothing,
+            },
+            (Some(PanelTab::Problems), _) => match self.shown {
+                Shown::Problems(_) => return,
+                _ => Shown::Problems(cx.new(|cx| ProblemsView::new(code, cx))),
             },
             (Some(_), None) => match self.shown {
                 Shown::NoChat => return,
@@ -204,6 +236,7 @@ impl Render for PanelPage {
                 .child("표시할 대화가 없어요."),
             Shown::Activity { view, .. } => page.child(view.clone()),
             Shown::Logs(view) => page.child(view.clone()),
+            Shown::Problems(view) => page.child(view.clone()),
         }
     }
 }
@@ -699,6 +732,34 @@ mod tests {
         let (agent_id, session_id) = ("codex".to_owned(), "2".to_owned());
         let update = baton_model::AgentUpdate { agent_id, profile_id: "default".into(), session_id, update };
         apply(store, Action::Update(update), cx);
+    }
+
+    #[gpui::test]
+    fn problems_are_counted_and_shown_without_a_chat(cx: &mut TestAppContext) {
+        use crate::lsp::tests::{install, problem, tell};
+        use baton_bridge::lsp::types::DiagnosticSeverity;
+
+        cx.update(gpui_component::init);
+        let (lsp, _) = install(cx);
+        let mut state = baton_model::AppState::default();
+        state.workspace = Some("/work".into());
+        let store = cx.new(|_| Store::offline(state));
+        let frame = cx.new(|cx| Frame::new(store, Saved { panel_open: true, ..Saved::default() }, None, cx));
+        frame.update(cx, |frame, cx| frame.code.update(cx, |code, cx| code.set_folder(Some("/work".into()), cx)));
+        let (head, cx) = cx.add_window_view(|_, cx| PanelHead::new(frame.clone(), cx));
+        cx.run_until_parked();
+        let error = || vec![problem((0, 0), (0, 1), DiagnosticSeverity::ERROR, "bad")];
+        tell(&lsp, "/work", "a.rs", error(), cx);
+        tell(&lsp, "/elsewhere", "a.rs", error(), cx);
+        assert_eq!(head.read_with(cx, |head, _| head.problems), 1);
+
+        let mut click = |name| {
+            let bounds = cx.debug_bounds(name).unwrap();
+            cx.simulate_click(bounds.center(), Modifiers::default());
+            frame.read_with(cx, |frame, _| frame.panel_tab)
+        };
+        assert_eq!(click("panel-activity"), PanelTab::Terminal, "needs a chat");
+        assert_eq!(click("panel-problems"), PanelTab::Problems);
     }
 
     #[gpui::test]

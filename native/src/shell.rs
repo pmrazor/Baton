@@ -21,6 +21,8 @@ use crate::{
     code::{Code, CodeEvent, is_within},
     code_view::{CodeView, DocPane},
     edition,
+    extension_page::ExtensionPage,
+    extensions_panel::{self, ExtensionsView},
     file_tree::FileTree,
     git_panel::GitPanel,
     history_panel::HistoryPanel,
@@ -43,7 +45,6 @@ use crate::{
     terminal_panel::{CONTENT_MIN, DEFAULT_HEIGHT, GAP, MIN_HEIGHT, TABS_HEIGHT, TerminalPanel, clamp_height},
     terminals::TerminalsEvent,
     theme::{self, text, tokens},
-    themes,
     toast,
     update,
 };
@@ -135,6 +136,8 @@ struct Shell {
     strips: HashMap<Option<GroupId>, Entity<TabStrip>>,
     /// Light per-group views over the single [`CodeView`], plus `None` for the collapsed card.
     doc_panes: HashMap<Option<GroupId>, Entity<DocPane>>,
+    /// In the place of a [`DocPane`] where an extension's page is shown.
+    extension_pages: HashMap<Option<GroupId>, Entity<ExtensionPage>>,
     /// Focus handle and `on_focus_in` subscription per group slot.
     group_focus: HashMap<Option<GroupId>, (FocusHandle, Subscription)>,
     /// What each group slot currently shows, to avoid unnecessary shell redraws.
@@ -155,6 +158,7 @@ struct Shell {
     search: Entity<SearchPanel>,
     git: Entity<GitPanel>,
     history: Entity<HistoryPanel>,
+    extensions: Entity<ExtensionsView>,
     side: Option<SideView>,
     /// Active splitter drag (panel, side bar, or pane divider).
     resizing: Option<ResizeDrag>,
@@ -186,6 +190,7 @@ impl Shell {
         let terminals = frame.read(cx).terminals.clone();
         let code = frame.read(cx).code.clone();
         let history = frame.read(cx).history.clone();
+        let extensions = frame.read(cx).extensions.clone();
         let updates = frame.read(cx).updates.clone();
         let import_offer = frame.read(cx).import_offer.clone();
         let closing = frame.downgrade();
@@ -230,6 +235,7 @@ impl Shell {
             rail: cx.new(|cx| Rail::new(frame.clone(), cx)),
             strips: HashMap::new(),
             doc_panes: HashMap::new(),
+            extension_pages: HashMap::new(),
             group_focus: HashMap::new(),
             pane_bodies: HashMap::new(),
             collapsed: false,
@@ -245,7 +251,8 @@ impl Shell {
             files: cx.new(|cx| FileTree::new(code.clone(), Some(frame.clone()), window, cx)),
             search: cx.new(|cx| SearchPanel::new(code.clone(), window, cx)),
             git: cx.new(|cx| GitPanel::new(code.clone(), window, cx)),
-            history: cx.new(|cx| HistoryPanel::new(history, code, cx)),
+            history: cx.new(|cx| HistoryPanel::new(history, code.clone(), cx)),
+            extensions: cx.new(|cx| ExtensionsView::new(extensions, code, window, cx)),
             side: frame.read(cx).side,
             resizing: None,
             column: Rc::default(),
@@ -268,6 +275,8 @@ impl Shell {
     fn on_code(&mut self, _code: &Entity<Code>, event: &CodeEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             CodeEvent::Problem(message) => toast::push(window, Notification::error(message.clone()), cx),
+            CodeEvent::Note(message) => toast::push(window, Notification::info(message.clone()), cx),
+            CodeEvent::Places(places) => crate::quick_open::open_places(&self.frame, places.clone(), window, cx),
             CodeEvent::RevealInTree { .. } => self.frame.update(cx, |frame, cx| frame.reveal_side(SideView::Files, cx)),
             CodeEvent::Moved { from, to, .. } => {
                 // Keep matching docs recognized as the same open document so focus stays where it is.
@@ -461,11 +470,13 @@ impl Shell {
     fn focus_side(&self, view: SideView, window: &mut Window, cx: &mut Context<Self>) {
         let (files, search, git, history) =
             (self.files.clone(), self.search.clone(), self.git.clone(), self.history.clone());
+        let extensions = self.extensions.clone();
         window.defer(cx, move |window, cx| match view {
             SideView::Files => files.update(cx, |files, cx| files.focus(window, cx)),
             SideView::Search => search.update(cx, |search, cx| search.focus(window, cx)),
             SideView::Git => git.update(cx, |git, cx| git.focus(window, cx)),
             SideView::History => history.update(cx, |history, cx| history.focus(window, cx)),
+            SideView::Extensions => extensions.update(cx, |extensions, cx| extensions.focus(window, cx)),
         });
     }
 
@@ -645,6 +656,7 @@ impl Shell {
             SideView::Search => self.search.clone().into(),
             SideView::Git => self.git.clone().into(),
             SideView::History => self.history.clone().into(),
+            SideView::Extensions => self.extensions.clone().into(),
         };
         let t = tokens(cx);
         // Lines up with the tabs beside it, like `.pro-pane-head`.
@@ -661,12 +673,14 @@ impl Shell {
             .text_size(text(12.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.text_2)
-            .child(match view {
+            .child(div().flex_1().min_w_0().truncate().child(match view {
                 SideView::Files => "익스플로러",
                 SideView::Search => "찾기",
                 SideView::Git => "깃",
                 SideView::History => "히스토리",
-            });
+                SideView::Extensions => "확장",
+            }))
+            .when(view == SideView::Extensions, |head| head.child(extensions_panel::head_buttons(&self.frame, cx)));
         let view = div().flex_1().min_h_0().child(shown.cached(StyleRefinement::default().size_full()));
         // Flexbox keeps the wanted width within what the content leaves.
         div()
@@ -915,7 +929,9 @@ impl Render for Shell {
         let full = Length::from(relative(1.));
         let card = || div().flex().flex_col().border_1().border_color(t.border).rounded(px(10.)).overflow_hidden();
         let panel = !blocked && self.panel_open;
-        let side = self.side.filter(|_| !blocked);
+        // The extensions need no folder.
+        let folderless = self.mode != WindowMode::Starting;
+        let side = self.side.filter(|view| !blocked || (folderless && *view == SideView::Extensions));
         let pane_drag_axis = match &self.resizing {
             Some(ResizeDrag::Pane { axis, .. }) => Some(*axis),
             _ => None,
@@ -1023,6 +1039,7 @@ pub fn run() {
         let terminals = backend.as_ref().map(|(backend, _)| backend.terminals());
         let work = backend.as_ref().map(|(backend, _)| backend.work()).unwrap_or_default();
         let admin = backend.as_ref().map(|(backend, _)| backend.admin());
+        let servers = backend.as_ref().map(|(backend, _)| backend.lsp());
         if let Some(path) = prefs {
             Prefs::load(path, cx);
         }
@@ -1034,9 +1051,14 @@ pub fn run() {
         let saved = writer.as_ref().map(Writer::load).unwrap_or_default();
         let options = window_options(saved.window, cx);
         let frame = cx.new(|cx| Frame::new(store.clone(), saved, writer, cx));
+        // Before the views are made, which look for it, and before the extensions are read.
+        if let Some(servers) = servers {
+            crate::lsp::start(servers, work.clone(), &frame, cx);
+        }
         if let Some(admin) = admin.clone() {
-            // Until this is done, the colours come from the cache.
-            themes::reload(&(Rc::new(admin) as _), cx).detach();
+            // In the background; until it is done, the colours come from the cache.
+            let extensions = frame.read(cx).extensions.clone();
+            extensions.update(cx, |extensions, cx| extensions.connect(Rc::new(admin), cx));
         }
         frame.update(cx, |frame, _| frame.admin = admin);
         shell_menu::install(&frame, cx);
@@ -2450,12 +2472,13 @@ mod tests {
                 (SideView::Search, "side-search"),
                 (SideView::Git, "side-git"),
                 (SideView::History, "side-history"),
+                (SideView::Extensions, "side-extensions"),
             ]
             .into_iter()
             .map(|(view, sel)| (cx.debug_bounds(sel).unwrap_or_else(|| panic!("{sel} is not drawn")).origin.y, view))
             .collect();
             pairs.sort_by(|a, b| f32::from(a.0).total_cmp(&f32::from(b.0)));
-            [pairs[0].1, pairs[1].1, pairs[2].1, pairs[3].1]
+            [pairs[0].1, pairs[1].1, pairs[2].1, pairs[3].1, pairs[4].1]
         };
         let drag = |from_sel: &'static str, to_sel: &'static str, cx: &mut VisualTestContext| {
             let from = cx.debug_bounds(from_sel).unwrap_or_else(|| panic!("{from_sel} is not drawn")).center();
@@ -2472,18 +2495,18 @@ mod tests {
 
         // Dragging down moves the icon to the target's place and does not open the view.
         drag("side-files", "side-git", cx);
-        let after_down = [SideView::Search, SideView::Git, SideView::Files, SideView::History];
+        let after_down = [SideView::Search, SideView::Git, SideView::Files, SideView::History, SideView::Extensions];
         assert_eq!(order(cx), after_down);
         assert_eq!(drawn_order(cx), after_down);
         assert_eq!(side(cx), None);
         assert_eq!(
             app.frame.read_with(cx, |frame, _| frame.saved()["side"]["order"].clone()),
-            serde_json::json!(["search", "git", "files", "history"])
+            serde_json::json!(["search", "git", "files", "history", "extensions"])
         );
 
         // Dragging up moves the icon above the target and does not open the view.
         drag("side-history", "side-search", cx);
-        let after_up = [SideView::History, SideView::Search, SideView::Git, SideView::Files];
+        let after_up = [SideView::History, SideView::Search, SideView::Git, SideView::Files, SideView::Extensions];
         assert_eq!(order(cx), after_up);
         assert_eq!(drawn_order(cx), after_up);
         assert_eq!(side(cx), None);

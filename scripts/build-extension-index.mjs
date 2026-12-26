@@ -11,8 +11,25 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const EXTENSIONS_DIR = path.join(ROOT, "extensions");
 const INDEX_PATH = path.join(EXTENSIONS_DIR, "index.json");
 const MAX_FILE_SIZE = 1024 * 1024;
+const MAX_DOWNLOAD_SIZE = 500 * 1024 * 1024;
 const ID_RE = /^[a-z0-9-]+$/;
+/** LSP language ids may have dots, e.g. `go.mod`. */
+const LANGUAGE_ID_RE = /^[a-z0-9._+-]+$/;
 const VERSION_RE = /^\d+\.\d+\.\d+$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
+const NPM_PKG_RE = /^(@[a-z0-9-~][a-z0-9-._~]*\/)?[a-z0-9-~][a-z0-9-._~]*$/;
+const NPM_VER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const GO_MOD_CHARS_RE = /^[A-Za-z0-9._~/-]+$/;
+const GO_VER_RE = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+incompatible)?$/;
+
+export const SERVER_PLATFORMS = new Set([
+  "macos-aarch64",
+  "macos-x86_64",
+  "linux-x86_64",
+  "linux-aarch64",
+  "windows-x86_64",
+]);
+export const SERVER_ARCHIVES = new Set(["none", "gz", "tarGz", "zip"]);
 
 const THEME_COLOR_KEYS = new Set([
   "bg", "sidebar", "surface", "surface-2", "surface-3", "hover", "border",
@@ -35,8 +52,7 @@ const RGB_RE = new RegExp(
 );
 
 function fail(message) {
-  console.error(`build-extension-index: ${message}`);
-  process.exit(1);
+  throw new Error(message);
 }
 
 function isPlainObject(value) {
@@ -49,6 +65,64 @@ function sha256(bytes) {
 
 function compareStrings(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function isValidProgramName(value) {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 128 &&
+    value === value.trim() &&
+    !value.startsWith("-") &&
+    value !== "." &&
+    value !== ".." &&
+    !value.includes("/") &&
+    !value.includes("\\") &&
+    !value.includes("\0")
+  );
+}
+
+function isValidRelPath(value) {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > 256 ||
+    value.includes("\\") ||
+    value.includes("\0") ||
+    value.startsWith("/")
+  ) {
+    return false;
+  }
+  const parts = value.split("/");
+  if (parts[0].includes(":")) return false;
+  return parts.every((seg) => seg.length > 0 && seg !== "." && seg !== "..");
+}
+
+function isValidHttpsUrl(value) {
+  if (typeof value !== "string") return false;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" && parsed.hostname.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+function isValidGoModule(value) {
+  if (
+    typeof value !== "string" ||
+    value.length === 0 ||
+    value.length > 256 ||
+    value.startsWith("-") ||
+    value.startsWith("/") ||
+    value.endsWith("/") ||
+    !GO_MOD_CHARS_RE.test(value)
+  ) {
+    return false;
+  }
+  const segments = value.split("/");
+  if (!segments[0].includes(".")) return false;
+  return segments.every((seg) => seg.length > 0 && seg !== "." && seg !== ".." && !seg.startsWith("-"));
 }
 
 async function listFiles(dir, prefix = "") {
@@ -155,6 +229,143 @@ async function validateLanguage(extensionId, index, language, dir) {
   }
 }
 
+export function validateLanguageServer(extensionId, index, server) {
+  const where = `${extensionId}: contributes.languageServers[${index}]`;
+  if (!isPlainObject(server)) fail(`${where} must be an object`);
+  if (typeof server.id !== "string" || server.id.length > 64 || !ID_RE.test(server.id)) {
+    fail(`${where}.id must match ${ID_RE}`);
+  }
+  if (typeof server.name !== "string" || !server.name.trim()) {
+    fail(`${where}.name is required`);
+  }
+  if (!Array.isArray(server.languages) || server.languages.length === 0) {
+    fail(`${where}.languages must be a non-empty array`);
+  }
+  for (const [li, lang] of server.languages.entries()) {
+    const lwhere = `${where}.languages[${li}]`;
+    if (!isPlainObject(lang)) fail(`${lwhere} must be an object`);
+    if (typeof lang.id !== "string" || lang.id.length > 64 || !LANGUAGE_ID_RE.test(lang.id)) {
+      fail(`${lwhere}.id must match ${LANGUAGE_ID_RE}`);
+    }
+    const exts = lang.extensions ?? [];
+    const fnames = lang.filenames ?? [];
+    if (!Array.isArray(exts)) fail(`${lwhere}.extensions must be an array`);
+    if (!Array.isArray(fnames)) fail(`${lwhere}.filenames must be an array`);
+    if (exts.length === 0 && fnames.length === 0) {
+      fail(`${lwhere} must have extensions or filenames`);
+    }
+    for (const ext of exts) {
+      if (
+        typeof ext !== "string" ||
+        ext.length < 2 ||
+        !ext.startsWith(".") ||
+        /[\s/\\\0]/.test(ext)
+      ) {
+        fail(`${lwhere}.extensions: "${ext}" must start with "."`);
+      }
+    }
+    for (const fname of fnames) {
+      if (typeof fname !== "string" || !fname.trim() || /[/\\\0]/.test(fname)) {
+        fail(`${lwhere}.filenames: "${fname}" must be a bare filename`);
+      }
+    }
+  }
+  if (server.rootMarkers !== undefined) {
+    if (!Array.isArray(server.rootMarkers)) fail(`${where}.rootMarkers must be an array`);
+    for (const marker of server.rootMarkers) {
+      if (typeof marker !== "string" || !marker.trim() || marker.includes("\0")) {
+        fail(`${where}.rootMarkers must contain non-empty strings`);
+      }
+    }
+  }
+  if (!isPlainObject(server.command)) fail(`${where}.command is required`);
+  if (!isValidProgramName(server.command.program)) {
+    fail(`${where}.command.program must be a bare program name`);
+  }
+  if (server.command.args !== undefined) {
+    if (!Array.isArray(server.command.args) || !server.command.args.every((a) => typeof a === "string")) {
+      fail(`${where}.command.args must be an array of strings`);
+    }
+  }
+  if (server.snippets !== undefined && typeof server.snippets !== "boolean") {
+    fail(`${where}.snippets must be true or false`);
+  }
+  if (server.settings !== undefined && server.settings !== null && !isPlainObject(server.settings)) {
+    fail(`${where}.settings must be an object`);
+  }
+  if (server.install === undefined || server.install === null) return;
+  if (!isPlainObject(server.install)) fail(`${where}.install must be an object`);
+  const keys = Object.keys(server.install);
+  if (keys.length !== 1 || !["npm", "download", "go"].includes(keys[0])) {
+    fail(`${where}.install must have exactly one of npm, download, or go`);
+  }
+  const kind = keys[0];
+  const spec = server.install[kind];
+  const iwhere = `${where}.install.${kind}`;
+  if (!isPlainObject(spec)) fail(`${iwhere} must be an object`);
+
+  if (kind === "npm") {
+    if (!isPlainObject(spec.packages) || Object.keys(spec.packages).length === 0) {
+      fail(`${iwhere}.packages must be a non-empty object`);
+    }
+    for (const [pkg, ver] of Object.entries(spec.packages)) {
+      if (pkg.length > 214 || !NPM_PKG_RE.test(pkg)) {
+        fail(`${iwhere}.packages: invalid npm package name "${pkg}"`);
+      }
+      if (typeof ver !== "string" || !NPM_VER_RE.test(ver)) {
+        fail(`${iwhere}.packages["${pkg}"]: version "${ver}" must be an exact x.y.z version`);
+      }
+    }
+    if (!isValidProgramName(spec.bin)) {
+      fail(`${iwhere}.bin must be a bare program name`);
+    }
+  } else if (kind === "download") {
+    if (
+      typeof spec.version !== "string" ||
+      spec.version.length === 0 ||
+      spec.version.length > 64 ||
+      /[\s\x00-\x1f\x7f]/.test(spec.version)
+    ) {
+      fail(`${iwhere}.version must be a non-empty version string`);
+    }
+    if (!isPlainObject(spec.targets) || Object.keys(spec.targets).length === 0) {
+      fail(`${iwhere}.targets must be a non-empty object`);
+    }
+    for (const [platform, target] of Object.entries(spec.targets)) {
+      const twhere = `${iwhere}.targets["${platform}"]`;
+      if (!SERVER_PLATFORMS.has(platform)) {
+        fail(`${twhere}: unsupported platform "${platform}"`);
+      }
+      if (!isPlainObject(target)) fail(`${twhere} must be an object`);
+      if (!isValidHttpsUrl(target.url)) {
+        fail(`${twhere}.url must be an https URL`);
+      }
+      if (typeof target.sha256 !== "string" || !SHA256_RE.test(target.sha256)) {
+        fail(`${twhere}.sha256 must be 64 lowercase hex characters`);
+      }
+      if (!Number.isInteger(target.size) || target.size <= 0 || target.size > MAX_DOWNLOAD_SIZE) {
+        fail(`${twhere}.size must be a positive integer <= ${MAX_DOWNLOAD_SIZE}`);
+      }
+      if (!SERVER_ARCHIVES.has(target.archive)) {
+        fail(`${twhere}.archive must be one of none, gz, tarGz, zip`);
+      }
+      if (!isValidRelPath(target.bin)) {
+        fail(`${twhere}.bin must be a safe relative path`);
+      }
+    }
+  } else if (kind === "go") {
+    if (!isValidGoModule(spec.module)) {
+      fail(`${iwhere}.module "${spec.module}" is not a valid Go module path`);
+    }
+    if (typeof spec.version !== "string" || !GO_VER_RE.test(spec.version)) {
+      fail(`${iwhere}.version "${spec.version}" must be a v-prefixed exact version`);
+    }
+    if (!isValidProgramName(spec.bin)) {
+      fail(`${iwhere}.bin must be a bare program name`);
+    }
+  }
+}
+
 function isColor(value) {
   return typeof value === "string" && (COLOR_RE.test(value) || RGB_RE.test(value));
 }
@@ -195,7 +406,7 @@ function validateTheme(extensionId, index, theme) {
   }
 }
 
-function keywordsFor(languages, themes) {
+export function keywordsFor(languages, themes, languageServers) {
   const keywords = [];
   const add = (value) => {
     if (typeof value === "string" && value.trim() && !keywords.includes(value)) {
@@ -213,6 +424,15 @@ function keywordsFor(languages, themes) {
       add(theme.type);
       add(theme.id);
       add(theme.name);
+    }
+  }
+  for (const server of languageServers ?? []) {
+    add(server.id);
+    add(server.name);
+    for (const language of server.languages ?? []) {
+      add(language.id);
+      for (const extension of language.extensions ?? []) add(extension);
+      for (const filename of language.filenames ?? []) add(filename);
     }
   }
   return keywords;
@@ -278,8 +498,23 @@ async function loadExtension(folderName) {
     }
   }
 
-  if (languages === undefined && themes === undefined) {
-    fail(`${folderName}: contributes must have a non-empty languages or themes array`);
+  const languageServers = manifest.contributes.languageServers;
+  if (languageServers !== undefined) {
+    if (!Array.isArray(languageServers) || languageServers.length === 0) {
+      fail(`${folderName}: contributes.languageServers must be a non-empty array`);
+    }
+    const serverIds = new Set();
+    for (const [index, server] of languageServers.entries()) {
+      validateLanguageServer(manifest.id, index, server);
+      if (serverIds.has(server.id)) {
+        fail(`${folderName}: contributes.languageServers[${index}].id "${server.id}" is duplicated`);
+      }
+      serverIds.add(server.id);
+    }
+  }
+
+  if (languages === undefined && themes === undefined && languageServers === undefined) {
+    fail(`${folderName}: contributes must have a non-empty languages, themes, or languageServers array`);
   }
 
   const files = [];
@@ -312,7 +547,7 @@ async function loadExtension(folderName) {
   if (typeof manifest.author === "string") entry.author = manifest.author;
   if (typeof manifest.homepage === "string") entry.homepage = manifest.homepage;
   entry.kinds = kinds;
-  entry.keywords = keywordsFor(languages, themes);
+  entry.keywords = keywordsFor(languages, themes, languageServers);
   entry.files = files;
   return entry;
 }
@@ -338,4 +573,9 @@ async function main() {
   console.log(`build-extension-index: wrote ${extensions.length} extension(s) to extensions/index.json`);
 }
 
-await main();
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error(`build-extension-index: ${error.message}`);
+    process.exit(1);
+  });
+}

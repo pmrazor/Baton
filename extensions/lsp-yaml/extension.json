@@ -1,0 +1,42 @@
+{
+  "id": "lsp-yaml",
+  "name": "YAML",
+  "version": "1.0.0",
+  "description": "YAML 자동완성, 오류 표시, 정의로 이동",
+  "publisher": "baton",
+  "baton": "0.3.3",
+  "license": "MIT",
+  "author": "Red Hat",
+  "homepage": "https://github.com/redhat-developer/yaml-language-server",
+  "contributes": {
+    "languageServers": [
+      {
+        "id": "yaml-language-server",
+        "name": "yaml-language-server",
+        "languages": [
+          {
+            "id": "yaml",
+            "extensions": [
+              ".yaml",
+              ".yml"
+            ]
+          }
+        ],
+        "command": {
+          "program": "yaml-language-server",
+          "args": [
+            "--stdio"
+          ]
+        },
+        "install": {
+          "npm": {
+            "packages": {
+              "yaml-language-server": "2.0.0"
+            },
+            "bin": "yaml-language-server"
+          }
+        }
+      }
+    ]
+  }
+}

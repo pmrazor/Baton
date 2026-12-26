@@ -1,0 +1,84 @@
+{
+  "id": "lsp-c-cpp",
+  "name": "C & C++",
+  "version": "1.0.0",
+  "description": "C와 C++ 자동완성, 오류 표시, 정의로 이동",
+  "publisher": "baton",
+  "baton": "0.3.3",
+  "license": "Apache-2.0 WITH LLVM-exception",
+  "author": "LLVM project",
+  "homepage": "https://clangd.llvm.org",
+  "contributes": {
+    "languageServers": [
+      {
+        "id": "clangd",
+        "name": "clangd",
+        "languages": [
+          {
+            "id": "c",
+            "extensions": [
+              ".c",
+              ".h"
+            ]
+          },
+          {
+            "id": "cpp",
+            "extensions": [
+              ".cc",
+              ".cpp",
+              ".cxx",
+              ".hpp",
+              ".hh",
+              ".hxx"
+            ]
+          }
+        ],
+        "rootMarkers": [
+          "compile_commands.json",
+          "compile_flags.txt",
+          ".clangd",
+          "CMakeLists.txt"
+        ],
+        "command": {
+          "program": "clangd",
+          "args": []
+        },
+        "install": {
+          "download": {
+            "version": "23.1.0",
+            "targets": {
+              "macos-aarch64": {
+                "url": "https://github.com/clangd/clangd/releases/download/23.1.0/clangd-mac-23.1.0.zip",
+                "sha256": "1082e6638223b785ca2daf0939f13afcd0bb95c84ee9a4bbaff4745365159253",
+                "size": 100060151,
+                "archive": "zip",
+                "bin": "clangd_23.1.0/bin/clangd"
+              },
+              "macos-x86_64": {
+                "url": "https://github.com/clangd/clangd/releases/download/23.1.0/clangd-mac-23.1.0.zip",
+                "sha256": "1082e6638223b785ca2daf0939f13afcd0bb95c84ee9a4bbaff4745365159253",
+                "size": 100060151,
+                "archive": "zip",
+                "bin": "clangd_23.1.0/bin/clangd"
+              },
+              "linux-x86_64": {
+                "url": "https://github.com/clangd/clangd/releases/download/23.1.0/clangd-linux-23.1.0.zip",
+                "sha256": "e53b1a96196095faedb7642cf64964f7fb9ad4a0c1f00dd2c172a3d9dcbafdfd",
+                "size": 117949007,
+                "archive": "zip",
+                "bin": "clangd_23.1.0/bin/clangd"
+              },
+              "windows-x86_64": {
+                "url": "https://github.com/clangd/clangd/releases/download/23.1.0/clangd-windows-23.1.0.zip",
+                "sha256": "23412a240756a162e7b98a282f36aa2a23a88db5ce16a0cbc4fef7253768c810",
+                "size": 29690805,
+                "archive": "zip",
+                "bin": "clangd_23.1.0/bin/clangd.exe"
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+}

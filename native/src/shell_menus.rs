@@ -22,7 +22,7 @@ use crate::{
     shell_frame::Frame,
     shell_menu::{
         CheckUpdate, ClearRecentFolders, CloseTab, GoBack, GoForward, NewChat, OpenAppearance, OpenCommands, OpenFolder,
-        OpenGitHub, OpenRecentFolder, OpenTerminal, QuickOpen, Quit, SearchChats, ShowFiles, ShowGit, ShowSearch, TogglePanel, ToggleSide,
+        OpenGitHub, OpenRecentFolder, OpenTerminal, QuickOpen, Quit, SearchChats, ShowFiles, ShowGit, ShowExtensions, ShowSearch, TogglePanel, ToggleSide,
     },
     theme::{text, tokens},
 };
@@ -142,6 +142,7 @@ fn view_menu(state: &MenuState) -> Menu {
         MenuItem::action("익스플로러", ShowFiles).disabled(no_folder),
         MenuItem::action("찾기", ShowSearch).disabled(no_folder),
         MenuItem::action("깃", ShowGit).disabled(no_folder),
+        MenuItem::action("확장", ShowExtensions),
         MenuItem::separator(),
         MenuItem::action("사이드바 토글", ToggleSide).disabled(no_folder),
         MenuItem::action("하단 패널 토글", TogglePanel).disabled(no_folder),

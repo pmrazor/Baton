@@ -11,13 +11,13 @@ use crate::{
     about::About,
     settings_accounts::AccountsPanel,
     settings_agents::AgentsPanel,
-    settings_extensions::ExtensionsPanel,
+    settings_extensions::{ExtensionsPanel, OpenExtensionsView},
     settings_look::LookPanel,
     settings_mcp::McpPanel,
     settings_move::MovePanel,
     settings_notify::NotifyPanel,
     settings_teams::TeamsPanel,
-    shell_frame::Frame,
+    shell_frame::{Frame, SideView},
     theme::{text, tokens},
 };
 
@@ -139,6 +139,14 @@ impl Settings {
         true
     }
 
+    /// Closes the dialog for the extensions view, if nothing unsaved is in the way.
+    fn open_extensions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.may_close(window, cx) {
+            window.close_dialog(cx);
+            self.frame.update(cx, |frame, cx| frame.go_to_side(SideView::Extensions, cx));
+        }
+    }
+
     fn show(&mut self, tab: SettingsTab, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = tab;
         self.scroll.set_offset(Point::default());
@@ -165,7 +173,15 @@ impl Settings {
                 self.mcp = Some(mcp.clone());
                 mcp.into()
             }
-            SettingsTab::Extensions => cx.new(|cx| ExtensionsPanel::new(admin.map(|a| a as _), window, cx)).into(),
+            SettingsTab::Extensions => {
+                let store = frame.read(cx).extensions.clone();
+                let extensions = cx.new(|cx| ExtensionsPanel::new(store, window, cx));
+                cx.subscribe_in(&extensions, window, |this, _, _: &OpenExtensionsView, window, cx| {
+                    this.open_extensions(window, cx);
+                })
+                .detach();
+                extensions.into()
+            }
             SettingsTab::Look => cx.new(|cx| LookPanel::new(window, cx)).into(),
             SettingsTab::Notify => cx.new(|cx| NotifyPanel::new(window, cx)).into(),
             SettingsTab::Move => cx.new(|cx| MovePanel::new(frame, admin.map(|a| a as _), window, cx)).into(),

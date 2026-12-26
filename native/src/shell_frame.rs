@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use crate::{
     code::{Code, CodeEvent, Doc},
+    extensions_store::ExtensionsStore,
     history::History,
     import_offer::ImportOffer,
     panes::{DragLimits, GroupId, Item, Kind, Layout, Node, Sizes, SplitPath, Zone},
@@ -55,10 +56,12 @@ pub enum SideView {
     Search,
     Git,
     History,
+    /// The only one that needs no folder.
+    Extensions,
 }
 
 impl SideView {
-    pub const ALL: [Self; 4] = [Self::Files, Self::Search, Self::Git, Self::History];
+    pub const ALL: [Self; 5] = [Self::Files, Self::Search, Self::Git, Self::History, Self::Extensions];
 
     /// Its name in `shell.json`.
     pub fn id(self) -> &'static str {
@@ -67,6 +70,7 @@ impl SideView {
             Self::Search => "search",
             Self::Git => "git",
             Self::History => "history",
+            Self::Extensions => "extensions",
         }
     }
 
@@ -76,7 +80,7 @@ impl SideView {
 }
 
 /// Moves `view` to `to`'s place in `order`, shifting the views between them.
-pub(crate) fn move_side_order(order: &mut [SideView; 4], view: SideView, to: SideView) -> bool {
+pub(crate) fn move_side_order(order: &mut [SideView; 5], view: SideView, to: SideView) -> bool {
     if view == to {
         return false;
     }
@@ -100,10 +104,12 @@ pub enum PanelTab {
     Activity,
     /// What its agent's process logs.
     Logs,
+    /// What the language servers found in the folder.
+    Problems,
 }
 
 impl PanelTab {
-    pub const ALL: [Self; 3] = [Self::Terminal, Self::Activity, Self::Logs];
+    pub const ALL: [Self; 4] = [Self::Terminal, Self::Problems, Self::Activity, Self::Logs];
 
     /// Its name in `shell.json`.
     pub fn id(self) -> &'static str {
@@ -111,7 +117,13 @@ impl PanelTab {
             Self::Terminal => "terminal",
             Self::Activity => "activity",
             Self::Logs => "logs",
+            Self::Problems => "problems",
         }
+    }
+
+    /// Whether it shows something of a conversation.
+    pub fn needs_chat(self) -> bool {
+        matches!(self, Self::Activity | Self::Logs)
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
@@ -155,6 +167,9 @@ pub struct Frame {
     pub code: Entity<Code>,
     /// Per-folder edit history (editor saves, agent edits, merged tasks, shell changes).
     pub history: Entity<History>,
+    /// Installed and listed extensions and their language servers. Reads them once `shell::run` has
+    /// connected it.
+    pub extensions: Entity<ExtensionsStore>,
     /// A newer version of the app. Looks for one once `shell::run` has connected it.
     pub updates: Entity<Updates>,
     /// Chats of the open folder that are still only in the other app. Looks for them once `move_in` is done.
@@ -174,7 +189,7 @@ pub struct Frame {
     /// The width the user gave it; less is shown in a narrow window.
     pub side_width: Pixels,
     /// The order of the side view icons in the left bar.
-    pub side_order: [SideView; 4],
+    pub side_order: [SideView; 5],
     /// Split-pane layout per folder.
     layouts: BTreeMap<String, Layout>,
     /// Default beside mode for folders without a saved layout.
@@ -290,6 +305,7 @@ impl Frame {
             terminals: cx.new(|_| Terminals::default()),
             code,
             history,
+            extensions: cx.new(|_| ExtensionsStore::default()),
             updates: cx.new(|_| Updates::default()),
             admin: None,
             panel_open: saved.panel_open,
@@ -1265,9 +1281,12 @@ impl Frame {
         self.set_side(if self.side.is_some() { None } else { Some(self.last_side) }, cx);
     }
 
-    /// Without a folder there is nothing to show, and the bar stays as it was.
+    /// Without a folder only the extensions can be shown (and hidden again); otherwise the bar stays as
+    /// it was.
     fn set_side(&mut self, side: Option<SideView>, cx: &mut Context<Self>) {
-        if side != self.side && self.folder.is_some() {
+        let extensions = Some(SideView::Extensions);
+        let possible = self.folder.is_some() || side == extensions || (side.is_none() && self.side == extensions);
+        if side != self.side && possible {
             self.last_side = side.unwrap_or(self.last_side);
             self.side = side;
             self.changed(cx);
@@ -1563,16 +1582,16 @@ mod tests {
         assert_eq!(order, SideView::ALL);
 
         assert!(move_side_order(&mut order, SideView::Files, SideView::Git));
-        assert_eq!(order, [SideView::Search, SideView::Git, SideView::Files, SideView::History]);
+        assert_eq!(order, [SideView::Search, SideView::Git, SideView::Files, SideView::History, SideView::Extensions]);
 
         assert!(move_side_order(&mut order, SideView::History, SideView::Search));
-        assert_eq!(order, [SideView::History, SideView::Search, SideView::Git, SideView::Files]);
+        assert_eq!(order, [SideView::History, SideView::Search, SideView::Git, SideView::Files, SideView::Extensions]);
 
         assert!(move_side_order(&mut order, SideView::Git, SideView::Files));
-        assert_eq!(order, [SideView::History, SideView::Search, SideView::Files, SideView::Git]);
+        assert_eq!(order, [SideView::History, SideView::Search, SideView::Files, SideView::Git, SideView::Extensions]);
 
         assert!(move_side_order(&mut order, SideView::Files, SideView::Search));
-        assert_eq!(order, [SideView::History, SideView::Files, SideView::Search, SideView::Git]);
+        assert_eq!(order, [SideView::History, SideView::Files, SideView::Search, SideView::Git, SideView::Extensions]);
     }
 
     #[gpui::test]

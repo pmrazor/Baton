@@ -1,0 +1,42 @@
+{
+  "id": "lsp-bash",
+  "name": "Bash",
+  "version": "1.0.0",
+  "description": "셸 스크립트 자동완성, 오류 표시, 정의로 이동",
+  "publisher": "baton",
+  "baton": "0.3.3",
+  "license": "MIT",
+  "author": "Mads Hartmann",
+  "homepage": "https://github.com/bash-lsp/bash-language-server",
+  "contributes": {
+    "languageServers": [
+      {
+        "id": "bash-language-server",
+        "name": "bash-language-server",
+        "languages": [
+          {
+            "id": "shellscript",
+            "extensions": [
+              ".sh",
+              ".bash"
+            ]
+          }
+        ],
+        "command": {
+          "program": "bash-language-server",
+          "args": [
+            "start"
+          ]
+        },
+        "install": {
+          "npm": {
+            "packages": {
+              "bash-language-server": "5.8.1"
+            },
+            "bin": "bash-language-server"
+          }
+        }
+      }
+    ]
+  }
+}

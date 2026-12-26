@@ -2,7 +2,10 @@
 
 use std::future::Future;
 
-use baton_core::extensions::{self, InstalledExtension, Registry};
+use baton_core::{
+    extensions::{self, InstalledExtension, Registry},
+    lang_servers::{self, ServerStatus},
+};
 
 use super::Admin;
 
@@ -40,6 +43,25 @@ impl Admin {
 
     pub fn installed_extensions(&self) -> impl Future<Output = Result<Vec<InstalledExtension>, String>> + Send + use<> {
         self.run(|stopped| stopped, |core| async move { extensions::ext_list_installed(&core).await.map_err(|e| e.message) })
+    }
+
+    /// The language servers of all installed extensions.
+    pub fn language_servers(&self) -> impl Future<Output = Result<Vec<ServerStatus>, String>> + Send + use<> {
+        self.run(|stopped| stopped, |core| async move { lang_servers::list_servers(&core).await.map_err(|e| e.message) })
+    }
+
+    pub fn install_language_server(&self, extension: String, server: String) -> impl Future<Output = Result<(), String>> + Send + use<> {
+        self.run(
+            |stopped| stopped,
+            |core| async move { lang_servers::install_server(&core, extension, server).await.map_err(|e| e.message) },
+        )
+    }
+
+    pub fn uninstall_language_server(&self, extension: String, server: String) -> impl Future<Output = Result<(), String>> + Send + use<> {
+        self.run(
+            |stopped| stopped,
+            |core| async move { lang_servers::uninstall_server(&core, extension, server).await.map_err(|e| e.message) },
+        )
     }
 }
 

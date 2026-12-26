@@ -9,7 +9,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     commands, notify,
     recent_folders::{self, MAX_RECENT_FOLDERS, same_folder},
-    settings_extensions, themes,
+    extensions_store, themes,
 };
 
 /// Raw localStorage strings by key.
@@ -131,8 +131,8 @@ pub fn merge_prefs(prefs: &mut Object, values: &Values) {
 
     // Stored as it is, not as JSON. The default isn't stored here, so that it can change.
     let registry = values.get("baton.extensionRegistry").map(|url| url.trim());
-    let registry = registry.filter(|url| !url.is_empty() && *url != settings_extensions::DEFAULT_REGISTRY);
-    fill(prefs, settings_extensions::REGISTRY, registry.map(Value::from));
+    let registry = registry.filter(|url| !url.is_empty() && *url != extensions_store::DEFAULT_REGISTRY);
+    fill(prefs, extensions_store::REGISTRY, registry.map(Value::from));
 }
 
 #[cfg(test)]
@@ -240,7 +240,7 @@ mod tests {
             ("workspaces", r#"{"a":1}"#), ("workspace", "/not/json"), ("activeSession", "null"), ("lastAgent", "3"),
             ("launch.claude", r#"["x"]"#), ("launch.codex", r#"{"mode":3}"#), ("launch", "3"), ("agentMode", r#""yes""#),
             ("team", r#""""#), ("notifications", "[]"), ("theme", r#"{"light":3}"#), ("recentFolders", "{"),
-            ("recentCommands", r#"[3,""]"#), ("extensionRegistry", settings_extensions::DEFAULT_REGISTRY),
+            ("recentCommands", r#"[3,""]"#), ("extensionRegistry", extensions_store::DEFAULT_REGISTRY),
         ]);
         for values in [broken, Values::new()] {
             let (mut ui, mut prefs) = (Object::new(), Object::new());

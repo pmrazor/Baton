@@ -102,11 +102,11 @@ async fn run_step(frame: &Entity<Frame>, step: &str, arg: &str, cx: &mut AsyncWi
             }
         },
         "side" => {
-            let view = SideView::from_id(arg).ok_or("files, search, git or history")?;
+            let view = SideView::from_id(arg).ok_or("files, search, git, history or extensions")?;
             cx.update(|_, cx| frame.update(cx, |frame, cx| frame.reveal_side(view, cx)))?;
         }
         "panel" => {
-            let tab = PanelTab::from_id(arg).ok_or("terminal, activity or logs")?;
+            let tab = PanelTab::from_id(arg).ok_or("terminal, problems, activity or logs")?;
             cx.update(|_, cx| frame.update(cx, |frame, cx| frame.open_panel(tab, cx)))?;
         }
         "file" | "diff" | "front" => cx.update(|_, cx| {

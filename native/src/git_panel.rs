@@ -879,7 +879,7 @@ impl GitPanel {
     fn close_trashed(&mut self, folder: &str, paths: &[String], cx: &mut Context<Self>) {
         self.code.update(cx, |code, cx| {
             let gone = |doc: &Doc| {
-                !matches!(doc.kind, DocKind::Commit { .. }) && paths.iter().any(|path| is_within(&doc.path, path))
+                matches!(doc.kind, DocKind::File | DocKind::Diff { .. }) && paths.iter().any(|path| is_within(&doc.path, path))
             };
             let tabs = code.all().filter(|(at, open)| *at == folder && !open.dirty && gone(&open.doc));
             let docs: Vec<Doc> = tabs.map(|(_, open)| open.doc.clone()).collect();

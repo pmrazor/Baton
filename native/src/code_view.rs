@@ -45,6 +45,9 @@ use crate::{
 #[cfg(target_os = "macos")]
 use crate::shell_menu::ShowSearch;
 
+#[path = "code_view_lsp.rs"]
+mod servers;
+
 const KEY_CONTEXT: &str = "CodeView";
 const EDITOR_CONTEXT: &str = "CodeView > Input && !SearchPanel";
 const COMPARE_DELAY: Duration = Duration::from_millis(150);
@@ -94,6 +97,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-alt-f5", PrevChange, Some(KEY_CONTEXT)),
         KeyBinding::new(send, SendToChat, Some(EDITOR_CONTEXT)),
     ]);
+    servers::bind_keys(cx);
     #[cfg(target_os = "macos")]
     cx.bind_keys([
         // gpui-base binds cmd-shift-f to Replace in Input; let ⇧⌘F open workspace search instead.
@@ -200,6 +204,8 @@ struct Buffer {
     words_task: Task<()>,
     base_task: Task<()>,
     blame_task: Task<()>,
+    /// What the language servers have to do with it.
+    lsp: Option<servers::Attached>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -251,6 +257,7 @@ impl Buffer {
             words_task: Task::ready(()),
             base_task: Task::ready(()),
             blame_task: Task::ready(()),
+            lsp: None,
             _subscriptions: Vec::new(),
         }
     }
@@ -421,6 +428,7 @@ fn editor_context_menu(
     menu: NativeMenu,
     state: &EditorState,
     in_change: bool,
+    servers: Option<&Rc<servers::EditorLsp>>,
     cx: &App,
 ) -> NativeMenu {
     let menu = spelling_context_menu(menu, state.context_menu_misspelling(cx).as_ref());
@@ -428,7 +436,7 @@ fn editor_context_menu(
     if in_change {
         menu = menu.menu("이 변경 되돌리기", Box::new(RevertChange));
     }
-    let menu = menu.separator();
+    let menu = servers::context_menu(menu.separator(), servers, cx);
     default_context_menu(menu, state.context_menu_capabilities())
 }
 
@@ -465,7 +473,7 @@ pub struct CodeView {
 
 impl CodeView {
     pub fn new(code: Entity<Code>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.observe_in(&code, window, |this, _, window, cx| this.sync(window, cx)),
             cx.subscribe_in(&code, window, |this, _, event, window, cx| this.on_code(event, window, cx)),
             cx.observe_global::<Theme>(|this, cx| {
@@ -473,10 +481,12 @@ impl CodeView {
                 for id in ids {
                     this.sync_brackets(id, false, cx);
                     this.recolor_words(id, cx);
+                    this.recolor_problems(id, cx);
                 }
             }),
             cx.observe_global_in::<Prefs>(window, |this, window, cx| this.sync_wrap(window, cx)),
         ];
+        subscriptions.extend(Self::follow_servers(window, cx));
         let mut this = Self {
             code,
             focus: cx.focus_handle(),
@@ -613,6 +623,7 @@ impl CodeView {
     /// Follows the open tabs.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let open: Vec<_> = self.code.read(cx).all().map(|(folder, open)| (folder.to_owned(), open.doc.clone())).collect();
+        self.detach_servers(&open, cx);
         self.buffers.retain(|buffer| open.iter().any(|(folder, doc)| buffer.is(folder, doc)));
         self.diffs.retain(|diff| open.iter().any(|(folder, doc)| diff.folder == *folder && diff.doc == *doc));
         for (folder, doc) in open {
@@ -651,7 +662,7 @@ impl CodeView {
                 } else if stale {
                     self.buffers[at].blame = None;
                 }
-            } else if !doc.is_file() {
+            } else if !doc.is_file() && doc.kind != DocKind::Extension {
                 let at = self.diff_at(&folder, &doc).unwrap_or_else(|| {
                     self.diffs.push(DiffTab { folder, doc, body: DiffBody::Loading, stale: true, task: Task::ready(()) });
                     self.diffs.len() - 1
@@ -675,7 +686,10 @@ impl CodeView {
                 }
             }
             CodeEvent::AskClose { folder, doc } => self.ask_close(folder, doc, window, cx),
-            CodeEvent::DiskChanged { folder } => self.check(folder, window, cx),
+            CodeEvent::DiskChanged { folder } => {
+                self.servers_disk_changed(folder, None, cx);
+                self.check(folder, window, cx);
+            }
             CodeEvent::Moved { folder, from, to } => self.follow(folder, from, to, window, cx),
             CodeEvent::Save => self.save_shown(&Save, window, cx),
             CodeEvent::ToggleBlame => self.toggle_blame(window, cx),
@@ -685,9 +699,12 @@ impl CodeView {
             CodeEvent::PrevChange => self.jump_change_shown(false, cx),
             CodeEvent::RevertChange => self.revert_shown(&RevertChange, window, cx),
             CodeEvent::SendSelectionToChat => self.send_to_chat_shown(&SendToChat, window, cx),
+            CodeEvent::Language(command) => self.language_command(*command, window, cx),
             CodeEvent::RevealInTree { .. }
             | CodeEvent::Saved { .. }
             | CodeEvent::SendToChat(_)
+            | CodeEvent::Note(_)
+            | CodeEvent::Places(_)
             | CodeEvent::Problem(_) => {}
         }
     }
@@ -726,6 +743,7 @@ impl CodeView {
         }
         unread.into_iter().for_each(|id| self.read(id, false, window, cx));
         rebracket.into_iter().for_each(|id| self.compute_brackets(id, cx));
+        self.servers_follow(folder, from, to, cx);
         self.notify_all(cx);
     }
 
@@ -780,7 +798,10 @@ impl CodeView {
             }
             if (!unsaved || replace) && !same(editor.read(cx).text(), &text) {
                 let scroll = buffer.scroll;
-                buffer.scroll = Some(editor.update(cx, |editor, cx| reload(editor, &text, scroll, window, cx)));
+                let servers = buffer.lsp.as_ref().map(servers::Attached::shared);
+                buffer.scroll = Some(Self::quietly(servers, || {
+                    editor.update(cx, |editor, cx| reload(editor, &text, scroll, window, cx))
+                }));
                 if code_indent::detect_from_text(&buffer.saved).is_none() {
                     let indent = code_indent::detect(&text, &buffer.path);
                     editor.update(cx, |editor, cx| {
@@ -846,6 +867,7 @@ impl CodeView {
         buffer.bar = None;
         buffer.git_stale = true;
         if created {
+            self.attach_servers(id, window, cx);
             self.compute_brackets(id, cx);
         }
         self.compare(id, cx);
@@ -886,6 +908,9 @@ impl CodeView {
                 let cursor = editor.cursor();
                 editor.set_selected_range(cursor..cursor, cx);
             });
+        }
+        if self.buffer(id).is_some_and(|buffer| buffer.reveal == 0) {
+            self.tell_problem(id, cx);
         }
         self.notify_buffer(id, cx);
     }
@@ -928,7 +953,11 @@ impl CodeView {
         let bar = match mtime {
             None => Some(Bar::Deleted),
             Some(mtime) if mtime == buffer.mtime => None,
-            Some(_) => return self.read(id, false, window, cx),
+            Some(_) => {
+                let folder = buffer.folder.clone();
+                self.servers_disk_changed(&folder, Some(path), cx);
+                return self.read(id, false, window, cx);
+            }
         };
         if buffer.bar != bar {
             buffer.bar = bar;
@@ -956,6 +985,8 @@ impl CodeView {
         } else {
             Task::ready(())
         };
+        self.servers_edited(id, cx);
+        let Some(buffer) = self.buffer(id) else { return };
         let marks_delay = if std::mem::take(&mut buffer.marks_now) { Duration::ZERO } else { MARKS_DELAY };
         self.set_dirty(id, true, cx);
         self.compute_marks(id, marks_delay, cx);
@@ -1089,6 +1120,7 @@ impl CodeView {
                             (buffer.path.clone(), old, buffer.saved.clone())
                         });
                         if let Some((path, old, new)) = saved {
+                            this.servers_saved(&folder, &path, cx);
                             let (code, folder) = (this.code.clone(), folder.clone());
                             cx.spawn(async move |_, cx| {
                                 let (added, removed) =
@@ -1899,7 +1931,7 @@ impl CodeView {
     fn header(
         &self,
         doc: &Doc,
-        file_info: Option<(u64, bool)>,
+        file_info: Option<(u64, bool, servers::HeaderInfo)>,
         diff_at: Option<usize>,
         blame: Option<String>,
         t: Tokens,
@@ -1907,7 +1939,7 @@ impl CodeView {
     ) -> Div {
         let (dir, name) = doc.path.rsplit_once('/').map_or(("", &*doc.path), |(dir, name)| (dir, name));
         let note = match &doc.kind {
-            DocKind::File => None,
+            DocKind::File | DocKind::Extension => None,
             DocKind::Diff { staged: true } => Some("스테이지한 변경".to_owned()),
             DocKind::Diff { staged: false } => Some("변경".to_owned()),
             DocKind::Commit { hash, .. } => Some(hash.chars().take(7).collect()),
@@ -1923,6 +1955,10 @@ impl CodeView {
             .child(div().flex_none().child(name.to_owned()))
             .children(note.map(|note| div().flex_none().ml(px(8.)).text_color(t.muted).child(note)));
 
+        let (file_info, status) = match file_info {
+            Some((id, marks, info)) => (Some((id, marks)), self.server_status(id, info, t, cx)),
+            None => (None, Vec::new()),
+        };
         let button = |id, icon: IconName, label: &'static str, cx: &App| -> Trigger {
             icon_button(id, icon, 14., 24., cx).rounded(px(6.)).named(label)
         };
@@ -2003,6 +2039,7 @@ impl CodeView {
             .text_size(text(12.))
             .child(path)
             .children(blame.map(|blame| blame.mr(px(6.))))
+            .children(status)
             .children(buttons)
             .child(reveal)
     }
@@ -2065,7 +2102,7 @@ impl CodeView {
         let body = if let Some(buffer) = self.buffer_at(folder, doc).map(|at| &self.buffers[at]) {
             let id = buffer.id;
             let has_marks = !buffer.hunks.is_empty();
-            file_info = Some((id, has_marks));
+            file_info = Some((id, has_marks, self.header_info(buffer)));
             blame = self.blame_text(buffer);
             bar = buffer.bar.map(|bar| (id, bar));
             if let Some(popover) = self.hunk_popover.filter(|p| p.buffer_id == id) {
@@ -2079,6 +2116,7 @@ impl CodeView {
                     }
                     let editor_for_menu = editor.clone();
                     let marks_for_menu = buffer.marks.clone();
+                    let servers = buffer.lsp.as_ref().map(|lsp| lsp.shared().clone());
                     let editor_el = Editor::new(editor)
                         .h(relative(1.))
                         .bordered(false)
@@ -2095,7 +2133,7 @@ impl CodeView {
                                     rows.iter().any(|r| !marks_in(&marks, r.clone()).is_empty())
                                 }
                             };
-                            editor_context_menu(menu, state, in_change, cx)
+                            editor_context_menu(menu, state, in_change, servers.as_ref(), cx)
                         });
                     div()
                         .size_full()
@@ -2175,7 +2213,7 @@ impl Render for CodeView {
             .on_action(cx.listener(Self::send_to_chat_shown));
         let Some((folder, doc)) = self.front(cx) else { return root };
         let focus = self.focus.clone();
-        root.child(self.render_doc_inner(&folder, &doc, &focus, window, cx))
+        servers::with_actions(root, cx.entity(), folder.clone(), doc.clone()).child(self.render_doc_inner(&folder, &doc, &focus, window, cx))
     }
 }
 
@@ -2241,7 +2279,7 @@ impl Render for DocPane {
         let t = tokens(cx);
         let (folder, doc, focus) = (self.folder.clone(), self.doc.clone(), self.focus.clone());
         let inner = self.view.update(cx, |view, cx| view.render_doc_inner(&folder, &doc, &focus, window, cx));
-        div()
+        servers::with_actions(div(), self.view.clone(), folder, doc)
             .flex()
             .flex_col()
             .size_full()
@@ -2303,13 +2341,13 @@ mod tests {
     use gpui_component::Root;
     use std::prelude::v1::test;
 
-    struct Window<'a> {
-        view: Entity<CodeView>,
-        code: Entity<Code>,
-        cx: &'a mut VisualTestContext,
+    pub(super) struct Window<'a> {
+        pub(super) view: Entity<CodeView>,
+        pub(super) code: Entity<Code>,
+        pub(super) cx: &'a mut VisualTestContext,
     }
 
-    fn mount<'a>(folder: &TempFolder, cx: &'a mut TestAppContext) -> Window<'a> {
+    pub(super) fn mount<'a>(folder: &TempFolder, cx: &'a mut TestAppContext) -> Window<'a> {
         cx.update(gpui_component::init);
         cx.update(bind_keys);
         let code = code_on(folder, cx);
@@ -2325,32 +2363,32 @@ mod tests {
 
     impl Window<'_> {
         /// Opens the document and gives it the keyboard, as the window does.
-        fn open(&mut self, doc: Doc, place: Option<Place>) {
+        pub(super) fn open(&mut self, doc: Doc, place: Option<Place>) {
             self.code.update(self.cx, |code, cx| code.open(doc, place, cx));
             self.view.update_in(self.cx, |view, window, cx| view.focus(window, cx));
             self.cx.run_until_parked();
         }
 
-        fn editor(&mut self) -> Entity<EditorState> {
+        pub(super) fn editor(&mut self) -> Entity<EditorState> {
             self.view.read_with(self.cx, |view, cx| view.buffers[view.front_buffer(cx).unwrap()].editor.clone().unwrap())
         }
 
-        fn text(&mut self) -> String {
+        pub(super) fn text(&mut self) -> String {
             let editor = self.editor();
             editor.read_with(self.cx, |editor, _| editor.text().to_string())
         }
 
-        fn place(&mut self) -> Place {
+        pub(super) fn place(&mut self) -> Place {
             let editor = self.editor();
             editor.read_with(self.cx, |editor, _| place_of(editor.text(), editor.cursor()))
         }
 
-        fn undo(&mut self) {
+        pub(super) fn undo(&mut self) {
             self.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-z" } else { "ctrl-z" });
             self.wait(COMPARE_DELAY * 2);
         }
 
-        fn redo(&mut self) {
+        pub(super) fn redo(&mut self) {
             self.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-shift-z" } else { "ctrl-y" });
             self.wait(COMPARE_DELAY * 2);
         }
@@ -2359,26 +2397,26 @@ mod tests {
             self.view.read_with(self.cx, |view, cx| view.buffers[view.front_buffer(cx).unwrap()].bar)
         }
 
-        fn dirty(&mut self) -> bool {
+        pub(super) fn dirty(&mut self) -> bool {
             self.code.read_with(self.cx, |code, _| code.docs().iter().any(|open| open.dirty))
         }
 
-        fn save(&mut self) {
+        pub(super) fn save(&mut self) {
             self.cx.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-s" } else { "ctrl-s" });
             self.cx.run_until_parked();
         }
 
-        fn disk_changed(&mut self, folder: &TempFolder) {
+        pub(super) fn disk_changed(&mut self, folder: &TempFolder) {
             self.code.update(self.cx, |code, cx| code.disk_changed(folder.path(), cx));
             self.cx.run_until_parked();
         }
 
-        fn wait(&mut self, time: Duration) {
+        pub(super) fn wait(&mut self, time: Duration) {
             self.cx.executor().advance_clock(time);
             self.cx.run_until_parked();
         }
 
-        fn click(&mut self, name: &'static str) {
+        pub(super) fn click(&mut self, name: &'static str) {
             let bounds = self.cx.debug_bounds(name).unwrap_or_else(|| panic!("{name} is not drawn"));
             self.cx.simulate_click(bounds.center(), Modifiers::default());
             self.cx.run_until_parked();

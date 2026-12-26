@@ -95,10 +95,15 @@ struct Tab {
     active: bool,
 }
 
-fn doc_tab(doc: &Doc, dirty: bool, all_open: &[OpenDoc], active: bool) -> Tab {
+/// `name`: what an extension's page is called.
+fn doc_tab(doc: &Doc, name: Option<String>, dirty: bool, all_open: &[OpenDoc], active: bool) -> Tab {
     let parent = |path: &str| path.rsplit_once('/').map(|(parent, _)| base_name(parent).to_owned());
-    let (path, name) = (&doc.path, base_name(&doc.path));
-    let twin = all_open.iter().any(|other| other.doc.path != *path && base_name(&other.doc.path) == name);
+    let page = doc.kind == DocKind::Extension;
+    let (path, name) = (&doc.path, name.unwrap_or_else(|| base_name(&doc.path).to_owned()));
+    let twin = !page
+        && all_open.iter().any(|other| {
+            other.doc.kind != DocKind::Extension && other.doc.path != *path && base_name(&other.doc.path) == name
+        });
     let (id, tip) = match &doc.kind {
         DocKind::File => (format!("doc-{path}"), path.clone()),
         DocKind::Diff { staged: false } => (format!("diff-{path}"), path.clone()),
@@ -106,11 +111,12 @@ fn doc_tab(doc: &Doc, dirty: bool, all_open: &[OpenDoc], active: bool) -> Tab {
         DocKind::Commit { hash, .. } => {
             (format!("commit-{hash}-{path}"), format!("{path} · {}", hash.chars().take(7).collect::<String>()))
         }
+        DocKind::Extension => (format!("extension-{path}"), format!("확장: {name}")),
     };
     Tab {
         item: Item::Doc(doc.clone()),
         id: id.into(),
-        title: name.to_owned().into(),
+        title: name.into(),
         note: parent(path).filter(|_| twin).map(Into::into),
         tip: tip.into(),
         lead: false,
@@ -123,6 +129,7 @@ fn doc_icon(doc: &Doc) -> IconName {
     match doc.kind {
         DocKind::Diff { .. } => IconName::FileDiff,
         DocKind::Commit { .. } => IconName::GitCommitHorizontal,
+        DocKind::Extension => IconName::Blocks,
         DocKind::File => match file_icon_kind(&doc.path) {
             FileIconKind::Json => IconName::FileBraces,
             FileIconKind::Text => IconName::FileText,
@@ -249,7 +256,11 @@ impl TabStrip {
                 Item::Doc(doc) => {
                     let dirty = open_docs.iter().find(|open| open.doc == *doc).is_some_and(|open| open.dirty);
                     doc_count += 1;
-                    tabs.push(doc_tab(doc, dirty, open_docs, active));
+                    let name = (doc.kind == DocKind::Extension)
+                        .then(|| frame.extensions.read(cx).extension(&doc.path, cx))
+                        .flatten()
+                        .map(|one| one.name);
+                    tabs.push(doc_tab(doc, name, dirty, open_docs, active));
                 }
             }
         }
@@ -632,7 +643,7 @@ mod tests {
         let open = docs.clone().map(|doc| OpenDoc { dirty: doc == docs[3], doc });
         let tabs: Vec<Tab> = open
             .iter()
-            .map(|OpenDoc { doc, dirty }| doc_tab(doc, *dirty, &open, *doc == docs[1]))
+            .map(|OpenDoc { doc, dirty }| doc_tab(doc, None, *dirty, &open, *doc == docs[1]))
             .collect();
         let shown = |at: usize| (tabs[at].title.as_ref(), tabs[at].note.as_deref(), tabs[at].tip.as_ref());
         assert_eq!(shown(0), ("mod.rs", Some("a"), "src/a/mod.rs"));

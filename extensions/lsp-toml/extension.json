@@ -1,0 +1,76 @@
+{
+  "id": "lsp-toml",
+  "name": "TOML",
+  "version": "1.0.0",
+  "description": "TOML 자동완성, 오류 표시, 정의로 이동",
+  "publisher": "baton",
+  "baton": "0.3.3",
+  "license": "MIT",
+  "author": "tamasfe",
+  "homepage": "https://taplo.tamasfe.dev",
+  "contributes": {
+    "languageServers": [
+      {
+        "id": "taplo",
+        "name": "Taplo",
+        "languages": [
+          {
+            "id": "toml",
+            "extensions": [
+              ".toml"
+            ]
+          }
+        ],
+        "command": {
+          "program": "taplo",
+          "args": [
+            "lsp",
+            "stdio"
+          ]
+        },
+        "install": {
+          "download": {
+            "version": "0.10.0",
+            "targets": {
+              "macos-aarch64": {
+                "url": "https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-darwin-aarch64.gz",
+                "sha256": "713734314c3e71894b9e77513c5349835eefbd52908445a0d73b0c7dc469347d",
+                "size": 4616415,
+                "archive": "gz",
+                "bin": "taplo"
+              },
+              "macos-x86_64": {
+                "url": "https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-darwin-x86_64.gz",
+                "sha256": "898122cde3a0b1cd1cbc2d52d3624f23338218c91b5ddb71518236a4c2c10ef2",
+                "size": 4921954,
+                "archive": "gz",
+                "bin": "taplo"
+              },
+              "linux-x86_64": {
+                "url": "https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-linux-x86_64.gz",
+                "sha256": "8fe196b894ccf9072f98d4e1013a180306e17d244830b03986ee5e8eabeb6156",
+                "size": 5116068,
+                "archive": "gz",
+                "bin": "taplo"
+              },
+              "linux-aarch64": {
+                "url": "https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-linux-aarch64.gz",
+                "sha256": "033681d01eec8376c3fd38fa3703c79316f5e14bb013d859943b60a07bccdcc3",
+                "size": 4631779,
+                "archive": "gz",
+                "bin": "taplo"
+              },
+              "windows-x86_64": {
+                "url": "https://github.com/tamasfe/taplo/releases/download/0.10.0/taplo-windows-x86_64.zip",
+                "sha256": "1615eed140039bd58e7089109883b1c434de5d6de8f64a993e6e8c80ca57bdf9",
+                "size": 5182591,
+                "archive": "zip",
+                "bin": "taplo.exe"
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+}

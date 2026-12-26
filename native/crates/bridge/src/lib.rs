@@ -22,6 +22,7 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 
 pub mod admin;
+pub mod lsp;
 mod team;
 mod terminals;
 mod updater;
@@ -30,6 +31,7 @@ mod work;
 
 pub use admin::Admin;
 pub use admin::agents::{AdapterCheck, AgentCliInfo, MigrateCandidate, MigrateOrphan, MigrateScan, MigrateSummary};
+pub use lsp::{LspBackend, LspEvent, LspReceiver};
 pub use terminals::{LoginRequest, TermEvent, TerminalBackend};
 pub use updater::{Channel, Download, Downloading, InstallKind, Release, Updater};
 pub use watch::{FolderWatch, WatchReceiver, WatchTrigger};
@@ -132,6 +134,8 @@ pub struct Backend {
     handle: tokio::runtime::Handle,
     event_tx: async_channel::Sender<Event>,
     terminal_events: async_channel::Receiver<TermEvent>,
+    lsp: LspBackend,
+    lsp_events: LspReceiver,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     /// Read-held by every transcript save and deletion, so `flush_sessions` can wait for them.
     disk: Arc<RwLock<()>>,
@@ -179,12 +183,15 @@ impl Backend {
                 return Err(err);
             }
         };
+        let (lsp, lsp_events) = LspBackend::start(core.clone(), &handle);
         Ok((
             Backend {
                 core,
                 handle,
                 event_tx,
                 terminal_events,
+                lsp,
+                lsp_events,
                 runtime: Mutex::new(Some(runtime)),
                 disk: Arc::default(),
             },
@@ -200,6 +207,11 @@ impl Backend {
     /// The terminals' commands and events.
     pub fn terminals(&self) -> TerminalBackend {
         TerminalBackend { core: self.core.clone(), handle: self.handle.clone(), events: self.terminal_events.clone() }
+    }
+
+    /// Language Server Protocol client and its separate event stream.
+    pub fn lsp(&self) -> (LspBackend, LspReceiver) {
+        (self.lsp.clone(), self.lsp_events.clone())
     }
 
     /// Files, search and Git.
@@ -496,9 +508,14 @@ impl Backend {
         let core = self.core.clone();
         let event_tx = self.event_tx.clone();
         let terminal_events = self.terminal_events.clone();
+        let lsp = self.lsp.clone();
         let finish = move || {
             rt.block_on(async {
-                let _ = tokio::time::timeout(STOP_AGENTS_TIMEOUT, core.state::<Hub>().stop_all()).await;
+                let hub = core.state::<Hub>();
+                let _ = tokio::join!(
+                    tokio::time::timeout(STOP_AGENTS_TIMEOUT, hub.stop_all()),
+                    lsp.shutdown(),
+                );
             });
             rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
             event_tx.close();

@@ -1,0 +1,69 @@
+{
+  "id": "lsp-typescript",
+  "name": "TypeScript & JavaScript",
+  "version": "1.0.0",
+  "description": "TypeScript와 JavaScript 자동완성, 오류 표시, 정의로 이동",
+  "publisher": "baton",
+  "baton": "0.3.3",
+  "license": "Apache-2.0",
+  "author": "TypeFox and others",
+  "homepage": "https://github.com/typescript-language-server/typescript-language-server",
+  "contributes": {
+    "languageServers": [
+      {
+        "id": "typescript-language-server",
+        "name": "typescript-language-server",
+        "languages": [
+          {
+            "id": "typescript",
+            "extensions": [
+              ".ts",
+              ".mts",
+              ".cts"
+            ]
+          },
+          {
+            "id": "typescriptreact",
+            "extensions": [
+              ".tsx"
+            ]
+          },
+          {
+            "id": "javascript",
+            "extensions": [
+              ".js",
+              ".mjs",
+              ".cjs"
+            ]
+          },
+          {
+            "id": "javascriptreact",
+            "extensions": [
+              ".jsx"
+            ]
+          }
+        ],
+        "rootMarkers": [
+          "tsconfig.json",
+          "jsconfig.json",
+          "package.json"
+        ],
+        "command": {
+          "program": "typescript-language-server",
+          "args": [
+            "--stdio"
+          ]
+        },
+        "install": {
+          "npm": {
+            "packages": {
+              "typescript-language-server": "6.1.0",
+              "typescript": "6.0.3"
+            },
+            "bin": "typescript-language-server"
+          }
+        }
+      }
+    ]
+  }
+}

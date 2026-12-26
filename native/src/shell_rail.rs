@@ -60,6 +60,7 @@ fn side_icon(view: SideView) -> IconName {
         SideView::Search => IconName::Search,
         SideView::Git => IconName::GitBranch,
         SideView::History => IconName::Clock,
+        SideView::Extensions => IconName::Blocks,
     }
 }
 
@@ -174,7 +175,7 @@ pub struct Rail {
     /// A conversation in another folder waits for an answer.
     others_wait: bool,
     side: Option<SideView>,
-    side_order: [SideView; 4],
+    side_order: [SideView; 5],
     unfolded: Unfolded,
     /// The row under the pointer, whose name is shown beside it.
     hovered: Option<usize>,
@@ -244,6 +245,7 @@ impl Rail {
             SideView::Search => "side-search",
             SideView::Git => "side-git",
             SideView::History => "side-history",
+            SideView::Extensions => "side-extensions",
         };
         icon_button(id, side_icon(view), 18., 34., cx)
             .relative()
@@ -430,7 +432,7 @@ impl Render for Rail {
         }
         let t = tokens(cx);
         let (folders, new_chat, agents) = (self.frame.clone(), self.frame.clone(), self.frame.clone());
-        // Without a folder there are no side views; other folders may still be on the list.
+        // Without a folder only the extensions can be shown; other folders may still be on the list.
         let pick_folder = (!self.has_folder).then(|| {
             icon_button("folders", IconName::Folder, 18., 34., cx)
                 .relative()
@@ -444,7 +446,7 @@ impl Render for Rail {
             .side_order
             .into_iter()
             .enumerate()
-            .filter(|_| self.has_folder)
+            .filter(|(_, view)| self.has_folder || *view == SideView::Extensions)
             .map(|(index, view)| self.side_button(index, view, cx))
             .collect();
         let rows: Vec<_> = self.rows.iter().enumerate().map(|(at, row)| self.row(at, row, cx)).collect();

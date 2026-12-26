@@ -1,0 +1,77 @@
+{
+  "id": "lsp-rust",
+  "name": "Rust",
+  "version": "1.0.0",
+  "description": "Rust 자동완성, 오류 표시, 정의로 이동",
+  "publisher": "baton",
+  "baton": "0.3.3",
+  "license": "MIT OR Apache-2.0",
+  "author": "The rust-analyzer project",
+  "homepage": "https://rust-analyzer.github.io",
+  "contributes": {
+    "languageServers": [
+      {
+        "id": "rust-analyzer",
+        "name": "rust-analyzer",
+        "languages": [
+          {
+            "id": "rust",
+            "extensions": [
+              ".rs"
+            ]
+          }
+        ],
+        "rootMarkers": [
+          "Cargo.toml",
+          "rust-project.json"
+        ],
+        "command": {
+          "program": "rust-analyzer",
+          "args": []
+        },
+        "install": {
+          "download": {
+            "version": "2026-12-07",
+            "targets": {
+              "macos-aarch64": {
+                "url": "https://github.com/rust-lang/rust-analyzer/releases/download/2026-12-07/rust-analyzer-aarch64-apple-darwin.gz",
+                "sha256": "47d30cff7d3437433e55f182fa60f44a5a71ae7133c177617140a59202adf2ae",
+                "size": 14395982,
+                "archive": "gz",
+                "bin": "rust-analyzer"
+              },
+              "macos-x86_64": {
+                "url": "https://github.com/rust-lang/rust-analyzer/releases/download/2026-12-07/rust-analyzer-x86_64-apple-darwin.gz",
+                "sha256": "18a5a622ff6f14b01660d82636b5ea8fd65347099c0dddd10cf6876589c043da",
+                "size": 15092364,
+                "archive": "gz",
+                "bin": "rust-analyzer"
+              },
+              "linux-x86_64": {
+                "url": "https://github.com/rust-lang/rust-analyzer/releases/download/2026-12-07/rust-analyzer-x86_64-unknown-linux-gnu.gz",
+                "sha256": "d31e5f520870877b137d24ea24bc6764d4bc901758b95d84bbd2c5292da8bb9f",
+                "size": 15625087,
+                "archive": "gz",
+                "bin": "rust-analyzer"
+              },
+              "linux-aarch64": {
+                "url": "https://github.com/rust-lang/rust-analyzer/releases/download/2026-12-07/rust-analyzer-aarch64-unknown-linux-gnu.gz",
+                "sha256": "11f90183ce911c8f9485dd9edfefe56e8cba51fd5e92fef58b06f7c0ddaac174",
+                "size": 15209513,
+                "archive": "gz",
+                "bin": "rust-analyzer"
+              },
+              "windows-x86_64": {
+                "url": "https://github.com/rust-lang/rust-analyzer/releases/download/2026-12-07/rust-analyzer-x86_64-pc-windows-msvc.zip",
+                "sha256": "d64c934956b50792f121edc8286c1995c8d54ab127de6c061b6e5ded99a18fe5",
+                "size": 18181703,
+                "archive": "zip",
+                "bin": "rust-analyzer.exe"
+              }
+            }
+          }
+        }
+      }
+    ]
+  }
+}

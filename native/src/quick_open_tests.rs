@@ -405,3 +405,139 @@ fn a_message_that_arrives_while_the_box_is_open_is_found(cx: &mut TestAppContext
     window.press("backspace");
     assert_eq!(window.targets(), [Target::Heading(0), Target::Message(0, Some(0))]);
 }
+
+mod language_servers {
+    use baton_bridge::lsp::{DocumentSymbol, WorkspaceSymbol, types::SymbolKind};
+    use gpui_component::input::Rope;
+
+    use super::{test, *};
+    use crate::{
+        code_lsp::{FoundPlace, PlaceList},
+        lsp::{
+            NO_SERVER,
+            tests::{install, range},
+        },
+    };
+
+    fn symbol(name: &str, line: u32, children: Vec<DocumentSymbol>) -> DocumentSymbol {
+        DocumentSymbol {
+            name: name.into(),
+            detail: None,
+            kind: SymbolKind::STRUCT,
+            deprecated: false,
+            range: range((line, 0), (line, 9)),
+            selection_range: range((line, 3), (line, 5)),
+            children,
+        }
+    }
+
+    fn shown_as(window: &mut Opened, start: &'static str) -> Entity<QuickOpen> {
+        let frame = window.frame.clone();
+        window.cx.update(|w, cx| super::super::open(&frame, start, w, cx));
+        window.cx.run_until_parked();
+        window.view()
+    }
+
+    fn labels(view: &Entity<QuickOpen>, cx: &mut VisualTestContext) -> (Vec<String>, usize) {
+        view.read_with(cx, |view, _| (view.hits.iter().map(|hit| hit.label.clone()).collect(), view.selected))
+    }
+
+    fn message(view: &Entity<QuickOpen>, cx: &mut VisualTestContext) -> Option<String> {
+        view.read_with(cx, |view, _| view.symbols.message.clone())
+    }
+
+    /// Where the editor was sent.
+    fn places(window: &mut Opened) -> Rc<RefCell<Vec<(String, Place)>>> {
+        let went = Rc::new(RefCell::new(Vec::new()));
+        let seen = went.clone();
+        window.cx.update(|_, cx| {
+            cx.subscribe(&window.code, move |_, event: &CodeEvent, _| {
+                if let CodeEvent::Goto { doc, place, .. } = event {
+                    seen.borrow_mut().push((doc.path.clone(), *place));
+                }
+            })
+            .detach();
+        });
+        went
+    }
+
+    #[gpui::test]
+    fn at_lists_the_symbols_of_the_file(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("quick-symbols", &[("a.rs", "a\nb\nc"), ("notes.md", "n")]);
+        let (lsp, fake) = install(cx);
+        fake.symbols.set(vec![symbol("Store", 0, vec![symbol("open", 1, vec![]), symbol("close", 2, vec![])]), symbol("other", 3, vec![])]);
+        let mut window = open(&folder, cx);
+        let went = places(&mut window);
+
+        window.code.update(window.cx, |code, cx| code.open(Doc::file("notes.md"), None, cx));
+        let view = shown_as(&mut window, "@");
+        assert_eq!(message(&view, window.cx).as_deref(), Some(NO_SERVER));
+        window.cx.simulate_keystrokes("escape");
+
+        window.code.update(window.cx, |code, cx| code.open(Doc::file("a.rs"), None, cx));
+        lsp.update(window.cx, |lsp, cx| lsp.open(folder.path(), "a.rs", Rope::from("a"), cx));
+        let view = shown_as(&mut window, "@");
+        assert_eq!(labels(&view, window.cx), (["Store", "open", "close", "other"].map(String::from).to_vec(), 0));
+        window.cx.simulate_input("clo");
+        window.cx.run_until_parked();
+        assert_eq!(labels(&view, window.cx), (["Store", "close"].map(String::from).to_vec(), 1));
+        let asked = fake.take().iter().filter(|call| call.starts_with("symbols")).count();
+        assert_eq!(asked, 1, "typing only filters");
+        window.cx.simulate_keystrokes("enter");
+        window.cx.run_until_parked();
+        assert!(!window.shown());
+        assert_eq!(*went.borrow(), [("a.rs".to_owned(), Place { line: 3, column: 4 })]);
+    }
+
+    #[gpui::test]
+    fn percent_searches_the_folder_after_a_pause(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("quick-folder-symbols", &[("src/a.rs", "a\nb\nc")]);
+        let (_, fake) = install(cx);
+        let found = |name: &str, inside: bool| WorkspaceSymbol {
+            name: name.into(),
+            container_name: Some("crate".into()),
+            kind: SymbolKind::FUNCTION,
+            deprecated: false,
+            path: "/x".into(),
+            relative_path: inside.then(|| "src/a.rs".to_owned()),
+            range: Some(range((1, 0), (1, 1))),
+        };
+        fake.folder_symbols.set(vec![found("reopen", true), found("open", true), found("open_std", false)]);
+        let mut window = open(&folder, cx);
+        let went = places(&mut window);
+        let view = shown_as(&mut window, "%");
+        assert!(message(&view, window.cx).is_some());
+        window.cx.simulate_input("op");
+        window.cx.simulate_input("en");
+        window.cx.run_until_parked();
+        assert!(!fake.take().iter().any(|call| call.starts_with("find")), "still typing");
+        window.cx.executor().advance_clock(Duration::from_millis(300));
+        window.cx.run_until_parked();
+        assert_eq!(fake.take(), ["find open"]);
+        assert_eq!(labels(&view, window.cx).0, ["open", "reopen"]);
+        window.cx.simulate_keystrokes("enter");
+        window.cx.run_until_parked();
+        assert_eq!(*went.borrow(), [("src/a.rs".to_owned(), Place { line: 2, column: 1 })]);
+    }
+
+    #[gpui::test]
+    fn given_places_are_filtered_and_opened(cx: &mut TestAppContext) {
+        let folder = TempFolder::new("quick-places", &[("a.rs", "a\nb\nc")]);
+        let mut window = open(&folder, cx);
+        let went = places(&mut window);
+        let place = |line, text: &str| FoundPlace { path: "a.rs".into(), place: Place { line, column: 1 }, text: text.into() };
+        let list = PlaceList { title: "참조 2곳".into(), places: vec![place(1, "let a"), place(3, "call(c)")] };
+        let frame = window.frame.clone();
+        window.cx.update(|w, cx| open_places(&frame, Rc::new(list), w, cx));
+        window.cx.run_until_parked();
+        let view = window.view();
+        assert_eq!(view.read_with(window.cx, |view, _| view.hits.len()), 2);
+        assert!(window.cx.debug_bounds("quick-open-row-1").is_some());
+        window.cx.simulate_input("call");
+        window.cx.run_until_parked();
+        assert_eq!(view.read_with(window.cx, |view, _| view.hits.len()), 1);
+        window.cx.simulate_keystrokes("enter");
+        window.cx.run_until_parked();
+        assert_eq!(*went.borrow(), [("a.rs".to_owned(), Place { line: 3, column: 1 })]);
+    }
+}

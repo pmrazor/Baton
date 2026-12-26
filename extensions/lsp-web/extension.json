@@ -1,0 +1,124 @@
+{
+  "id": "lsp-web",
+  "name": "HTML, CSS & JSON",
+  "version": "1.0.0",
+  "description": "HTML, CSS, JSON 자동완성, 오류 표시, 정의로 이동",
+  "publisher": "baton",
+  "baton": "0.3.3",
+  "license": "MIT",
+  "author": "hrsh7th",
+  "homepage": "https://github.com/hrsh7th/vscode-langservers-extracted",
+  "contributes": {
+    "languageServers": [
+      {
+        "id": "html",
+        "name": "HTML",
+        "languages": [
+          {
+            "id": "html",
+            "extensions": [
+              ".html",
+              ".htm"
+            ]
+          }
+        ],
+        "command": {
+          "program": "vscode-html-language-server",
+          "args": [
+            "--stdio"
+          ]
+        },
+        "install": {
+          "npm": {
+            "packages": {
+              "vscode-langservers-extracted": "4.10.0"
+            },
+            "bin": "vscode-html-language-server"
+          }
+        },
+        "initializationOptions": {
+          "provideFormatter": true
+        },
+        "snippets": true
+      },
+      {
+        "id": "css",
+        "name": "CSS",
+        "languages": [
+          {
+            "id": "css",
+            "extensions": [
+              ".css"
+            ]
+          },
+          {
+            "id": "scss",
+            "extensions": [
+              ".scss"
+            ]
+          },
+          {
+            "id": "less",
+            "extensions": [
+              ".less"
+            ]
+          }
+        ],
+        "command": {
+          "program": "vscode-css-language-server",
+          "args": [
+            "--stdio"
+          ]
+        },
+        "install": {
+          "npm": {
+            "packages": {
+              "vscode-langservers-extracted": "4.10.0"
+            },
+            "bin": "vscode-css-language-server"
+          }
+        },
+        "initializationOptions": {
+          "provideFormatter": true
+        },
+        "snippets": true
+      },
+      {
+        "id": "json",
+        "name": "JSON",
+        "languages": [
+          {
+            "id": "json",
+            "extensions": [
+              ".json"
+            ]
+          },
+          {
+            "id": "jsonc",
+            "extensions": [
+              ".jsonc"
+            ]
+          }
+        ],
+        "command": {
+          "program": "vscode-json-language-server",
+          "args": [
+            "--stdio"
+          ]
+        },
+        "install": {
+          "npm": {
+            "packages": {
+              "vscode-langservers-extracted": "4.10.0"
+            },
+            "bin": "vscode-json-language-server"
+          }
+        },
+        "initializationOptions": {
+          "provideFormatter": true
+        },
+        "snippets": true
+      }
+    ]
+  }
+}

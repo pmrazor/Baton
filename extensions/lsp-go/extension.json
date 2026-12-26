@@ -1,0 +1,48 @@
+{
+  "id": "lsp-go",
+  "name": "Go",
+  "version": "1.0.0",
+  "description": "Go 자동완성, 오류 표시, 정의로 이동",
+  "publisher": "baton",
+  "baton": "0.3.3",
+  "license": "BSD-3-Clause",
+  "author": "The Go Authors",
+  "homepage": "https://pkg.go.dev/golang.org/x/tools/gopls",
+  "contributes": {
+    "languageServers": [
+      {
+        "id": "gopls",
+        "name": "gopls",
+        "languages": [
+          {
+            "id": "go",
+            "extensions": [
+              ".go"
+            ]
+          },
+          {
+            "id": "go.mod",
+            "filenames": [
+              "go.mod"
+            ]
+          }
+        ],
+        "rootMarkers": [
+          "go.work",
+          "go.mod"
+        ],
+        "command": {
+          "program": "gopls",
+          "args": []
+        },
+        "install": {
+          "go": {
+            "module": "golang.org/x/tools/gopls",
+            "version": "v0.25.0",
+            "bin": "gopls"
+          }
+        }
+      }
+    ]
+  }
+}

@@ -17,7 +17,7 @@ use std::{
 
 use baton_bridge::{EditEntry, EditKind, LoadedHistory};
 use baton_model::{AppState, Changes, ChatItem, ItemChange, MergeState, Session, TaskInfo, ToolCallContent};
-use gpui::{AppContext as _, Context, Entity, Subscription, Task};
+use gpui::{AppContext as _, Context, Entity, EventEmitter, Subscription, Task};
 
 use crate::{
     chat_tool::relative_to,
@@ -368,6 +368,14 @@ struct FolderHistory {
     save_task: Option<Task<()>>,
 }
 
+/// A file was just written, by an agent, a merge or the editor.
+pub struct Recorded {
+    pub folder: String,
+    pub path: String,
+}
+
+impl EventEmitter<Recorded> for History {}
+
 /// Per-folder edit history owned by [`crate::shell_frame::Frame`].
 pub struct History {
     store: Entity<Store>,
@@ -559,6 +567,7 @@ impl History {
         if !data.loaded {
             data.pending_before_load.push(entry.clone());
         }
+        cx.emit(Recorded { folder: folder.to_owned(), path: entry.path.clone() });
         record_entry(&mut data.entries, entry);
         data.version += 1;
         if self.folder.as_deref() == Some(folder) {

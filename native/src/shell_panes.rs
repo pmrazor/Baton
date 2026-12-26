@@ -9,8 +9,9 @@ use gpui_component::{Sizable as _, WindowExt as _, spinner::Spinner};
 use super::{ResizeDrag, Shell, empty_logo, no_chat_view};
 use crate::{
     chat_pane::{ChatPane, OpenDiff},
-    code::Doc,
+    code::{Doc, DocKind},
     code_view::DocPane,
+    extension_page::ExtensionPage,
     file_tree::DragEntry,
     panes::{Axis, Divider, GroupId, Item, Kind, Layout, Rect, Sizes, SplitPath, Zone},
     shell_frame::{PANE_MIN_H, PANE_MIN_W},
@@ -82,6 +83,18 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if doc.kind == DocKind::Extension {
+            self.doc_panes.remove(&slot);
+            match self.extension_pages.get(&slot) {
+                Some(page) => page.update(cx, |page, cx| page.set_id(&doc.path, cx)),
+                None => {
+                    let (frame, id) = (self.frame.clone(), doc.path.clone());
+                    self.extension_pages.insert(slot, cx.new(|cx| ExtensionPage::new(frame, id, cx)));
+                }
+            }
+            return;
+        }
+        self.extension_pages.remove(&slot);
         if let Some(pane) = self.doc_panes.get(&slot) {
             pane.update(cx, |pane, cx| pane.set_doc(folder.to_owned(), doc.clone(), cx));
         } else {
@@ -105,6 +118,7 @@ impl Shell {
         keep.extend(layout_groups.iter().copied().map(Some));
         self.strips.retain(|slot, _| slot.is_none() || keep.contains(slot));
         self.doc_panes.retain(|slot, _| visible.contains(slot));
+        self.extension_pages.retain(|slot, _| visible.contains(slot));
         self.group_focus.retain(|slot, _| slot.is_none() || keep.contains(slot));
         for &slot in slots {
             self.strips
@@ -146,6 +160,15 @@ impl Shell {
         let slot = self.active_slot();
         let Some(body) = self.pane_bodies.get(&slot) else { return };
         match body {
+            PaneBody::Doc(doc) if doc.kind == DocKind::Extension => {
+                if let Some(page) = self.extension_pages.get(&slot).cloned() {
+                    window.defer(cx, move |window, cx| {
+                        if !window.has_active_dialog(cx) {
+                            page.update(cx, |page, cx| page.focus(window, cx));
+                        }
+                    });
+                }
+            }
             PaneBody::Doc(_) => {
                 if let Some(doc_pane) = self.doc_panes.get(&slot).cloned() {
                     window.defer(cx, move |window, cx| {
@@ -305,6 +328,10 @@ impl Shell {
         match body {
             PaneBody::Chat(key) => match self.panes.get(key) {
                 Some(pane) => pane.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
+                None => div().into_any_element(),
+            },
+            PaneBody::Doc(doc) if doc.kind == DocKind::Extension => match self.extension_pages.get(&slot) {
+                Some(page) => page.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
                 None => div().into_any_element(),
             },
             PaneBody::Doc(_) => match self.doc_panes.get(&slot) {

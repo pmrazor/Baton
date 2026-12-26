@@ -300,6 +300,303 @@
       ]
     },
     {
+      "id": "lsp-bash",
+      "name": "Bash",
+      "version": "1.0.0",
+      "description": "셸 스크립트 자동완성, 오류 표시, 정의로 이동",
+      "publisher": "baton",
+      "baton": "0.3.3",
+      "license": "MIT",
+      "author": "Mads Hartmann",
+      "homepage": "https://github.com/bash-lsp/bash-language-server",
+      "kinds": [
+        "languageServers"
+      ],
+      "keywords": [
+        "bash-language-server",
+        "shellscript",
+        ".sh",
+        ".bash"
+      ],
+      "files": [
+        {
+          "path": "extension.json",
+          "sha256": "b7f5cc1a41f34792831abbded20e0a97f1e4bf2229533438721d9c6ae8bb1b67",
+          "size": 950
+        }
+      ]
+    },
+    {
+      "id": "lsp-c-cpp",
+      "name": "C & C++",
+      "version": "1.0.0",
+      "description": "C와 C++ 자동완성, 오류 표시, 정의로 이동",
+      "publisher": "baton",
+      "baton": "0.3.3",
+      "license": "Apache-2.0 WITH LLVM-exception",
+      "author": "LLVM project",
+      "homepage": "https://clangd.llvm.org",
+      "kinds": [
+        "languageServers"
+      ],
+      "keywords": [
+        "clangd",
+        "c",
+        ".c",
+        ".h",
+        "cpp",
+        ".cc",
+        ".cpp",
+        ".cxx",
+        ".hpp",
+        ".hh",
+        ".hxx"
+      ],
+      "files": [
+        {
+          "path": "extension.json",
+          "sha256": "ab9c56dd58006bb123f3572f624bce48c62f6d53085231089900ce7a46fc2eac",
+          "size": 2662
+        }
+      ]
+    },
+    {
+      "id": "lsp-go",
+      "name": "Go",
+      "version": "1.0.0",
+      "description": "Go 자동완성, 오류 표시, 정의로 이동",
+      "publisher": "baton",
+      "baton": "0.3.3",
+      "license": "BSD-3-Clause",
+      "author": "The Go Authors",
+      "homepage": "https://pkg.go.dev/golang.org/x/tools/gopls",
+      "kinds": [
+        "languageServers"
+      ],
+      "keywords": [
+        "gopls",
+        "go",
+        ".go",
+        "go.mod"
+      ],
+      "files": [
+        {
+          "path": "extension.json",
+          "sha256": "a5db9b929c76c2042b6bae2527767399121f57a63421598531266470495e679d",
+          "size": 1003
+        }
+      ]
+    },
+    {
+      "id": "lsp-lua",
+      "name": "Lua",
+      "version": "1.0.0",
+      "description": "Lua 자동완성, 오류 표시, 정의로 이동",
+      "publisher": "baton",
+      "baton": "0.3.3",
+      "license": "MIT",
+      "author": "Lua Language Server (LuaLS) contributors",
+      "homepage": "https://luals.github.io",
+      "kinds": [
+        "languageServers"
+      ],
+      "keywords": [
+        "lua-language-server",
+        "lua",
+        ".lua"
+      ],
+      "files": [
+        {
+          "path": "extension.json",
+          "sha256": "3015692f486b8f4cf468224010c2b66abad5a2589cf69a4e5a5168ba8545d827",
+          "size": 2834
+        }
+      ]
+    },
+    {
+      "id": "lsp-python",
+      "name": "Python",
+      "version": "1.0.0",
+      "description": "Python 자동완성, 오류 표시, 정의로 이동",
+      "publisher": "baton",
+      "baton": "0.3.3",
+      "license": "MIT",
+      "author": "Microsoft Corporation",
+      "homepage": "https://github.com/microsoft/pyright",
+      "kinds": [
+        "languageServers"
+      ],
+      "keywords": [
+        "pyright",
+        "Pyright",
+        "python",
+        ".py",
+        ".pyi"
+      ],
+      "files": [
+        {
+          "path": "extension.json",
+          "sha256": "c25cd0da25b52bef5ac796c9e0afdfd28938ac64ec4a438b59babfc3858a56c8",
+          "size": 1305
+        }
+      ]
+    },
+    {
+      "id": "lsp-rust",
+      "name": "Rust",
+      "version": "1.0.0",
+      "description": "Rust 자동완성, 오류 표시, 정의로 이동",
+      "publisher": "baton",
+      "baton": "0.3.3",
+      "license": "MIT OR Apache-2.0",
+      "author": "The rust-analyzer project",
+      "homepage": "https://rust-analyzer.github.io",
+      "kinds": [
+        "languageServers"
+      ],
+      "keywords": [
+        "rust-analyzer",
+        "rust",
+        ".rs"
+      ],
+      "files": [
+        {
+          "path": "extension.json",
+          "sha256": "4d9525c066335e90d0fc6617248efd6b549fb0378c1223364873edd27714507f",
+          "size": 2851
+        }
+      ]
+    },
+    {
+      "id": "lsp-toml",
+      "name": "TOML",
+      "version": "1.0.0",
+      "description": "TOML 자동완성, 오류 표시, 정의로 이동",
+      "publisher": "baton",
+      "baton": "0.3.3",
+      "license": "MIT",
+      "author": "tamasfe",
+      "homepage": "https://taplo.tamasfe.dev",
+      "kinds": [
+        "languageServers"
+      ],
+      "keywords": [
+        "taplo",
+        "Taplo",
+        "toml",
+        ".toml"
+      ],
+      "files": [
+        {
+          "path": "extension.json",
+          "sha256": "c2dca54bf69bd2148806b125c80992360df41bc4503ec7d0f33c347fb267bb80",
+          "size": 2548
+        }
+      ]
+    },
+    {
+      "id": "lsp-typescript",
+      "name": "TypeScript & JavaScript",
+      "version": "1.0.0",
+      "description": "TypeScript와 JavaScript 자동완성, 오류 표시, 정의로 이동",
+      "publisher": "baton",
+      "baton": "0.3.3",
+      "license": "Apache-2.0",
+      "author": "TypeFox and others",
+      "homepage": "https://github.com/typescript-language-server/typescript-language-server",
+      "kinds": [
+        "languageServers"
+      ],
+      "keywords": [
+        "typescript-language-server",
+        "typescript",
+        ".ts",
+        ".mts",
+        ".cts",
+        "typescriptreact",
+        ".tsx",
+        "javascript",
+        ".js",
+        ".mjs",
+        ".cjs",
+        "javascriptreact",
+        ".jsx"
+      ],
+      "files": [
+        {
+          "path": "extension.json",
+          "sha256": "39b6157ca59ca33e6c5a6efca5d0dd28f8e5c4872b1f7509447a2f26f302ea52",
+          "size": 1636
+        }
+      ]
+    },
+    {
+      "id": "lsp-web",
+      "name": "HTML, CSS & JSON",
+      "version": "1.0.0",
+      "description": "HTML, CSS, JSON 자동완성, 오류 표시, 정의로 이동",
+      "publisher": "baton",
+      "baton": "0.3.3",
+      "license": "MIT",
+      "author": "hrsh7th",
+      "homepage": "https://github.com/hrsh7th/vscode-langservers-extracted",
+      "kinds": [
+        "languageServers"
+      ],
+      "keywords": [
+        "html",
+        "HTML",
+        ".html",
+        ".htm",
+        "css",
+        "CSS",
+        ".css",
+        "scss",
+        ".scss",
+        "less",
+        ".less",
+        "json",
+        "JSON",
+        ".json",
+        "jsonc",
+        ".jsonc"
+      ],
+      "files": [
+        {
+          "path": "extension.json",
+          "sha256": "d94f3e2b8d810c9036dbcda24a7269ce531589666eeacb10ada875f4ebee6889",
+          "size": 2722
+        }
+      ]
+    },
+    {
+      "id": "lsp-yaml",
+      "name": "YAML",
+      "version": "1.0.0",
+      "description": "YAML 자동완성, 오류 표시, 정의로 이동",
+      "publisher": "baton",
+      "baton": "0.3.3",
+      "license": "MIT",
+      "author": "Red Hat",
+      "homepage": "https://github.com/redhat-developer/yaml-language-server",
+      "kinds": [
+        "languageServers"
+      ],
+      "keywords": [
+        "yaml-language-server",
+        "yaml",
+        ".yaml",
+        ".yml"
+      ],
+      "files": [
+        {
+          "path": "extension.json",
+          "sha256": "1003459aa5188dec653c386ed724e49dd63015788ef85794b5660db9dc18fdce",
+          "size": 936
+        }
+      ]
+    },
+    {
       "id": "theme-catppuccin",
       "name": "Catppuccin",
       "version": "1.0.0",

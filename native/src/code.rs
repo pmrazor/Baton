@@ -1,12 +1,15 @@
 //! Which files and diffs are open in each folder, and what the side views and the editor tell each
 //! other. The texts being edited belong to [`crate::code_view::CodeView`].
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, rc::Rc};
 
 use baton_bridge::Work;
 use gpui::{Context, EventEmitter};
 
-use crate::terminal_panel::{Close, closing};
+use crate::{
+    code_lsp::{LanguageCommand, PlaceList},
+    terminal_panel::{Close, closing},
+};
 
 /// What a tab next to the conversations shows. `path` is relative to the folder, `/` separated.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -22,6 +25,8 @@ pub enum DocKind {
     Diff { staged: bool },
     /// What a commit did to the file.
     Commit { hash: String, orig_path: Option<String> },
+    /// The page of an extension; `path` is its id, not a file.
+    Extension,
 }
 
 impl Doc {
@@ -35,6 +40,10 @@ impl Doc {
 
     pub fn commit(path: impl Into<String>, hash: impl Into<String>, orig_path: Option<String>) -> Self {
         Self { path: path.into(), kind: DocKind::Commit { hash: hash.into(), orig_path } }
+    }
+
+    pub fn extension(id: impl Into<String>) -> Self {
+        Self { path: id.into(), kind: DocKind::Extension }
     }
 
     pub fn is_file(&self) -> bool {
@@ -89,6 +98,12 @@ pub enum CodeEvent {
     SendToChat(String),
     /// Something went wrong that the user should read; the window shows it.
     Problem(String),
+    /// The same for something that is no error.
+    Note(String),
+    /// Run a command of the language servers on the shown file.
+    Language(LanguageCommand),
+    /// Places in the folder to choose from.
+    Places(Rc<PlaceList>),
 }
 
 #[derive(Default)]
@@ -371,6 +386,10 @@ impl Code {
 
     pub fn problem(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         cx.emit(CodeEvent::Problem(message.into()));
+    }
+
+    pub fn note(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        cx.emit(CodeEvent::Note(message.into()));
     }
 
     /// Sends a formatted snippet from the editor to the shown conversation's composer.

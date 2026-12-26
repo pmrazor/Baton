@@ -13,6 +13,7 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use crate::{
+    code_lsp::kind_name,
     fuzzy,
     git_model::relative_time,
     quick_open::{Mode, QuickOpen, Target, mode_of, parse},
@@ -87,6 +88,31 @@ impl QuickOpen {
                     .when(message.is_none(), |d| d.child(pill("제목")))
             }
             Target::More(_) => row.pl(px(31.)).child(small().child(hit.label.clone())),
+            &Target::Symbol(at) => {
+                let symbol = self.symbols.row(at)?;
+                row.pl(px(10. + 16. * symbol.depth.min(8) as f32))
+                    .child(label().flex_none().max_w(relative(0.7)))
+                    .child(small().flex_1().min_w_0().truncate().child(symbol.detail.clone()))
+                    .child(small().child(kind_name(symbol.kind)))
+            }
+            &Target::FolderSymbol(at) => {
+                let symbol = self.symbols.found.get(at)?;
+                let path = symbol.relative_path.as_deref().unwrap_or_default();
+                let line = symbol.range.map(|range| format!(":{}", range.start.line + 1)).unwrap_or_default();
+                let within = symbol.container_name.as_deref().filter(|name| !name.is_empty());
+                let within = within.map(|name| format!("{name} · ")).unwrap_or_default();
+                row.child(label().flex_none().max_w(relative(0.6)))
+                    .child(small().flex_1().min_w_0().truncate().child(format!("{within}{path}{line}")))
+                    .child(small().child(kind_name(symbol.kind)))
+            }
+            &Target::Place(at) => {
+                let found = self.symbols.place(at)?;
+                let (name, _, dir, _) = fuzzy::split_path(&found.path, &[]);
+                row.child(icon(IconName::File))
+                    .child(div().flex_none().child(format!("{name}:{}", found.place.line)))
+                    .child(div().flex_1().min_w_0().truncate().text_size(text(12.)).text_color(t.text_2).child(found.text.clone()))
+                    .child(small().max_w(relative(0.35)).truncate().child(dir.to_owned()))
+            }
         })
     }
 
@@ -95,10 +121,20 @@ impl QuickOpen {
         let typed = self.input.read(cx).value();
         let (mode, query) = mode_of(&typed);
         let nothing = self.hits.is_empty();
+        if self.symbols.places.is_some() {
+            return nothing.then(|| "일치하는 곳이 없어요.".to_owned());
+        }
         let note = match mode {
             Mode::Commands => nothing.then_some("일치하는 명령이 없어요."),
             Mode::Chats if query.is_empty() => Some("찾을 단어를 입력해 주세요"),
             Mode::Chats => (nothing && !self.is_searching()).then_some("일치하는 대화 내용이 없어요."),
+            Mode::Symbols | Mode::FolderSymbols if nothing && self.symbols.message.is_some() => {
+                return self.symbols.message.clone();
+            }
+            Mode::Symbols if self.is_asking() => Some("심볼을 불러오는 중…"),
+            Mode::Symbols => nothing.then_some("일치하는 심볼이 없어요."),
+            Mode::FolderSymbols if self.is_searching() => nothing.then_some("찾는 중…"),
+            Mode::FolderSymbols => nothing.then_some("일치하는 심볼이 없어요."),
             Mode::Names if self.error.is_some() => return self.error.clone(),
             Mode::Names if typed.trim() == ":" => Some("이동할 줄 번호를 입력해 주세요"),
             Mode::Names if parse(query).0.is_empty() && self.line.is_some() => {

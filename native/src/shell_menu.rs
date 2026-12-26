@@ -29,8 +29,8 @@ use crate::{
 
 actions!(baton_shell, [
     NewChat, OpenFolder, ClearRecentFolders, CloseTab, GoBack, GoForward, TogglePanel, ToggleSide,
-    ShowFiles, ShowSearch, ShowGit, QuickOpen, OpenCommands, SearchChats, OpenAppearance, OpenTerminal,
-    OpenGitHub, CheckUpdate, Quit
+    ShowFiles, ShowSearch, ShowGit, ShowExtensions, QuickOpen, OpenCommands, SearchChats, OpenAppearance, OpenTerminal,
+    OpenGitHub, CheckUpdate, ShowProblems, GoToSymbol, SearchSymbols, Quit
 ]);
 
 #[derive(Clone, Debug, PartialEq, Action)]
@@ -46,7 +46,9 @@ icon_assets!(
         ArrowLeftRight,
         ArrowUpFromLine,
         Atom,
+        Blocks,
         Bot,
+        Braces,
         ChevronsDownUp,
         Clock,
         CloudDownload,
@@ -152,6 +154,8 @@ pub fn side_label(view: SideView) -> &'static str {
         SideView::Git if MAC => "깃 (⇧⌘G)",
         SideView::Git => "깃 (Ctrl+Shift+G)",
         SideView::History => "히스토리",
+        SideView::Extensions if MAC => "확장 (⇧⌘X)",
+        SideView::Extensions => "확장 (Ctrl+Shift+X)",
     }
 }
 
@@ -187,7 +191,9 @@ pub fn install_with(frame: &Entity<Frame>, in_window_menu_bar: bool, cx: &mut Ap
     on::<ShowFiles>(frame, cx, |frame, cx| frame.go_to_side(SideView::Files, cx));
     on::<ShowSearch>(frame, cx, |frame, cx| frame.go_to_side(SideView::Search, cx));
     on::<ShowGit>(frame, cx, |frame, cx| frame.go_to_side(SideView::Git, cx));
+    on::<ShowExtensions>(frame, cx, |frame, cx| frame.go_to_side(SideView::Extensions, cx));
     on::<OpenTerminal>(frame, cx, |frame, cx| frame.open_panel(PanelTab::Terminal, cx));
+    on::<ShowProblems>(frame, cx, |frame, cx| frame.open_panel(PanelTab::Problems, cx));
     on::<CheckUpdate>(frame, cx, |frame, cx| frame.updates.update(cx, |updates, cx| updates.check(true, cx)));
     let recent_frame = frame.downgrade();
     cx.on_action(move |action: &OpenRecentFolder, cx| {
@@ -220,6 +226,8 @@ pub fn install_with(frame: &Entity<Frame>, in_window_menu_bar: bool, cx: &mut Ap
     on_box::<QuickOpen>(frame, "", cx);
     on_box::<OpenCommands>(frame, ">", cx);
     on_box::<SearchChats>(frame, "#", cx);
+    on_box::<GoToSymbol>(frame, "@", cx);
+    on_box::<SearchSymbols>(frame, "%", cx);
     let quitting = frame.downgrade();
     cx.on_action(move |_: &Quit, cx| match quitting.upgrade() {
         Some(frame) if !unsaved(&frame, None, cx).is_empty() => in_window(cx, move |window, cx| {
@@ -250,9 +258,13 @@ pub fn install_with(frame: &Entity<Frame>, in_window_menu_bar: bool, cx: &mut Ap
         KeyBinding::new(files, ShowFiles, None),
         KeyBinding::new(search, ShowSearch, None),
         KeyBinding::new(git, ShowGit, None),
+        KeyBinding::new(if MAC { "cmd-shift-x" } else { "ctrl-shift-x" }, ShowExtensions, None),
         KeyBinding::new(find, QuickOpen, None),
         KeyBinding::new(if MAC { "cmd-shift-p" } else { "ctrl-shift-p" }, OpenCommands, None),
         KeyBinding::new(if MAC { "cmd-shift-h" } else { "ctrl-shift-h" }, SearchChats, None),
+        KeyBinding::new(if MAC { "cmd-shift-m" } else { "ctrl-shift-m" }, ShowProblems, None),
+        KeyBinding::new(if MAC { "cmd-shift-o" } else { "ctrl-shift-o" }, GoToSymbol, None),
+        KeyBinding::new(if MAC { "cmd-t" } else { "ctrl-t" }, SearchSymbols, None),
     ]);
     if MAC {
         // With shift, some keyboards report `_` instead of `-`.

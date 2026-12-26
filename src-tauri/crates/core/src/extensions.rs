@@ -233,7 +233,7 @@ enum Source {
     Remote(reqwest::Url),
 }
 
-fn is_local_host(host: &str) -> bool {
+pub(crate) fn is_local_host(host: &str) -> bool {
     host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1"
 }
 
@@ -460,7 +460,7 @@ async fn install_inner(root: PathBuf, app_version: String, url: String, id: Stri
     .map_err(|e| FsError::io(e.to_string()))?
 }
 
-fn list_inner(root: &Path) -> Vec<InstalledExtension> {
+pub(crate) fn list_inner(root: &Path) -> Vec<InstalledExtension> {
     let state = load_state(root);
     let Ok(rd) = std::fs::read_dir(root) else { return Vec::new() };
     let mut out = Vec::new();
@@ -547,7 +547,13 @@ pub async fn ext_install(core: &Core, app_version: String, url: String, id: Stri
 
 pub async fn ext_uninstall(core: &Core, id: String) -> Result<(), FsError> {
     let root = extensions_root(core);
-    blocking(move || uninstall_inner(&root, &id)).await
+    let data_dir = core.data_dir().to_path_buf();
+    blocking(move || {
+        uninstall_inner(&root, &id)?;
+        crate::lang_servers::remove_extension_servers(&data_dir, &id);
+        Ok(())
+    })
+    .await
 }
 
 pub async fn ext_set_enabled(core: &Core, id: String, enabled: bool) -> Result<(), FsError> {

@@ -48,7 +48,7 @@ pub fn bind_keys(cx: &mut App) {
         ]);
     } else {
         // The app's shortcuts, which shells and editors need themselves.
-        cx.bind_keys(["ctrl-n", "ctrl-o", "ctrl-w", "ctrl-q", "ctrl-b", "ctrl-p", "alt-left", "alt-right"].map(|key| KeyBinding::new(key, NoAction, context)));
+        cx.bind_keys(["ctrl-n", "ctrl-o", "ctrl-w", "ctrl-q", "ctrl-b", "ctrl-p", "ctrl-t", "alt-left", "alt-right"].map(|key| KeyBinding::new(key, NoAction, context)));
     }
 }
 
