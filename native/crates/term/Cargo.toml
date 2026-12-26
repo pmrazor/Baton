@@ -1,6 +1,7 @@
 [package]
 name = "baton-term"
 version = "0.0.0"
+license = "Apache-2.0"
 edition = "2024"
 publish = false
 description = "Terminal emulator model for the native front end: grid, input encoding, selection, links. No UI toolkit, no PTY."

@@ -104,7 +104,7 @@ export default function AboutPanel({ autoCheck = false }: { autoCheck?: boolean 
         </div>
       </div>
       <button className="link-btn" onClick={() => openExternal(REPO_URL)}>
-        github.com/pmrazor/Baton
+        github.com/Baton-IDE/Baton
       </button>
 
       <h3>오픈소스 라이선스</h3>

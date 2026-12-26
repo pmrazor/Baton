@@ -17,7 +17,9 @@ use serde_json::{Value, json};
 
 use crate::{file_icons, prefs::Prefs, store_api::Reply, themes};
 
-pub const DEFAULT_REGISTRY: &str = "https://raw.githubusercontent.com/pmrazor/Baton/main/extensions/index.json";
+pub const DEFAULT_REGISTRY: &str = "https://raw.githubusercontent.com/Baton-IDE/extensions/main/index.json";
+/// The default up to 0.3.4, a folder of the app's own repository; one saved as the user's choice means the default.
+const OLD_REGISTRY: &str = "https://raw.githubusercontent.com/pmrazor/Baton/main/extensions/index.json";
 /// The setting with another address, if one was entered.
 pub const REGISTRY: &str = "extensionRegistry";
 /// The sources of language servers that the user agreed to download from, by extension.
@@ -288,7 +290,13 @@ fn consent(extension: &str, sources: Vec<String>, cx: &mut App) {
 }
 
 pub fn registry_url(cx: &App) -> String {
-    Prefs::get(REGISTRY, cx).as_str().unwrap_or(DEFAULT_REGISTRY).to_owned()
+    let saved = Prefs::get(REGISTRY, cx);
+    saved.as_str().filter(|url| !is_default(url)).unwrap_or(DEFAULT_REGISTRY).to_owned()
+}
+
+/// Whether the address stands for the default one.
+pub fn is_default(url: &str) -> bool {
+    [DEFAULT_REGISTRY, OLD_REGISTRY].contains(&url)
 }
 
 #[derive(Default)]
@@ -398,7 +406,7 @@ impl ExtensionsStore {
     /// Takes the address that was entered (none restores the default) and reads everything again.
     pub fn set_registry(&mut self, entered: &str, cx: &mut Context<Self>) {
         let entered = entered.trim();
-        let own = !entered.is_empty() && entered != DEFAULT_REGISTRY;
+        let own = !entered.is_empty() && !is_default(entered);
         Prefs::set(REGISTRY, own.then_some(entered).map_or(Value::Null, Into::into), cx);
         self.refresh(cx);
     }

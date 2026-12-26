@@ -2,6 +2,7 @@
 name = "baton-core"
 # Not the app's version: the app passes that to `start`.
 version = "0.0.0"
+license = "Apache-2.0"
 description = "Baton's backend, independent of the UI toolkit"
 edition = "2021"
 publish = false

@@ -54,7 +54,7 @@
     ],
     "createUpdaterArtifacts": true,
     "publisher": "pmrazor",
-    "homepage": "https://github.com/pmrazor/Baton",
+    "homepage": "https://github.com/Baton-IDE/Baton",
     "shortDescription": "One workspace for all your coding agents",
     "category": "DeveloperTool",
     "macOS": {
@@ -65,7 +65,7 @@
     "updater": {
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU5OUU4Qzk0ODc4MkU1QjIKUldTeTVZS0hsSXllV1UwU3BQdDk5VFBXTXY4NnlqME5TUXplU2tvUUhqQndIak1ob2NKd3ltTFAK",
       "endpoints": [
-        "https://github.com/pmrazor/Baton/releases/latest/download/latest.json"
+        "https://github.com/Baton-IDE/Baton/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"

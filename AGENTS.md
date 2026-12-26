@@ -92,7 +92,7 @@ Frontend `src/`:
   `cmEngine.ts`/`cmDiffEngine.ts` (lazy-loaded), `codeHelpers.ts` (pure), `ExtensionHintBar.tsx`, `gitGutter.ts`, `blameGutter.ts`.
 - `components/git/` — `GitPanel.tsx`, `gitHelpers.ts`, `gitGraph.ts` (commit graph lanes).
 - `components/search/` — `SearchPanel.tsx`, `searchStore.ts`, `searchHelpers.ts`.
-- `extensions/` — registry content: `index.json` + `<id>/extension.json` per extension (see `extensions/README.md`; `extensions/DESIGN.md` = proposal for extensions with code, not built yet);
+- `extensions/` — frozen copy of the registry for Baton ≤ 0.3.4 and the tests; the live one is the repository `Baton-IDE/extensions` (add or change extensions only there). Content: `index.json` + `<id>/extension.json` per extension (see `extensions/README.md`; `extensions/DESIGN.md` = design and steps of extensions with code);
   `lang-*` grammar, `theme-*` color-theme, `icons-*` file-icon-theme, and `lsp-*` language-server extensions. `scripts/build-extension-index.mjs` regenerates the index with sha256; `scripts/build-material-icons.mjs` generates `extensions/icons-material/icons.json` from an unpacked `material-icon-theme` package.
 
 Native front end (in progress; shipped as "Baton Preview", and from 0.3.0 as "Baton" itself, see Packaging): `native/` — GPUI app that will replace the Tauri UI; a separate cargo workspace (binary `baton-native`,
@@ -210,7 +210,7 @@ New command checklist: plain fn in `baton-core` (takes `&Core` or the state it n
   - `npm run build`
   - `cd native && cargo test --locked --workspace && cargo clippy --locked --workspace --all-targets` (when `native/` or `baton-core` changed)
   - `cd src-tauri && cargo test --locked --workspace && cargo clippy --locked --workspace` (one pre-existing `single_match` clippy warning is expected)
-- `npm run extensions:index` after editing `extensions/` (regenerates `extensions/index.json` with sha256).
+- `npm run extensions:index` if `extensions/` must be edited after all (regenerates `extensions/index.json` with sha256).
 - `npm run licenses` after dependency changes (regenerates `src/assets/licenses.json` and `native/assets/licenses.json`). CI runs typecheck, tests, build, `cargo test --locked --workspace`.
 
 ## Conventions

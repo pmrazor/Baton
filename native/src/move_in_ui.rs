@@ -131,7 +131,7 @@ pub fn merge_prefs(prefs: &mut Object, values: &Values) {
 
     // Stored as it is, not as JSON. The default isn't stored here, so that it can change.
     let registry = values.get("baton.extensionRegistry").map(|url| url.trim());
-    let registry = registry.filter(|url| !url.is_empty() && *url != extensions_store::DEFAULT_REGISTRY);
+    let registry = registry.filter(|url| !url.is_empty() && !extensions_store::is_default(url));
     fill(prefs, extensions_store::REGISTRY, registry.map(Value::from));
 }
 

@@ -1,6 +1,7 @@
 [package]
 name = "baton-ext"
 version = "0.0.0"
+license = "Apache-2.0"
 edition = "2024"
 publish = false
 description = "Extensions with code: what they contribute, the messages between Baton and the helper process that runs them. No UI toolkit."

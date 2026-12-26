@@ -164,7 +164,7 @@ export interface InstalledExtension {
 }
 
 /** Registry URL: an https URL or an absolute local path to an index.json. */
-export const DEFAULT_REGISTRY_URL = "https://raw.githubusercontent.com/pmrazor/Baton/main/extensions/index.json";
+export const DEFAULT_REGISTRY_URL = "https://raw.githubusercontent.com/Baton-IDE/extensions/main/index.json";
 
 export const extApi = {
   fetchRegistry: (url: string) => invoke<Registry>("ext_fetch_registry", { url }),

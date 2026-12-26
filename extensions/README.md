@@ -1,5 +1,8 @@
 # Extensions
 
+**Moved:** the registry is now <https://github.com/Baton-IDE/extensions>; send changes there. This copy stays as it is
+for Baton 0.3.4 and older, which read it from here, and for the tests of this repository.
+
 Phase 1 extensions are **data-only**: a manifest plus data files, never code that
 runs in the app. An extension may also declare `contributes.languageServers` to
 name an external LSP server program (plus pinned download/package metadata);

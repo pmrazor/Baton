@@ -12,7 +12,7 @@ pkgver=@PKGVER@
 pkgrel=1
 pkgdesc="One workspace for all your coding agents"
 arch=('x86_64')
-url="https://github.com/pmrazor/Baton"
+url="https://github.com/Baton-IDE/Baton"
 license=('unknown')
 # Tauri's .deb depends on libwebkit2gtk-4.1-0 and libgtk-3-0.
 depends=('webkit2gtk-4.1' 'gtk3')
@@ -21,7 +21,7 @@ optdepends=('nodejs: Claude Code / Codex agents'
 provides=('baton')
 conflicts=('baton')
 options=('!strip' '!debug')
-source=("https://github.com/pmrazor/Baton/releases/download/v${_version}/Baton_${_version}_amd64.deb")
+source=("https://github.com/Baton-IDE/Baton/releases/download/v${_version}/Baton_${_version}_amd64.deb")
 sha256sums=('@SHA256@')
 
 package() {

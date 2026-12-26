@@ -1,6 +1,7 @@
 [package]
 name = "baton-native"
 version = "0.3.4"
+license = "Apache-2.0"
 edition = "2024"
 publish = false
 description = "One workspace for all your coding agents"
@@ -69,7 +70,7 @@ productName = "Baton Preview"
 identifier = "app.baton.native"
 publisher = "pmrazor"
 authors = ["pmrazor"]
-homepage = "https://github.com/pmrazor/Baton"
+homepage = "https://github.com/Baton-IDE/Baton"
 category = "DeveloperTool"
 longDescription = "Preview of the native Baton app. It installs next to Baton and keeps its own data."
 icons = [

@@ -126,7 +126,7 @@ mod tests {
     fn web_and_contact_links_open_externally() {
         let dev = Some("http://localhost:1420");
         for url in [
-            "https://github.com/pmrazor/Baton",
+            "https://github.com/Baton-IDE/Baton",
             "http://example.com",
             "https://tauri.localhost.evil.com",
             "https://evil-tauri.localhost/",

@@ -190,7 +190,7 @@ mod tests {
             ("windows-x86_64", "Baton_0.3.0_x64-setup.exe"),
             ("linux-x86_64", "Baton_0.3.0_amd64.AppImage"),
         ] {
-            let url = format!("https://github.com/pmrazor/Baton/releases/download/v0.3.0/{file}");
+            let url = format!("https://github.com/Baton-IDE/Baton/releases/download/v0.3.0/{file}");
             assert_eq!(release.download_url(target).unwrap().as_str(), url);
             assert!(!release.signature(target).unwrap().is_empty());
         }

@@ -52,7 +52,7 @@ export function buildManifest({
   edition,
   version,
   signatures,
-  repo = "pmrazor/Baton",
+  repo = "Baton-IDE/Baton",
   notes = "",
   pubDate = new Date(),
   allowMissing = [],

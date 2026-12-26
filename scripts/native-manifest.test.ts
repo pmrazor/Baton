@@ -31,7 +31,7 @@ describe("buildManifest for Baton Preview", () => {
     expect(Object.keys(manifest.platforms)).toEqual(["macos-aarch64", "windows-x86_64", "linux-x86_64"]);
     expect(manifest.platforms["windows-x86_64"]).toEqual({
       signature: signature("Baton-Preview_0.1.0_x64-setup.exe"),
-      url: "https://github.com/pmrazor/Baton/releases/download/native-v0.1.0/Baton-Preview_0.1.0_x64-setup.exe",
+      url: "https://github.com/Baton-IDE/Baton/releases/download/native-v0.1.0/Baton-Preview_0.1.0_x64-setup.exe",
       format: "nsis",
     });
     expect(manifest.platforms["macos-aarch64"].format).toBe("app");

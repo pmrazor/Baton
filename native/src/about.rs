@@ -15,7 +15,7 @@ use crate::{shell_menu::CheckUpdate, theme::{text, tokens}};
 
 actions!(baton_about, [OpenAbout]);
 
-pub const REPO_URL: &str = "https://github.com/pmrazor/Baton";
+pub const REPO_URL: &str = "https://github.com/Baton-IDE/Baton";
 const LICENSES: &str = include_str!("../assets/licenses.json");
 const ROW_HEIGHT: Pixels = px(28.);
 
@@ -212,7 +212,7 @@ impl Render for About {
         let height = (window.viewport_size().height - px(390.)).clamp(ROW_HEIGHT * 4., ROW_HEIGHT * 11.);
         let repo = Button::new("repository")
             .link()
-            .label("github.com/pmrazor/Baton")
+            .label("github.com/Baton-IDE/Baton")
             .on_click(|_, _, cx| cx.open_url(REPO_URL));
         div()
             .flex()

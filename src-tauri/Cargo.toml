@@ -1,6 +1,7 @@
 [package]
 name = "baton"
 version = "0.2.21"
+license = "Apache-2.0"
 description = "Baton: one workspace for many coding agents over ACP"
 edition = "2021"
 

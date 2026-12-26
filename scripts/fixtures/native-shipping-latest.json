@@ -5,22 +5,22 @@
   "platforms": {
     "darwin-aarch64": {
       "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHRlc3QKQmF0b25fYWFyY2g2NC5hcHAudGFyLmd6Cg==",
-      "url": "https://github.com/pmrazor/Baton/releases/download/v0.3.0/Baton_aarch64.app.tar.gz",
+      "url": "https://github.com/Baton-IDE/Baton/releases/download/v0.3.0/Baton_aarch64.app.tar.gz",
       "format": "app"
     },
     "macos-aarch64": {
       "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHRlc3QKQmF0b25fYWFyY2g2NC5hcHAudGFyLmd6Cg==",
-      "url": "https://github.com/pmrazor/Baton/releases/download/v0.3.0/Baton_aarch64.app.tar.gz",
+      "url": "https://github.com/Baton-IDE/Baton/releases/download/v0.3.0/Baton_aarch64.app.tar.gz",
       "format": "app"
     },
     "windows-x86_64": {
       "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHRlc3QKQmF0b25fMC4zLjBfeDY0LXNldHVwLmV4ZQo=",
-      "url": "https://github.com/pmrazor/Baton/releases/download/v0.3.0/Baton_0.3.0_x64-setup.exe",
+      "url": "https://github.com/Baton-IDE/Baton/releases/download/v0.3.0/Baton_0.3.0_x64-setup.exe",
       "format": "nsis"
     },
     "linux-x86_64": {
       "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHRlc3QKQmF0b25fMC4zLjBfYW1kNjQuQXBwSW1hZ2UK",
-      "url": "https://github.com/pmrazor/Baton/releases/download/v0.3.0/Baton_0.3.0_amd64.AppImage",
+      "url": "https://github.com/Baton-IDE/Baton/releases/download/v0.3.0/Baton_0.3.0_amd64.AppImage",
       "format": "appimage"
     }
   }

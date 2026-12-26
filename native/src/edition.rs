@@ -14,18 +14,18 @@ pub const APP_ID: &str = if SHIPPING { DESKTOP_IDENTIFIER } else { NATIVE_IDENTI
 
 /// Where people get the app by hand.
 pub const RELEASES_URL: &str = if SHIPPING {
-    "https://github.com/pmrazor/Baton/releases/latest"
+    "https://github.com/Baton-IDE/Baton/releases/latest"
 } else {
-    "https://github.com/pmrazor/Baton/releases"
+    "https://github.com/Baton-IDE/Baton/releases"
 };
 
 /// Where the app looks for newer versions of itself.
 pub const UPDATES: Channel = if SHIPPING {
     // The Tauri updater's address: both updaters read the same manifest.
-    Channel { endpoint: "https://github.com/pmrazor/Baton/releases/latest/download/latest.json", user_agent: "Baton" }
+    Channel { endpoint: "https://github.com/Baton-IDE/Baton/releases/latest/download/latest.json", user_agent: "Baton" }
 } else {
     Channel {
-        endpoint: "https://github.com/pmrazor/Baton/releases/download/native-latest/latest.json",
+        endpoint: "https://github.com/Baton-IDE/Baton/releases/download/native-latest/latest.json",
         user_agent: "Baton-Preview",
     }
 };

@@ -8,7 +8,7 @@ Arch 계열 배포판에서는 AppImage 대신 시스템 패키지(`baton-bin`)�
 
 ## 설치하기
 
-1. [최신 릴리스](https://github.com/pmrazor/Baton/releases/latest)에서 `PKGBUILD`를 내려받아요.
+1. [최신 릴리스](https://github.com/Baton-IDE/Baton/releases/latest)에서 `PKGBUILD`를 내려받아요.
 2. 빈 폴더에 넣고 그 폴더에서 실행해요.
 
 ```sh
@@ -42,7 +42,7 @@ sudo pacman -R baton-bin
 
 ## Baton Preview (네이티브 미리 보기)
 
-네이티브 앱은 `baton-preview-bin` 패키지예요. `baton-bin`과 나란히 설치돼요. [릴리스 목록](https://github.com/pmrazor/Baton/releases)의
+네이티브 앱은 `baton-preview-bin` 패키지예요. `baton-bin`과 나란히 설치돼요. [릴리스 목록](https://github.com/Baton-IDE/Baton/releases)의
 `native-v*` 릴리스에서 `PKGBUILD`를 받아 위와 같은 방법(`makepkg -si`)으로 설치해요. 템플릿은 `PKGBUILD-preview.in`이에요.
 
 ## Fedora
