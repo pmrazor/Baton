@@ -9,11 +9,6 @@ use baton_core::{
 
 use super::Admin;
 
-/// Stands in for the app's version when core compares it with the version an extension needs. Those
-/// versions are the shipping app's (0.2.x), which say nothing about this app (0.1.0); core lets
-/// everything through when a version can't be parsed.
-const ANY_VERSION: &str = "native";
-
 impl Admin {
     /// The list at an https address or an absolute local path of an `index.json`.
     pub fn fetch_registry(&self, url: String) -> impl Future<Output = Result<Registry, String>> + Send + use<> {
@@ -25,7 +20,10 @@ impl Admin {
         self.run(
             |stopped| stopped,
             |core| async move {
-                extensions::ext_install(&core, ANY_VERSION.into(), url, id).await.map(|_| ()).map_err(|e| e.message)
+                extensions::ext_install(&core, core.version().to_owned(), url, id)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.message)
             },
         )
     }
@@ -75,10 +73,11 @@ mod tests {
     use crate::Backend;
     use baton_core::Dirs;
 
-    /// The repository's own registry, with a minimum version this app doesn't reach.
+    /// Refuses extensions requiring a newer Baton while installing the repo's own entries at 0.3.4.
     #[test]
-    fn a_theme_that_asks_for_a_newer_baton_installs() {
+    fn checks_minimum_baton_version() {
         let root = std::env::temp_dir().join(format!("baton-admin-ext-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
         let registry = root.join("registry");
         std::fs::create_dir_all(registry.join("theme-nord")).unwrap();
         let source = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../extensions");
@@ -88,16 +87,20 @@ mod tests {
         for entry in index["extensions"].as_array_mut().unwrap() {
             entry["baton"] = "99.0.0".into();
         }
-        let url = registry.join("index.json");
-        std::fs::write(&url, index.to_string()).unwrap();
-        let url = url.to_str().unwrap().to_owned();
+        let future_url = registry.join("index.json");
+        std::fs::write(&future_url, index.to_string()).unwrap();
+        let future_url = future_url.to_str().unwrap().to_owned();
+        let repo_url = format!("{source}/index.json");
 
         let dirs = Dirs { config: root.join("config"), data: root.join("data") };
-        let (backend, _events) = Backend::start(dirs, "0.1.0").unwrap();
+        let (backend, _events) = Backend::start(dirs, "0.3.4").unwrap();
         let admin = backend.admin();
         futures_executor::block_on(async {
-            assert!(admin.fetch_registry(url.clone()).await.unwrap().extensions.iter().any(|e| e.id == "theme-nord"));
-            admin.install_extension(url, "theme-nord".into()).await.unwrap();
+            assert!(admin.fetch_registry(future_url.clone()).await.unwrap().extensions.iter().any(|e| e.id == "theme-nord"));
+            let err = admin.install_extension(future_url, "theme-nord".into()).await.unwrap_err();
+            assert_eq!(err, "이 확장은 Baton 99.0.0 이상이 필요해요.");
+
+            admin.install_extension(repo_url, "theme-nord".into()).await.unwrap();
             let raw = admin.read_extension_file("theme-nord".into(), "extension.json".into()).await.unwrap();
             assert!(raw.contains("\"theme-nord\""));
             admin.enable_extension("theme-nord".into(), false).await.unwrap();

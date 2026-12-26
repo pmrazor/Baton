@@ -7,7 +7,7 @@ description = "One workspace for all your coding agents"
 
 # Its own workspace; the backend comes from src-tauri as a path dependency.
 [workspace]
-members = ["crates/bridge", "crates/model", "crates/term"]
+members = ["crates/bridge", "crates/ext", "crates/model", "crates/term"]
 exclude = ["vendor"]
 
 # gpui-pre-macos 0.3.16 with one line changed, against freezes of up to a second on macOS 14 and later.
@@ -25,6 +25,7 @@ snapshot = ["gpui/test-support", "gpui_platform/test-support"]
 [dependencies]
 baton-core = { path = "../src-tauri/crates/core" }
 baton-bridge = { path = "crates/bridge" }
+baton-ext = { path = "crates/ext" }
 baton-model = { path = "crates/model" }
 baton-term = { path = "crates/term" }
 gpui = { package = "gpui-pre", version = "=0.3.16" }

@@ -24,13 +24,13 @@ use crate::{
         validate_rename_name,
     },
     shell_frame::Frame,
-    shell_menu::{Trigger, folder_menu, icon_button},
+    shell_menu::{Trigger, folder_menu},
+    side_ui::{self, ROW_HEIGHT, chevron_slot, head_button, head_row, menu_item},
     theme::{Tokens, text, tokens},
 };
 
 const MAC: bool = cfg!(target_os = "macos");
 const KEY_CONTEXT: &str = "FileTree";
-const ROW_HEIGHT: Pixels = px(24.);
 
 actions!(
     baton_file_tree,
@@ -93,28 +93,6 @@ fn open_folder_label() -> &'static str {
     } else {
         "파일 관리자에서 열기"
     }
-}
-
-/// A row of the side views' context menus (`.context-menu-item`): its label, the shortcut at the
-/// right, red for what destroys.
-pub(crate) fn menu_item(label: &'static str, shortcut: &'static str, danger: bool, disabled: bool) -> PopupMenuItem {
-    PopupMenuItem::element(move |_, cx| {
-        let t = tokens(cx);
-        div()
-            .flex()
-            .flex_1()
-            .items_center()
-            .justify_between()
-            .h(px(28.))
-            .px(px(5.))
-            .text_size(text(13.))
-            .text_color(if danger { t.danger } else { t.text })
-            .when(disabled, |d| d.opacity(0.45))
-            .child(div().whitespace_nowrap().child(label))
-            .child(div().pl(px(18.)).text_size(text(11.5)).text_color(t.muted).child(shortcut))
-    })
-    .accessibility_label(label)
-    .disabled(disabled)
 }
 
 /// A menu row that does something to the tree it was opened on.
@@ -1232,7 +1210,7 @@ impl FileTree {
         &self,
         id: SharedString,
         depth: usize,
-        chevron: Option<IconName>,
+        chevron: Option<bool>,
         dir: bool,
         icon_el: AnyElement,
         input: &Entity<InputState>,
@@ -1325,7 +1303,6 @@ impl FileTree {
                     }
                     _ => None,
                 };
-                let chevron = if expanded { IconName::ChevronDown } else { IconName::ChevronRight };
                 if let Some(input) = renaming {
                     let value = input.read(cx).value().to_string();
                     let lookup = if value.is_empty() { path.as_str() } else { value.as_str() };
@@ -1345,7 +1322,7 @@ impl FileTree {
                         cx,
                     );
                     let id = SharedString::from(format!("tree-rename-{path}"));
-                    return self.render_inline_row(id, depth, Some(chevron), dir, icon_el, &input, cx);
+                    return self.render_inline_row(id, depth, Some(expanded), dir, icon_el, &input, cx);
                 }
 
                 let folder = self.folder.clone().unwrap_or_default();
@@ -1439,7 +1416,7 @@ impl FileTree {
                         }
                     })
                     .occlude(true)
-                    .when(dir, |d| d.child(chevron_slot(Some(chevron), t)))
+                    .when(dir, |d| d.child(chevron_slot(Some(expanded), t)))
                     .child(file_icons::element(
                         &path,
                         dir,
@@ -1485,22 +1462,14 @@ impl FileTree {
         let t = tokens(cx);
         // Nothing can be made in a folder that cannot be read.
         let broken = self.current_data().is_some_and(|data| data.root_error.is_some());
-        let btn = |id, icon, name, off: bool| {
-            let mut button = icon_button(id, icon, 13., 22., cx).rounded(px(5.)).named(name);
-            if off {
-                button.hovered = None;
-                button.opacity(0.5)
-            } else {
-                button.cursor_pointer()
-            }
-        };
-        let new_file = btn("tree-new-file", IconName::FilePlus, "새 파일", broken).when(!broken, |d| {
+        let new_file = head_button("tree-new-file", IconName::FilePlus, "새 파일", !broken, cx).when(!broken, |d| {
             d.on_click(cx.listener(|this, _, window, cx| this.start_create(CreateKind::File, None, window, cx)))
         });
-        let new_folder = btn("tree-new-folder", IconName::FolderPlus, "새 폴더", broken).when(!broken, |d| {
-            d.on_click(cx.listener(|this, _, window, cx| this.start_create(CreateKind::Folder, None, window, cx)))
-        });
-        let refresh = btn("tree-refresh", IconName::RefreshCw, "새로고침", false)
+        let new_folder =
+            head_button("tree-new-folder", IconName::FolderPlus, "새 폴더", !broken, cx).when(!broken, |d| {
+                d.on_click(cx.listener(|this, _, window, cx| this.start_create(CreateKind::Folder, None, window, cx)))
+            });
+        let refresh = head_button("tree-refresh", IconName::RefreshCw, "새로고침", true, cx)
             .on_click(cx.listener(|this, _, _, cx| this.request_reload(cx)));
         let name = self.folder.as_deref().map(|path| base_name(path).to_owned()).unwrap_or("파일".into());
         let mut title = Trigger::new("folders").min_w_0().h(px(22.)).px(px(6.)).gap(px(3.)).rounded(px(5.));
@@ -1520,26 +1489,18 @@ impl FileTree {
                 .into_any_element(),
             None => title.into_any_element(),
         };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
+        head_row(t)
             .justify_between()
-            .h(px(30.))
             // With the trigger's own padding the name starts 10px in.
             .pl(px(4.))
             .pr(px(6.))
-            .border_b_1()
-            .border_color(t.border)
             .child(div().flex().flex_1().min_w_0().child(title))
             .child(div().flex().flex_none().items_center().gap(px(2.)).child(new_file).child(new_folder).child(refresh))
     }
 
     fn body(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let t = tokens(cx);
-        let status = |text: String, color: Rgba| {
-            div().px(px(12.)).py(px(8.)).text_size(crate::theme::text(12.)).text_color(color).child(text).into_any_element()
-        };
+        let status = |words: String, color: Rgba| side_ui::note(words, color).into_any_element();
         let Some(data) = self.current_data() else {
             return status("열린 폴더가 없어요.".into(), t.muted);
         };
@@ -1564,18 +1525,6 @@ impl FileTree {
         .py(px(4.))
         .into_any_element()
     }
-}
-
-/// `.code-tree-chev`; empty for a folder that does not exist yet.
-fn chevron_slot(chevron: Option<IconName>, t: Tokens) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .w(px(14.))
-        .text_color(t.muted)
-        .children(chevron.map(|chevron| Icon::new(chevron).size(px(13.))))
 }
 
 fn status_row(id: String, depth: usize, t: Tokens) -> Stateful<Div> {

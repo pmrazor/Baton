@@ -16,6 +16,12 @@ const MAX_DOWNLOAD_SIZE = 500 * 1024 * 1024;
 const MAX_DOWNLOAD_ARGS = 64;
 const MAX_DOWNLOAD_ARG_BYTES = 1024;
 const ID_RE = /^[a-z0-9-]+$/;
+/** Matches `baton_ext::manifest::valid_id`: ASCII letters, digits, `.`, `-`, `_`, up to 64 chars. */
+const EXT_ITEM_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const CODE_API = 1;
+const MAX_CODE_VIEWS = 16;
+const MAX_CODE_COMMANDS = 100;
+const VIEW_PLACES = new Set(["side", "tab"]);
 /** LSP language ids may have dots, e.g. `go.mod`. */
 const LANGUAGE_ID_RE = /^[a-z0-9._+-]+$/;
 const VERSION_RE = /^\d+\.\d+\.\d+$/;
@@ -560,7 +566,102 @@ async function validateFileIcons(extensionId, index, entry, dir) {
   validateFileIconsData(parsed, `${where} (${entry.path})`);
 }
 
-export function keywordsFor(languages, themes, languageServers, fileIcons) {
+export function validateCodeSpec(extensionId, code) {
+  const where = `${extensionId}: contributes.code`;
+  if (!isPlainObject(code)) fail(`${where} must be an object`);
+  if (!Number.isInteger(code.api) || code.api < 1 || code.api > CODE_API) {
+    fail(`${where}.api must be 1`);
+  }
+  if (!isValidRelPath(code.main)) {
+    fail(`${where}.main must be a safe relative path`);
+  }
+}
+
+async function validateCode(extensionId, code, dir) {
+  validateCodeSpec(extensionId, code);
+  const where = `${extensionId}: contributes.code`;
+  const base = path.resolve(dir);
+  const abs = path.resolve(base, code.main);
+  if (abs !== base && !abs.startsWith(base + path.sep)) {
+    fail(`${where}.main escapes the extension folder`);
+  }
+  let info;
+  try {
+    info = await stat(abs);
+  } catch {
+    fail(`${where}.main: ${code.main} not found`);
+  }
+  if (!info.isFile()) {
+    fail(`${where}.main: ${code.main} must be a file`);
+  }
+  if (info.size > MAX_FILE_SIZE) {
+    fail(`${where}.main: ${code.main} exceeds the 1 MB limit`);
+  }
+}
+
+export function validateViews(extensionId, views) {
+  const where = `${extensionId}: contributes.views`;
+  if (!Array.isArray(views)) fail(`${where} must be an array`);
+  if (views.length > MAX_CODE_VIEWS) {
+    fail(`${where} must have at most ${MAX_CODE_VIEWS} entries`);
+  }
+  const seen = new Set();
+  for (const [index, view] of views.entries()) {
+    const vwhere = `${where}[${index}]`;
+    if (!isPlainObject(view)) fail(`${vwhere} must be an object`);
+    if (typeof view.id !== "string" || !EXT_ITEM_ID_RE.test(view.id)) {
+      fail(`${vwhere}.id must match ${EXT_ITEM_ID_RE}`);
+    }
+    if (seen.has(view.id)) {
+      fail(`${vwhere}.id "${view.id}" is duplicated`);
+    }
+    seen.add(view.id);
+    if (typeof view.title !== "string" || !view.title.trim()) {
+      fail(`${vwhere}.title is required`);
+    }
+    if (view.icon !== undefined && (typeof view.icon !== "string" || !view.icon.trim())) {
+      fail(`${vwhere}.icon must be a non-empty string when given`);
+    }
+    if (view.place !== undefined && !VIEW_PLACES.has(view.place)) {
+      fail(`${vwhere}.place must be "side" or "tab"`);
+    }
+  }
+}
+
+export function validateCommands(extensionId, commands) {
+  const where = `${extensionId}: contributes.commands`;
+  if (!Array.isArray(commands)) fail(`${where} must be an array`);
+  if (commands.length > MAX_CODE_COMMANDS) {
+    fail(`${where} must have at most ${MAX_CODE_COMMANDS} entries`);
+  }
+  const seen = new Set();
+  for (const [index, command] of commands.entries()) {
+    const cwhere = `${where}[${index}]`;
+    if (!isPlainObject(command)) fail(`${cwhere} must be an object`);
+    if (typeof command.id !== "string" || !EXT_ITEM_ID_RE.test(command.id)) {
+      fail(`${cwhere}.id must match ${EXT_ITEM_ID_RE}`);
+    }
+    if (seen.has(command.id)) {
+      fail(`${cwhere}.id "${command.id}" is duplicated`);
+    }
+    seen.add(command.id);
+    if (typeof command.title !== "string" || !command.title.trim()) {
+      fail(`${cwhere}.title is required`);
+    }
+  }
+}
+
+export function kindsFor(contributes) {
+  return Object.keys(contributes)
+    .filter((kind) => {
+      const value = contributes[kind];
+      if (kind === "code") return isPlainObject(value);
+      return Array.isArray(value) && value.length > 0;
+    })
+    .sort(compareStrings);
+}
+
+export function keywordsFor(languages, themes, languageServers, fileIcons, views, commands) {
   const keywords = [];
   const add = (value) => {
     if (typeof value === "string" && value.trim() && !keywords.includes(value)) {
@@ -596,6 +697,14 @@ export function keywordsFor(languages, themes, languageServers, fileIcons) {
       add(item.id);
       add(item.name);
     }
+  }
+  for (const view of views ?? []) {
+    add(view.id);
+    add(view.title);
+  }
+  for (const command of commands ?? []) {
+    add(command.id);
+    add(command.title);
   }
   return keywords;
 }
@@ -690,8 +799,35 @@ async function loadExtension(folderName) {
     }
   }
 
-  if (languages === undefined && themes === undefined && languageServers === undefined && fileIcons === undefined) {
-    fail(`${folderName}: contributes must have a non-empty languages, themes, languageServers, or fileIcons array`);
+  const code = manifest.contributes.code;
+  if (code !== undefined) {
+    await validateCode(manifest.id, code, dir);
+  }
+
+  const views = manifest.contributes.views;
+  if (views !== undefined) {
+    if (code === undefined) {
+      fail(`${folderName}: contributes.views requires contributes.code`);
+    }
+    validateViews(manifest.id, views);
+  }
+
+  const commands = manifest.contributes.commands;
+  if (commands !== undefined) {
+    if (code === undefined) {
+      fail(`${folderName}: contributes.commands requires contributes.code`);
+    }
+    validateCommands(manifest.id, commands);
+  }
+
+  if (
+    languages === undefined &&
+    themes === undefined &&
+    languageServers === undefined &&
+    fileIcons === undefined &&
+    code === undefined
+  ) {
+    fail(`${folderName}: contributes must have a non-empty languages, themes, languageServers, fileIcons, or code entry`);
   }
 
   const files = [];
@@ -712,9 +848,7 @@ async function loadExtension(folderName) {
     return compareStrings(a.path, b.path);
   });
 
-  const kinds = Object.keys(manifest.contributes)
-    .filter((kind) => Array.isArray(manifest.contributes[kind]) && manifest.contributes[kind].length > 0)
-    .sort(compareStrings);
+  const kinds = kindsFor(manifest.contributes);
 
   const entry = { id: manifest.id, name: manifest.name, version: manifest.version };
   if (typeof manifest.description === "string") entry.description = manifest.description;
@@ -724,7 +858,7 @@ async function loadExtension(folderName) {
   if (typeof manifest.author === "string") entry.author = manifest.author;
   if (typeof manifest.homepage === "string") entry.homepage = manifest.homepage;
   entry.kinds = kinds;
-  entry.keywords = keywordsFor(languages, themes, languageServers, fileIcons);
+  entry.keywords = keywordsFor(languages, themes, languageServers, fileIcons, views, commands);
   entry.files = files;
   return entry;
 }

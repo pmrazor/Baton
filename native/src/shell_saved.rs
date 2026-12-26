@@ -12,6 +12,7 @@ use gpui::{App, Bounds, Pixels, Size, WindowBounds, point, px, size};
 use serde_json::{Map, Value, json};
 
 use crate::{
+    ext_host::{MAX_SAVED_PARAMS_BYTES, valid_ext_id, valid_view_id},
     panes::Layout,
     shell_frame::{DOCK_MAX, DOCK_MIN, PanelTab, SIDE_MAX, SIDE_MIN, SideView},
     terminal_panel::MIN_HEIGHT,
@@ -22,11 +23,55 @@ pub const MIN_SIZE: Size<Pixels> = size(px(860.), px(560.));
 /// How much of the title bar must be on a screen for the window to be reachable.
 const REACHABLE: Pixels = px(80.);
 
+/// One saved extension tab view, with optional title and params (capped at 64 KB).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SavedExtTab {
+    pub ext: String,
+    pub view: String,
+    pub key: String,
+    pub title: Option<String>,
+    pub params: Value,
+}
+
+impl SavedExtTab {
+    fn to_json(&self) -> Value {
+        let mut obj = Map::new();
+        obj.insert("ext".into(), json!(self.ext));
+        obj.insert("view".into(), json!(self.view));
+        obj.insert("key".into(), json!(self.key));
+        if let Some(title) = &self.title {
+            obj.insert("title".into(), json!(title));
+        }
+        if !self.params.is_null() {
+            obj.insert("params".into(), self.params.clone());
+        }
+        Value::Object(obj)
+    }
+
+    fn from_json(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        let ext = obj.get("ext")?.as_str()?;
+        let view = obj.get("view")?.as_str()?;
+        let key = obj.get("key").and_then(Value::as_str).unwrap_or("");
+        if !valid_ext_id(ext) || !valid_view_id(view) || key.len() > 256 || key.contains('\0') {
+            return None;
+        }
+        let title = obj.get("title").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+        let params = obj.get("params").cloned().unwrap_or(Value::Null);
+        if !params.is_null() && !serde_json::to_vec(&params).is_ok_and(|bytes| bytes.len() <= MAX_SAVED_PARAMS_BYTES) {
+            return None;
+        }
+        Some(Self { ext: ext.to_owned(), view: view.to_owned(), key: key.to_owned(), title, params })
+    }
+}
+
 pub struct Saved {
     pub tabs: BTreeMap<String, Vec<String>>,
     pub last_shown: BTreeMap<String, String>,
     /// Saved open file paths per folder (diffs and commits are not saved).
     pub docs: BTreeMap<String, Vec<String>>,
+    /// Saved open extension view tabs per folder (with params capped at 64 KB).
+    pub ext_tabs: BTreeMap<String, Vec<SavedExtTab>>,
     /// Saved non-default split-pane layouts per folder.
     pub layouts: BTreeMap<String, Layout>,
     pub window: Option<WindowBounds>,
@@ -39,8 +84,8 @@ pub struct Saved {
     pub last_side: SideView,
     /// `None`: the default width.
     pub side_width: Option<Pixels>,
-    /// The order of the side view icons in the left bar.
-    pub side_order: [SideView; 5],
+    /// The order of the side view icons in the left bar (may include not-yet-installed extension views).
+    pub side_order: Vec<SideView>,
     /// Default beside mode for folders without a saved layout (also read from old `shell.json`).
     pub chat_beside: bool,
     /// Legacy dock width from old `shell.json`; `None` uses the default.
@@ -53,6 +98,7 @@ impl Default for Saved {
             tabs: BTreeMap::new(),
             last_shown: BTreeMap::new(),
             docs: BTreeMap::new(),
+            ext_tabs: BTreeMap::new(),
             layouts: BTreeMap::new(),
             window: None,
             panel_open: false,
@@ -61,7 +107,7 @@ impl Default for Saved {
             side: None,
             last_side: SideView::default(),
             side_width: None,
-            side_order: SideView::ALL,
+            side_order: SideView::ALL.to_vec(),
             chat_beside: false,
             dock_width: None,
         }
@@ -96,6 +142,15 @@ impl Saved {
             }
             (!paths.is_empty()).then(|| (folder.clone(), paths))
         });
+        let ext_tabs = object("extTabs").filter_map(|(folder, list)| {
+            let mut tabs: Vec<SavedExtTab> = Vec::new();
+            for tab in list.as_array()?.iter().filter_map(SavedExtTab::from_json) {
+                if !tabs.iter().any(|existing| existing.ext == tab.ext && existing.view == tab.view && existing.key == tab.key) {
+                    tabs.push(tab);
+                }
+            }
+            (!tabs.is_empty()).then(|| (folder.clone(), tabs))
+        });
         let layouts = object("layouts").filter_map(|(folder, raw)| Some((folder.clone(), Layout::from_json(raw)?)));
         let panel = |key: &str| value.get("panel").and_then(|panel| panel.get(key));
         let side = |key: &str| value.get("side").and_then(|side| side.get(key));
@@ -106,6 +161,7 @@ impl Saved {
             tabs: tabs.collect(),
             last_shown: last_shown.collect(),
             docs: docs.collect(),
+            ext_tabs: ext_tabs.collect(),
             layouts: layouts.collect(),
             window: value.get("window").and_then(parse_window),
             panel_open: panel("open").and_then(Value::as_bool).unwrap_or(false),
@@ -127,6 +183,14 @@ impl Saved {
         if !self.docs.is_empty() {
             out.insert("docs".into(), json!(self.docs));
         }
+        if !self.ext_tabs.is_empty() {
+            let ext_tabs: Map<String, Value> = self
+                .ext_tabs
+                .iter()
+                .map(|(folder, list)| (folder.clone(), Value::Array(list.iter().map(SavedExtTab::to_json).collect())))
+                .collect();
+            out.insert("extTabs".into(), Value::Object(ext_tabs));
+        }
         if !self.layouts.is_empty() {
             let layouts: Map<String, Value> =
                 self.layouts.iter().map(|(folder, layout)| (folder.clone(), layout.to_json())).collect();
@@ -140,13 +204,14 @@ impl Saved {
         }
         out.insert("panel".into(), Value::Object(panel));
         let mut side = Map::new();
-        side.insert("view".into(), json!(self.side.map(SideView::id)));
+        side.insert("view".into(), json!(self.side.as_ref().map(|view| view.id())));
         side.insert("last".into(), json!(self.last_side.id()));
         if let Some(width) = self.side_width {
             side.insert("width".into(), json!(f64::from(width).round()));
         }
-        if self.side_order != SideView::ALL {
-            side.insert("order".into(), json!(self.side_order.map(SideView::id)));
+        if self.side_order.as_slice() != SideView::ALL {
+            let ids: Vec<String> = self.side_order.iter().map(|view| view.id().into_owned()).collect();
+            side.insert("order".into(), json!(ids));
         }
         out.insert("side".into(), Value::Object(side));
         let mut chat = Map::new();
@@ -172,21 +237,20 @@ impl Saved {
     }
 }
 
-/// Parses `side.order`: ignores unknown or duplicate ids and appends missing views in default order.
-fn parse_side_order(value: Option<&Value>) -> [SideView; 5] {
-    let mut order = SideView::ALL;
-    let Some(items) = value.and_then(Value::as_array) else { return order };
-    let mut len = 0;
-    for view in items.iter().filter_map(Value::as_str).filter_map(SideView::from_id) {
-        if !order[..len].contains(&view) {
-            order[len] = view;
-            len += 1;
+/// Parses `side.order`: keeps valid built-in and extension view ids (even if not installed yet),
+/// ignores unknown or duplicate ids, and appends missing built-in views in default order.
+fn parse_side_order(value: Option<&Value>) -> Vec<SideView> {
+    let mut order = Vec::new();
+    if let Some(items) = value.and_then(Value::as_array) {
+        for view in items.iter().filter_map(Value::as_str).filter_map(SideView::from_id) {
+            if !order.contains(&view) {
+                order.push(view);
+            }
         }
     }
     for view in SideView::ALL {
-        if !order[..len].contains(&view) {
-            order[len] = view;
-            len += 1;
+        if !order.contains(&view) {
+            order.push(view);
         }
     }
     order
@@ -266,6 +330,7 @@ mod tests {
             tabs: BTreeMap::from([("/a".into(), vec!["c:1".into()]), ("/b".into(), vec![])]),
             last_shown: BTreeMap::from([("/a".into(), "c:1".into())]),
             docs: BTreeMap::from([("/a".into(), vec!["src/main.rs".into(), "README.md".into()])]),
+            ext_tabs: BTreeMap::new(),
             layouts: BTreeMap::from([("/a".into(), Layout::beside(0.35))]),
             window: Some(WindowBounds::Maximized(Bounds { origin: point(px(-10.), px(20.)), size: size(px(900.), px(700.)) })),
             panel_open: true,
@@ -274,7 +339,7 @@ mod tests {
             side: None,
             last_side: SideView::Git,
             side_width: Some(px(300.)),
-            side_order: [SideView::Git, SideView::Files, SideView::History, SideView::Search, SideView::Extensions],
+            side_order: vec![SideView::Git, SideView::Files, SideView::History, SideView::Search, SideView::Extensions],
             chat_beside: true,
             dock_width: Some(px(420.)),
         };
@@ -291,29 +356,32 @@ mod tests {
         );
         assert_eq!((read.chat_beside, read.dock_width), (true, Some(px(420.))));
         for view in SideView::ALL {
-            let saved = Saved { side: Some(view), last_side: view, ..Saved::default() };
+            let saved = Saved { side: Some(view.clone()), last_side: view.clone(), ..Saved::default() };
             let read = Saved::parse(&saved.to_json());
-            assert_eq!((read.side, read.last_side, read.side_width, read.side_order), (Some(view), view, None, SideView::ALL));
+            assert_eq!(
+                (read.side, read.last_side, read.side_width, read.side_order),
+                (Some(view.clone()), view, None, SideView::ALL.to_vec())
+            );
         }
     }
 
     #[test]
     fn side_order_ignores_unknowns_duplicates_and_appends_missing_views() {
-        assert_eq!(parse_side_order(None), SideView::ALL);
+        assert_eq!(parse_side_order(None), SideView::ALL.to_vec());
         for bad in [json!(null), json!("git"), json!(42), json!({}), json!([])] {
-            assert_eq!(parse_side_order(Some(&bad)), SideView::ALL, "{bad}");
+            assert_eq!(parse_side_order(Some(&bad)), SideView::ALL.to_vec(), "{bad}");
         }
         assert_eq!(
             parse_side_order(Some(&json!(["history", "git", "search", "files"]))),
-            [SideView::History, SideView::Git, SideView::Search, SideView::Files, SideView::Extensions]
+            vec![SideView::History, SideView::Git, SideView::Search, SideView::Files, SideView::Extensions]
         );
         assert_eq!(
             parse_side_order(Some(&json!(["git", "mail", 3, null, "git", "files"]))),
-            [SideView::Git, SideView::Files, SideView::Search, SideView::History, SideView::Extensions]
+            vec![SideView::Git, SideView::Files, SideView::Search, SideView::History, SideView::Extensions]
         );
         assert_eq!(
             parse_side_order(Some(&json!(["search", "files", "git"]))),
-            [SideView::Search, SideView::Files, SideView::Git, SideView::History, SideView::Extensions]
+            vec![SideView::Search, SideView::Files, SideView::Git, SideView::History, SideView::Extensions]
         );
         // Saved before there were extensions.
         assert_eq!(
@@ -322,7 +390,7 @@ mod tests {
         );
         assert_eq!(
             parse_side_order(Some(&json!(["extensions", "git"]))),
-            [SideView::Extensions, SideView::Git, SideView::Files, SideView::Search, SideView::History]
+            vec![SideView::Extensions, SideView::Git, SideView::Files, SideView::Search, SideView::History]
         );
     }
 
@@ -391,5 +459,52 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
         assert!(read.tabs.contains_key("/new"));
         assert_eq!(files, 1, "no temporary file stays");
+    }
+
+    #[test]
+    fn side_order_keeps_uninstalled_extension_views_and_loads_old_files_and_ext_tabs() {
+        use crate::shell_frame::ExtViewId;
+
+        let ext_view = SideView::Extension(ExtViewId::new("todo-ext", "todos"));
+        // Uninstalled extension view id stays in order; invalid unknown id is dropped; missing built-ins appended.
+        let order = parse_side_order(Some(&json!(["git", "ext:todo-ext/todos", "unknown-id", "ext:BAD/id", "files"])));
+        assert_eq!(
+            order,
+            vec![
+                SideView::Git,
+                ext_view.clone(),
+                SideView::Files,
+                SideView::Search,
+                SideView::History,
+                SideView::Extensions,
+            ]
+        );
+
+        // Round-trip extension side view and extTabs (params > 64 KB dropped).
+        let huge = "x".repeat(MAX_SAVED_PARAMS_BYTES + 10);
+        let read = Saved::parse(&json!({
+            "side": { "view": "ext:todo-ext/todos", "last": "ext:todo-ext/todos", "order": ["files", "ext:todo-ext/todos"] },
+            "extTabs": {
+                "/ws": [
+                    { "ext": "todo-ext", "view": "detail", "key": "k1", "title": "하나", "params": { "a": 1 } },
+                    { "ext": "todo-ext", "view": "detail", "key": "huge", "params": { "big": huge } }
+                ]
+            }
+        }));
+        assert_eq!(read.side, Some(ext_view.clone()));
+        assert_eq!(read.last_side, ext_view);
+        assert!(read.side_order.contains(&SideView::Extension(ExtViewId::new("todo-ext", "todos"))));
+        assert_eq!(read.ext_tabs["/ws"].len(), 1);
+        assert_eq!(read.ext_tabs["/ws"][0].key, "k1");
+        assert_eq!(read.ext_tabs["/ws"][0].params, json!({ "a": 1 }));
+
+        // Older shell.json without extTabs or extension side views still loads cleanly.
+        let old = Saved::parse(&json!({
+            "tabs": { "/ws": ["claude:1"] },
+            "side": { "view": "git", "order": ["git", "files", "search", "history"] }
+        }));
+        assert_eq!(old.side, Some(SideView::Git));
+        assert!(old.ext_tabs.is_empty());
+        assert_eq!(old.side_order.last(), Some(&SideView::Extensions));
     }
 }

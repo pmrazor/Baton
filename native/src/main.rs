@@ -27,6 +27,8 @@ mod composer_menu;
 mod dev_script;
 mod dialog_keys;
 mod edition;
+mod ext_host;
+mod ext_view;
 mod extension_page;
 mod extensions_panel;
 mod extensions_store;
@@ -81,6 +83,7 @@ mod shell_saved;
 mod shell_strip;
 mod shell_tabs;
 mod shell_title;
+mod side_ui;
 mod store;
 mod store_answer;
 mod store_api;
@@ -101,6 +104,9 @@ mod usage_ring;
 mod viewer;
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--extension-host") {
+        baton_ext::host::run();
+    }
     #[cfg(target_os = "macos")]
     theme::antialias_text();
     if std::env::args().any(|arg| arg == "--session") {

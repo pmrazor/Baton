@@ -2853,6 +2853,27 @@
    "source": "cargo"
   },
   {
+   "name": "rquickjs",
+   "version": "0.15.0",
+   "license": "MIT",
+   "url": "https://github.com/DelSkayn/rquickjs.git",
+   "source": "cargo"
+  },
+  {
+   "name": "rquickjs-core",
+   "version": "0.15.0",
+   "license": "MIT",
+   "url": "https://github.com/DelSkayn/rquickjs.git",
+   "source": "cargo"
+  },
+  {
+   "name": "rquickjs-sys",
+   "version": "0.15.0",
+   "license": "MIT",
+   "url": "https://github.com/DelSkayn/rquickjs.git",
+   "source": "cargo"
+  },
+  {
    "name": "rust-embed",
    "version": "8.14.0",
    "license": "MIT",

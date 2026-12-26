@@ -29,15 +29,15 @@ use crate::{
         ahead_behind_title, changed_rows, commit_file_letter, commit_plan, discard_message, drag_split_fraction,
         file_title, flatten_change_rows, flatten_commit_rows, group_status, history_count, join_native_path,
         local_name_for_remote, menu_branches, open_doc_for_row, parse_commit_refs, path_in_folder, relative_time,
-        remote_prefixes_from_branches, split_path, stage_paths, unstage_paths,
+        remote_prefixes_from_branches, stage_paths, unstage_paths,
     },
-    shell_menu::{Trigger, icon_button, tip},
+    shell_menu::{Trigger, tip},
+    side_ui::{self, ROW_HEIGHT, SUB_ROW_HEIGHT, count_pill, file_label, head_row, note, row_actions, row_button, section_title},
     theme::{MONO_FONT, Tokens, text, tokens},
 };
 
 const LOG_PAGE_SIZE: usize = 200;
-const ROW_HEIGHT: Pixels = px(24.);
-const COMMIT_FILE_HEIGHT: Pixels = px(22.);
+const COMMIT_FILE_HEIGHT: Pixels = SUB_ROW_HEIGHT;
 const HEADER_HEIGHT: Pixels = px(26.);
 /// How far from the end of the history, in rows, the next page is loaded.
 const LOAD_AHEAD: usize = 4;
@@ -73,13 +73,16 @@ fn spinner(size: f32, color: Rgba) -> Spinner {
 
 /// A button of the head row. It turns while its command runs.
 fn head_button(id: &'static str, icon: IconName, name: impl Into<SharedString>, enabled: bool, spinning: bool, cx: &App) -> Trigger {
+    if !spinning {
+        return side_ui::head_button(id, icon, name, enabled, cx);
+    }
     let t = tokens(cx);
-    let mut button = if spinning {
-        Trigger::new(id).size(px(22.)).justify_center().child(spinner(13., t.muted))
-    } else {
-        icon_button(id, icon, 13., 22., cx)
-    };
-    button = button.rounded(px(5.)).named(name);
+    let mut button = Trigger::new(id)
+        .size(px(22.))
+        .justify_center()
+        .rounded(px(5.))
+        .named(name)
+        .child(spinner(13., t.muted));
     if enabled {
         button.cursor_pointer()
     } else {
@@ -88,94 +91,10 @@ fn head_button(id: &'static str, icon: IconName, name: impl Into<SharedString>, 
     }
 }
 
-fn row_button(id: impl Into<ElementId>, icon: IconName, label: &'static str, enabled: bool, t: Tokens) -> Stateful<Div> {
-    let id = id.into();
-    let selector = id.to_string();
-    div()
-        .id(id)
-        .debug_selector(move || selector.clone())
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(20.))
-        .rounded(px(4.))
-        .text_color(t.muted)
-        .aria_label(label)
-        .tooltip(tip(label))
-        .map(|d| if enabled { d.cursor_pointer().hover(move |s| s.bg(t.hover).text_color(t.text)) } else { d.opacity(0.5) })
-        // The row below must not take the click, also when the button can't.
-        .on_click(|_, _, cx| cx.stop_propagation())
-        .child(Icon::new(icon).size(px(13.)))
-}
-
-/// The buttons of a row, which take room only under the pointer. `gap`: the row's.
-fn row_actions(id: String, group: SharedString, gap: f32, buttons: Vec<AnyElement>) -> impl IntoElement {
-    let count = buttons.len() as f32;
-    div()
-        .id(SharedString::from(id))
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(1.))
-        .w_0()
-        .ml(px(-gap))
-        .overflow_hidden()
-        .group_hover(group, move |s| s.w(px(count * 20. + (count - 1.))).ml_0())
-        .children(buttons)
-}
-
-fn count_pill(count: impl Into<SharedString>, t: Tokens) -> Div {
-    div()
-        .flex_none()
-        .min_w(px(18.))
-        .px(px(5.))
-        .rounded(px(9.))
-        .bg(t.hover)
-        .text_center()
-        .text_size(text(11.))
-        .line_height(text(16.))
-        .font_weight(FontWeight::NORMAL)
-        .text_color(t.text_2)
-        .child(count.into())
-}
-
-/// The chevron and name of a section or group.
-fn section_title(label: &'static str, open: bool, t: Tokens) -> Div {
-    let chevron = if open { IconName::ChevronDown } else { IconName::ChevronRight };
-    div()
-        .flex()
-        .flex_1()
-        .min_w_0()
-        .items_center()
-        .gap(px(3.))
-        .pl(px(4.))
-        .text_size(text(11.5))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(t.text_2)
-        .child(
-            div().flex().flex_none().justify_center().w(px(14.)).text_color(t.muted).child(Icon::new(chevron).size(px(13.))),
-        )
-        .child(div().min_w_0().truncate().child(label))
-}
-
-fn status_line(text: impl Into<SharedString>, color: Rgba) -> Div {
-    div().flex_none().px(px(12.)).py(px(8.)).text_size(crate::theme::text(12.)).text_color(color).child(text.into())
-}
-
 /// A file's name, folder and letter, as in the changes and below a commit.
 fn file_name(path: &str, letter: GitLetter, t: Tokens) -> [Div; 2] {
-    let (name, dir) = split_path(path);
-    [
-        div()
-            .flex_none()
-            .max_w(relative(0.7))
-            .truncate()
-            .text_color(letter_color(letter, t))
-            .when(letter == GitLetter::Deleted, |d| d.line_through())
-            .child(name.to_owned()),
-        div().flex_1().min_w_0().truncate().text_size(text(11.5)).text_color(t.muted).child(dir.to_owned()),
-    ]
+    let [name, dir] = file_label(path, t);
+    [name.text_color(letter_color(letter, t)).when(letter == GitLetter::Deleted, |d| d.line_through()), dir]
 }
 
 fn file_letter(letter: GitLetter, t: Tokens) -> Div {
@@ -1454,15 +1373,9 @@ impl GitPanel {
         let pull = sync("git-pull", IconName::ArrowDownToLine, "끌어오기 (pull)", SyncOp::Pull, &[SyncOp::Pull]);
         let push = sync("git-push", IconName::ArrowUpFromLine, push_name, SyncOp::Push, &[SyncOp::Push]);
 
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
+        head_row(t)
             .gap(px(4.))
-            .h(px(30.))
             .px(px(6.))
-            .border_b_1()
-            .border_color(t.border)
             .child(branch)
             .children(ab)
             .child(
@@ -2053,7 +1966,7 @@ impl GitPanel {
         let body = open.then(|| {
             let body = div().flex_1().min_h_0().w_full();
             if data.groups.is_empty() {
-                return body.py(px(4.)).child(status_line("변경 사항이 없어요", t.muted));
+                return body.py(px(4.)).child(note("변경 사항이 없어요", t.muted));
             }
             body.child(
                 uniform_list(
@@ -2097,9 +2010,9 @@ impl GitPanel {
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .children(data.commits_error.clone().map(|error| status_line(error, t.danger)))
+                .children(data.commits_error.clone().map(|error| note(error, t.danger)))
                 .when(count == 0 && data.commits_loaded && data.commits_error.is_none(), |d| {
-                    d.child(status_line("아직 커밋이 없어요", t.muted))
+                    d.child(note("아직 커밋이 없어요", t.muted))
                 })
                 .when(count > 0, |d| {
                     let rows = cx.processor(|this, ix: usize, _, cx| this.render_history_row(ix, cx));
@@ -2271,7 +2184,7 @@ impl Render for GitPanel {
             return root;
         }
         let Some(data) = self.current_data() else {
-            return root.child(status_line("불러오는 중...", t.muted));
+            return root.child(note("불러오는 중...", t.muted));
         };
         let message = |text: &str, color| div().w_full().text_color(color).child(text.to_owned());
         let empty = || div().flex().flex_col().items_start().gap(px(10.)).px(px(12.)).py(px(14.));
@@ -2280,7 +2193,7 @@ impl Render for GitPanel {
                 Some(error) => root.child(empty().child(message(error, t.danger)).child(
                     text_button("git-retry", "다시 시도", true, t).on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                 )),
-                None => root.child(status_line("불러오는 중...", t.muted)),
+                None => root.child(note("불러오는 중...", t.muted)),
             };
         };
         let error = data.op_error.clone().map(|error| self.render_error(error, cx));

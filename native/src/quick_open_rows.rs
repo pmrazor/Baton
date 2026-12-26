@@ -75,7 +75,7 @@ impl QuickOpen {
             Target::Command(_) => {
                 let command = self.commands.get(at)?;
                 row.child(icon(IconName::ChevronRight))
-                    .child(small().child(command.category))
+                    .child(small().child(command.category.clone()))
                     .child(label().flex_1())
                     .when(!command.shortcut.is_empty(), |d| d.child(small().child(command.shortcut)))
             }

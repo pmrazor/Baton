@@ -24,6 +24,9 @@ pub const REGISTRY: &str = "extensionRegistry";
 const CONSENT: &str = "languageServerDownloads";
 pub const THEMES: &str = "themes";
 pub const FILE_ICONS: &str = file_icons::KIND;
+pub const CODE: &str = "code";
+pub const VIEWS: &str = "views";
+pub const COMMANDS: &str = "commands";
 
 /// What the extensions need from the backend; faked in the tests.
 pub trait ExtensionsApi {
@@ -127,6 +130,9 @@ pub struct Extension {
     pub themes: bool,
     pub servers: bool,
     pub file_icons: bool,
+    pub code: bool,
+    /// Minimum Baton version required by the installable/updatable registry entry, if any.
+    pub baton: Option<String>,
     /// `None`: not installed; otherwise whether it is in use.
     pub enabled: Option<bool>,
     /// The newer version that the list has for an installed one.
@@ -136,6 +142,11 @@ pub struct Extension {
 impl Extension {
     pub fn installed(&self) -> bool {
         self.enabled.is_some()
+    }
+
+    /// Notice when this extension (or its update) requires a newer Baton than the running app.
+    pub fn baton_notice(&self) -> Option<String> {
+        version_notice(self.baton.as_deref(), env!("CARGO_PKG_VERSION"))
     }
 
     /// Whether the name, the description, the publisher or a keyword has `query` (in lower case).
@@ -169,8 +180,20 @@ fn is_newer(listed: &str, installed: &str) -> bool {
     matches!((version(listed), version(installed)), (Some(listed), Some(installed)) if listed.cmp(&installed) == Ordering::Greater)
 }
 
+/// Returns `"Baton x.y.z 이상 필요해요"` if `needed` parses as a version greater than `current`.
+/// Unparsable versions are allowed (`None`).
+pub fn version_notice(needed: Option<&str>, current: &str) -> Option<String> {
+    let req = needed?.trim();
+    if is_newer(req, current) {
+        let display = req.strip_prefix('v').unwrap_or(req);
+        Some(format!("Baton {display} 이상 필요해요"))
+    } else {
+        None
+    }
+}
+
 fn shown_kind(kind: &str) -> bool {
-    kind == THEMES || kind == lang_servers::KIND || kind == FILE_ICONS
+    matches!(kind, THEMES | FILE_ICONS | CODE | VIEWS | COMMANDS) || kind == lang_servers::KIND
 }
 
 /// The `languageServers` of a manifest that can be read.
@@ -301,6 +324,11 @@ impl ExtensionsStore {
         self.api.is_some()
     }
 
+    /// Whether the initial read of installed extensions has completed (or no backend is connected).
+    pub fn has_loaded(&self) -> bool {
+        self.answered > 0 || self.api.is_none()
+    }
+
     /// Reads the installed extensions and their language servers again.
     pub fn reload(&mut self, cx: &mut Context<Self>) -> Task<Result<(), String>> {
         let Some(api) = self.api.clone() else { return Task::ready(Ok(())) };
@@ -419,6 +447,8 @@ impl ExtensionsStore {
             themes: manifest.contributes.contains_key(THEMES),
             servers: manifest.contributes.contains_key(lang_servers::KIND),
             file_icons: manifest.contributes.contains_key(FILE_ICONS),
+            code: manifest.contributes.contains_key(CODE),
+            baton: listed.and_then(|entry| entry.baton.clone()),
             enabled: Some(installed.enabled),
             update: listed.filter(|entry| is_newer(&entry.version, &manifest.version)).map(|entry| entry.version.clone()),
         }
@@ -438,6 +468,8 @@ impl ExtensionsStore {
             themes: entry.kinds.iter().any(|kind| kind == THEMES),
             servers: entry.kinds.iter().any(|kind| kind == lang_servers::KIND),
             file_icons: entry.kinds.iter().any(|kind| kind == FILE_ICONS),
+            code: entry.kinds.iter().any(|kind| matches!(kind.as_str(), CODE | VIEWS | COMMANDS)),
+            baton: entry.baton.clone(),
             enabled: None,
             update: None,
         }
@@ -517,6 +549,9 @@ impl ExtensionsStore {
     /// Installs the listed version, over the one that is there if any, and then the language servers
     /// it needs.
     pub fn install(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.extension(id, cx).is_some_and(|one| one.baton_notice().is_some()) {
+            return;
+        }
         let update = themes::installed(cx).iter().any(|one| one.manifest.id == id);
         let Some(api) = self.start(id, if update { Busy::Update } else { Busy::Install }, cx) else { return };
         let work = api.install(registry_url(cx), id.to_owned());
@@ -705,5 +740,19 @@ mod tests {
     fn sizes_and_hosts() {
         assert_eq!((size_text(100), size_text(3 * 1024 * 1024 + 700_000)), ("약 1 KB".into(), "약 4 MB".into()));
         assert_eq!(host("https://github.com/a/b.gz"), "github.com");
+    }
+
+    #[test]
+    fn baton_version_requirement_text_and_code_kinds() {
+        assert_eq!(version_notice(Some("0.4.0"), "0.3.4"), Some("Baton 0.4.0 이상 필요해요".into()));
+        assert_eq!(version_notice(Some("v1.0.0"), "0.3.4"), Some("Baton 1.0.0 이상 필요해요".into()));
+        assert_eq!(version_notice(Some("0.3.4"), "0.3.4"), None);
+        assert_eq!(version_notice(Some("0.2.0"), "0.3.4"), None);
+        // Unparsable versions are allowed.
+        assert_eq!(version_notice(Some("next"), "0.3.4"), None);
+        assert_eq!(version_notice(Some("0.4"), "0.3.4"), None);
+        assert_eq!(version_notice(None, "0.3.4"), None);
+
+        assert!(shown_kind(CODE) && shown_kind(VIEWS) && shown_kind(COMMANDS));
     }
 }

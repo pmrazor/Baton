@@ -10,6 +10,7 @@ use gpui_kit_assets::IconName;
 
 use crate::{
     code::{Doc, DocKind, OpenDoc},
+    ext_view::icon_by_name,
     file_icons::{self, FileIcons},
     file_tree_rows::{FileIconKind, file_icon_kind},
     panes::{GroupId, Item, Kind, Zone},
@@ -91,19 +92,28 @@ struct Tab {
     /// The parent folder, when another open file has the same name.
     note: Option<SharedString>,
     tip: SharedString,
+    /// Explicit icon override (used by extension view tabs).
+    icon: Option<IconName>,
     lead: bool,
     mark: Mark,
     active: bool,
 }
 
-/// `name`: what an extension's page is called.
-fn doc_tab(doc: &Doc, name: Option<String>, dirty: bool, all_open: &[OpenDoc], active: bool) -> Tab {
+/// `name`: what an extension's page or view tab is called.
+fn doc_tab(
+    doc: &Doc,
+    name: Option<String>,
+    icon: Option<IconName>,
+    dirty: bool,
+    all_open: &[OpenDoc],
+    active: bool,
+) -> Tab {
     let parent = |path: &str| path.rsplit_once('/').map(|(parent, _)| base_name(parent).to_owned());
-    let page = doc.kind == DocKind::Extension;
+    let virtual_tab = doc.is_virtual();
     let (path, name) = (&doc.path, name.unwrap_or_else(|| base_name(&doc.path).to_owned()));
-    let twin = !page
+    let twin = !virtual_tab
         && all_open.iter().any(|other| {
-            other.doc.kind != DocKind::Extension && other.doc.path != *path && base_name(&other.doc.path) == name
+            !other.doc.is_virtual() && other.doc.path != *path && base_name(&other.doc.path) == name
         });
     let (id, tip) = match &doc.kind {
         DocKind::File => (format!("doc-{path}"), path.clone()),
@@ -113,6 +123,14 @@ fn doc_tab(doc: &Doc, name: Option<String>, dirty: bool, all_open: &[OpenDoc], a
             (format!("commit-{hash}-{path}"), format!("{path} · {}", hash.chars().take(7).collect::<String>()))
         }
         DocKind::Extension => (format!("extension-{path}"), format!("확장: {name}")),
+        DocKind::ExtView { ext, view, key } => {
+            let id = if key.is_empty() {
+                format!("ext-view-{ext}-{view}")
+            } else {
+                format!("ext-view-{ext}-{view}-{key}")
+            };
+            (id, name.clone())
+        }
     };
     Tab {
         item: Item::Doc(doc.clone()),
@@ -120,6 +138,7 @@ fn doc_tab(doc: &Doc, name: Option<String>, dirty: bool, all_open: &[OpenDoc], a
         title: name.into(),
         note: parent(path).filter(|_| twin).map(Into::into),
         tip: tip.into(),
+        icon,
         lead: false,
         mark: if dirty { Mark::Dirty } else { Mark::None },
         active,
@@ -130,7 +149,7 @@ fn doc_icon(doc: &Doc) -> IconName {
     match doc.kind {
         DocKind::Diff { .. } => IconName::FileDiff,
         DocKind::Commit { .. } => IconName::GitCommitHorizontal,
-        DocKind::Extension => IconName::Blocks,
+        DocKind::Extension | DocKind::ExtView { .. } => IconName::Blocks,
         DocKind::File => match file_icon_kind(&doc.path) {
             FileIconKind::Json => IconName::FileBraces,
             FileIconKind::Text => IconName::FileText,
@@ -157,13 +176,15 @@ pub struct TabStrip {
     scroll: ScrollHandle,
     #[cfg(test)]
     pub renders: usize,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl TabStrip {
     pub fn new(frame: Entity<Frame>, group: Option<GroupId>, cx: &mut Context<Self>) -> Self {
+        let ext_host = frame.read(cx).ext_host.clone();
         let subscriptions = [
             cx.observe(&frame, |this, _, cx| this.refresh(cx)),
+            cx.observe(&ext_host, |this, _, cx| this.refresh(cx)),
             cx.observe_global::<FileIcons>(|_, cx| cx.notify()),
         ];
         let mut this = Self {
@@ -248,6 +269,7 @@ impl TabStrip {
                         title: session.title.clone().into(),
                         note: None,
                         tip: if lead { format!("{} · 총괄", session.title).into() } else { session.title.clone().into() },
+                        icon: None,
                         lead,
                         mark: match (waiting.contains(&session.key), session.busy) {
                             (true, _) => Mark::Waiting,
@@ -260,11 +282,20 @@ impl TabStrip {
                 Item::Doc(doc) => {
                     let dirty = open_docs.iter().find(|open| open.doc == *doc).is_some_and(|open| open.dirty);
                     doc_count += 1;
-                    let name = (doc.kind == DocKind::Extension)
-                        .then(|| frame.extensions.read(cx).extension(&doc.path, cx))
-                        .flatten()
-                        .map(|one| one.name);
-                    tabs.push(doc_tab(doc, name, dirty, open_docs, active));
+                    let (name, icon) = match &doc.kind {
+                        DocKind::Extension => (
+                            frame.extensions.read(cx).extension(&doc.path, cx).map(|one| one.name),
+                            None,
+                        ),
+                        DocKind::ExtView { ext, view, key } => {
+                            let host = frame.ext_host.read(cx);
+                            let title = host.tab_title(ext, view, key);
+                            let icon = icon_by_name(host.view_spec(ext, view).and_then(|spec| spec.icon.as_deref()));
+                            (Some(title), Some(icon))
+                        }
+                        _ => (None, None),
+                    };
+                    tabs.push(doc_tab(doc, name, icon, dirty, open_docs, active));
                 }
             }
         }
@@ -363,8 +394,9 @@ impl TabStrip {
                         (Icon::new(IconName::FileDiff).size(px(13.)).flex_none().text_color(icon_color).into_any_element(), false)
                     }
                 }
-                DocKind::Commit { .. } | DocKind::Extension => {
-                    (Icon::new(doc_icon(doc)).size(px(13.)).flex_none().text_color(icon_color).into_any_element(), false)
+                DocKind::Commit { .. } | DocKind::Extension | DocKind::ExtView { .. } => {
+                    let icon = tab.icon.unwrap_or_else(|| doc_icon(doc));
+                    (Icon::new(icon).size(px(13.)).flex_none().text_color(icon_color).into_any_element(), false)
                 }
             },
             Item::Chat(_) => {
@@ -693,7 +725,7 @@ mod tests {
         let open = docs.clone().map(|doc| OpenDoc { dirty: doc == docs[3], doc });
         let tabs: Vec<Tab> = open
             .iter()
-            .map(|OpenDoc { doc, dirty }| doc_tab(doc, None, *dirty, &open, *doc == docs[1]))
+            .map(|OpenDoc { doc, dirty }| doc_tab(doc, None, None, *dirty, &open, *doc == docs[1]))
             .collect();
         let shown = |at: usize| (tabs[at].title.as_ref(), tabs[at].note.as_deref(), tabs[at].tip.as_ref());
         assert_eq!(shown(0), ("mod.rs", Some("a"), "src/a/mod.rs"));

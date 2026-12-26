@@ -1,0 +1,11 @@
+[package]
+name = "baton-ext"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Extensions with code: what they contribute, the messages between Baton and the helper process that runs them. No UI toolkit."
+
+[dependencies]
+rquickjs = { version = "=0.15.0", default-features = false, features = ["std"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"

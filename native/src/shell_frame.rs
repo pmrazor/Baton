@@ -5,11 +5,14 @@
 //! what it drew last and redraws only when that differs.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashSet},
+    rc::Rc,
     time::Duration,
 };
 
 use baton_bridge::{Admin, FolderWatch, LoginRequest, TermKind, Work};
+use baton_ext::manifest::Place as ExtPlace;
 use baton_model::{AppState, Changes, Launch, MergeState};
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, PathPromptOptions, Pixels, Size, Subscription, Task,
@@ -18,13 +21,14 @@ use gpui::{
 use serde_json::Value;
 
 use crate::{
-    code::{Code, CodeEvent, Doc},
+    code::{Code, CodeEvent, Doc, DocKind, Place},
+    ext_host::{ExtHost, ExtHostEvent, valid_ext_id, valid_view_id},
     extensions_store::ExtensionsStore,
     history::History,
     import_offer::ImportOffer,
     panes::{DragLimits, GroupId, Item, Kind, Layout, Node, Sizes, SplitPath, Zone},
     recent_folders,
-    shell_saved::{Saved, Writer},
+    shell_saved::{Saved, SavedExtTab, Writer},
     shell_tabs::{Tabs, home, parent_key},
     store::{Store, StoreEvent},
     terminal_panel::{Close, DEFAULT_HEIGHT, GAP, closing},
@@ -48,8 +52,21 @@ pub const DOCK_WINDOW: Pixels = px(1100.);
 pub const PANE_MIN_W: f32 = 280.0;
 pub const PANE_MIN_H: f32 = 160.0;
 
+/// Identifies a side-bar view contributed by a code extension (`ext:<ext>/<view>`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ExtViewId {
+    pub ext: Rc<str>,
+    pub view: Rc<str>,
+}
+
+impl ExtViewId {
+    pub fn new(ext: impl AsRef<str>, view: impl AsRef<str>) -> Self {
+        Self { ext: Rc::from(ext.as_ref()), view: Rc::from(view.as_ref()) }
+    }
+}
+
 /// What the side bar shows.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SideView {
     #[default]
     Files,
@@ -58,33 +75,47 @@ pub enum SideView {
     History,
     /// The only one that needs no folder.
     Extensions,
+    /// A side-bar view provided by a code extension.
+    Extension(ExtViewId),
 }
 
 impl SideView {
     pub const ALL: [Self; 5] = [Self::Files, Self::Search, Self::Git, Self::History, Self::Extensions];
 
     /// Its name in `shell.json`.
-    pub fn id(self) -> &'static str {
+    pub fn id(&self) -> Cow<'static, str> {
         match self {
-            Self::Files => "files",
-            Self::Search => "search",
-            Self::Git => "git",
-            Self::History => "history",
-            Self::Extensions => "extensions",
+            Self::Files => Cow::Borrowed("files"),
+            Self::Search => Cow::Borrowed("search"),
+            Self::Git => Cow::Borrowed("git"),
+            Self::History => Cow::Borrowed("history"),
+            Self::Extensions => Cow::Borrowed("extensions"),
+            Self::Extension(id) => Cow::Owned(format!("ext:{}/{}", id.ext, id.view)),
         }
     }
 
     pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|view| view.id() == id)
+        match id {
+            "files" => Some(Self::Files),
+            "search" => Some(Self::Search),
+            "git" => Some(Self::Git),
+            "history" => Some(Self::History),
+            "extensions" => Some(Self::Extensions),
+            _ => {
+                let rest = id.strip_prefix("ext:")?;
+                let (ext, view) = rest.split_once('/')?;
+                (valid_ext_id(ext) && valid_view_id(view)).then(|| Self::Extension(ExtViewId::new(ext, view)))
+            }
+        }
     }
 }
 
 /// Moves `view` to `to`'s place in `order`, shifting the views between them.
-pub(crate) fn move_side_order(order: &mut [SideView; 5], view: SideView, to: SideView) -> bool {
+pub(crate) fn move_side_order(order: &mut [SideView], view: &SideView, to: &SideView) -> bool {
     if view == to {
         return false;
     }
-    let (Some(from), Some(to)) = (order.iter().position(|v| *v == view), order.iter().position(|v| *v == to)) else {
+    let (Some(from), Some(to)) = (order.iter().position(|v| v == view), order.iter().position(|v| v == to)) else {
         return false;
     };
     if from < to {
@@ -170,6 +201,8 @@ pub struct Frame {
     /// Installed and listed extensions and their language servers. Reads them once `shell::run` has
     /// connected it.
     pub extensions: Entity<ExtensionsStore>,
+    /// Host for code extensions: lifecycle, pages, commands, dialogs, and logs.
+    pub ext_host: Entity<ExtHost>,
     /// A newer version of the app. Looks for one once `shell::run` has connected it.
     pub updates: Entity<Updates>,
     /// Chats of the open folder that are still only in the other app. Looks for them once `move_in` is done.
@@ -188,8 +221,8 @@ pub struct Frame {
     last_side: SideView,
     /// The width the user gave it; less is shown in a narrow window.
     pub side_width: Pixels,
-    /// The order of the side view icons in the left bar.
-    pub side_order: [SideView; 5],
+    /// The order of the side view icons in the left bar (may include not-yet-installed extension views).
+    pub side_order: Vec<SideView>,
     /// Split-pane layout per folder.
     layouts: BTreeMap<String, Layout>,
     /// Default beside mode for folders without a saved layout.
@@ -200,6 +233,8 @@ pub struct Frame {
     pending_beside_share: HashSet<String>,
     /// Saved open file paths waiting to be lazily restored when their folder is selected.
     pending_docs: BTreeMap<String, Vec<String>>,
+    /// Saved extension view tabs waiting to be restored when their folder is selected and extensions load.
+    pending_ext_tabs: BTreeMap<String, Vec<SavedExtTab>>,
     /// Folders currently checking saved file paths on disk.
     restoring_docs: HashSet<String>,
     /// Whether the window is at least [`DOCK_WINDOW`] wide.
@@ -231,7 +266,7 @@ pub struct Frame {
     to_save: Value,
     version: u64,
     saving: bool,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 5],
 }
 
 impl EventEmitter<Problem> for Frame {}
@@ -265,6 +300,8 @@ impl Frame {
     pub fn new(store: Entity<Store>, saved: Saved, writer: Option<Writer>, cx: &mut Context<Self>) -> Self {
         let code = cx.new(|_| Code::default());
         let history = cx.new(|cx| History::new(store.clone(), code.clone(), writer.is_some(), cx));
+        let extensions = cx.new(|_| ExtensionsStore::default());
+        let ext_host = cx.new(|cx| ExtHost::new(&extensions, cx));
         let subscriptions = [
             cx.observe(&code, |this, _, cx| this.on_code_changed(cx)),
             cx.subscribe(&code, |this, _, event: &CodeEvent, cx| {
@@ -287,10 +324,14 @@ impl Frame {
                     this.sync(cx);
                 }
             }),
+            cx.subscribe(&ext_host, |this, _, event: &ExtHostEvent, cx| {
+                this.on_ext_host(event, cx);
+            }),
         ];
         let to_save = saved.to_json();
         // Ensure any file paths present in saved layouts are also queued for lazy restoration.
         let mut pending_docs = saved.docs;
+        let pending_ext_tabs = saved.ext_tabs;
         for (folder, layout) in &saved.layouts {
             let entry = pending_docs.entry(folder.clone()).or_default();
             for item in layout.all_items() {
@@ -313,7 +354,8 @@ impl Frame {
             terminals: cx.new(|_| Terminals::default()),
             code,
             history,
-            extensions: cx.new(|_| ExtensionsStore::default()),
+            extensions,
+            ext_host,
             updates: cx.new(|_| Updates::default()),
             admin: None,
             panel_open: saved.panel_open,
@@ -328,6 +370,7 @@ impl Frame {
             legacy_dock_width: saved.dock_width.unwrap_or(DOCK_WIDTH),
             pending_beside_share: HashSet::new(),
             pending_docs,
+            pending_ext_tabs,
             restoring_docs: HashSet::new(),
             wide: false,
             pane_size: size(px(0.), px(0.)),
@@ -360,6 +403,158 @@ impl Frame {
         self.changed(cx);
     }
 
+    fn on_ext_host(&mut self, event: &ExtHostEvent, cx: &mut Context<Self>) {
+        match event {
+            ExtHostEvent::ContributionsChanged => {
+                self.sync_ext_views(cx);
+            }
+            ExtHostEvent::Removed { ext } => {
+                let mut changed = false;
+                if matches!(&self.side, Some(SideView::Extension(id)) if id.ext.as_ref() == ext) {
+                    self.side = Some(SideView::Files);
+                    changed = true;
+                }
+                if matches!(&self.last_side, SideView::Extension(id) if id.ext.as_ref() == ext) {
+                    self.last_side = SideView::Files;
+                    changed = true;
+                }
+                let closed = self.code.update(cx, |code, cx| code.close_ext_views_where(|e, _| e == ext, cx));
+                if closed {
+                    self.sync_layout(false, false, cx);
+                    changed = true;
+                }
+                if changed {
+                    self.changed(cx);
+                }
+            }
+            ExtHostEvent::OpenView { ext, view, key } => {
+                let doc = Doc::ext_view(ext.clone(), view.clone(), key.clone());
+                self.code.update(cx, |code, cx| code.open(doc, None, cx));
+            }
+            ExtHostEvent::OpenFile { folder, path, line } => {
+                if self.folder.as_deref() == Some(folder.as_str()) {
+                    let place = line.map(|l| Place { line: l.max(1) as usize, column: 1 });
+                    self.code.update(cx, |code, cx| code.open(Doc::file(path.clone()), place, cx));
+                }
+            }
+            ExtHostEvent::Toast { .. } | ExtHostEvent::ShowDialog(_) | ExtHostEvent::CloseDialog { .. } => {}
+        }
+    }
+
+    /// Reconciles `side_order`, active `side`/`last_side`, and open/pending extension tabs with `ext_host`.
+    fn sync_ext_views(&mut self, cx: &mut Context<Self>) {
+        let (loaded, side_views) = {
+            let host = self.ext_host.read(cx);
+            (host.has_loaded(), host.side_views())
+        };
+        let mut changed = false;
+        for entry in &side_views {
+            let view = SideView::Extension(ExtViewId::new(&entry.ext_id, &entry.spec.id));
+            if !self.side_order.contains(&view) {
+                self.side_order.push(view);
+                changed = true;
+            }
+        }
+        if loaded {
+            let invalid_docs: Vec<(String, String)> = {
+                let host = self.ext_host.read(cx);
+                let is_valid_side = |view: &SideView| match view {
+                    SideView::Extension(id) => host.view_spec(&id.ext, &id.view).is_some_and(|s| s.place == ExtPlace::Side),
+                    _ => true,
+                };
+                if self.side.as_ref().is_some_and(|view| !is_valid_side(view)) {
+                    self.side = Some(SideView::Files);
+                    changed = true;
+                }
+                if !is_valid_side(&self.last_side) {
+                    self.last_side = SideView::Files;
+                    changed = true;
+                }
+                let valid_tab = |ext: &str, view: &str| {
+                    host.view_spec(ext, view).is_some_and(|s| s.place == ExtPlace::Tab)
+                };
+                let mut out = Vec::new();
+                for (_, open) in self.code.read(cx).all() {
+                    if let DocKind::ExtView { ext, view, .. } = &open.doc.kind
+                        && !valid_tab(ext, view)
+                    {
+                        out.push((ext.clone(), view.clone()));
+                    }
+                }
+                out
+            };
+            if !invalid_docs.is_empty() {
+                let closed = self.code.update(cx, |code, cx| {
+                    code.close_ext_views_where(|e, v| invalid_docs.iter().any(|(ie, iv)| ie == e && iv == v), cx)
+                });
+                if closed {
+                    self.sync_layout(false, false, cx);
+                    changed = true;
+                }
+            }
+            if let Some(folder) = self.folder.clone() {
+                self.restore_folder_ext_tabs(&folder, cx);
+            }
+        }
+        if changed {
+            self.changed(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn restore_folder_ext_tabs(&mut self, folder: &str, cx: &mut Context<Self>) {
+        if !self.ext_host.read(cx).has_loaded() {
+            return;
+        }
+        let Some(tabs) = self.pending_ext_tabs.remove(folder).filter(|tabs| !tabs.is_empty()) else {
+            return;
+        };
+        let mut docs = Vec::new();
+        for tab in tabs {
+            let valid = self
+                .ext_host
+                .read(cx)
+                .view_spec(&tab.ext, &tab.view)
+                .is_some_and(|spec| spec.place == ExtPlace::Tab);
+            if !valid {
+                continue;
+            }
+            self.ext_host.update(cx, |host, _| {
+                host.restore_tab_meta(&tab.ext, &tab.view, &tab.key, tab.title, tab.params);
+            });
+            docs.push(Doc::ext_view(tab.ext, tab.view, tab.key));
+        }
+        if !docs.is_empty() {
+            self.syncing = true;
+            self.code.update(cx, |code, cx| code.restore_docs(folder, docs, cx));
+            self.syncing = false;
+            self.sync_layout(false, false, cx);
+            self.changed(cx);
+        }
+    }
+
+    /// Side views currently available in the rail, in user order (skipping uninstalled extension views).
+    pub fn visible_side_views(&self, cx: &App) -> Vec<SideView> {
+        let host = self.ext_host.read(cx);
+        let mut out: Vec<SideView> = self
+            .side_order
+            .iter()
+            .filter(|view| match view {
+                SideView::Extension(id) => host.view_spec(&id.ext, &id.view).is_some_and(|s| s.place == ExtPlace::Side),
+                _ => true,
+            })
+            .cloned()
+            .collect();
+        for entry in host.side_views() {
+            let view = SideView::Extension(ExtViewId::new(&entry.ext_id, &entry.spec.id));
+            if !out.contains(&view) {
+                out.push(view);
+            }
+        }
+        out
+    }
+
     fn sync(&mut self, cx: &mut Context<Self>) {
         if self.syncing {
             return;
@@ -387,6 +582,7 @@ impl Frame {
         for removed in self.known_folders.iter().filter(|f| !workspaces.contains(f)).cloned().collect::<Vec<_>>() {
             self.layouts.remove(&removed);
             self.pending_docs.remove(&removed);
+            self.pending_ext_tabs.remove(&removed);
             self.pending_beside_share.remove(&removed);
             self.restoring_docs.remove(&removed);
         }
@@ -399,9 +595,11 @@ impl Frame {
             self.code.update(cx, |code, cx| code.set_folder(folder.clone(), cx));
             self.syncing = false;
             self.history.update(cx, |history, cx| history.set_folder(folder.clone(), cx));
+            self.ext_host.update(cx, |host, cx| host.set_folder(folder.clone(), cx));
             self.start_watch(cx);
             if let Some(folder) = folder {
-                self.restore_folder_docs(folder, cx);
+                self.restore_folder_docs(folder.clone(), cx);
+                self.restore_folder_ext_tabs(&folder, cx);
             }
             self.fill_panel(cx);
         } else if before.ended(&self.working) {
@@ -526,6 +724,19 @@ impl Frame {
                 }
             }
         }
+        if !self.ext_host.read(cx).has_loaded()
+            && let Some(layout) = self.layouts.get(&folder)
+        {
+            // Keep saved extension tab items in their split slots until installed extensions are read.
+            for item in layout.all_items() {
+                if let Item::Doc(doc) = item
+                    && matches!(doc.kind, DocKind::ExtView { .. })
+                    && !doc_list.contains(doc)
+                {
+                    doc_list.push(doc.clone());
+                }
+            }
+        }
         let opened_doc = self.code.update(cx, |code, _| code.take_opened());
         let show_chat_req = self.code.update(cx, |code, _| code.take_show_chat());
         let focus_doc_req = self.code.update(cx, |code, _| code.take_focus());
@@ -625,7 +836,8 @@ impl Frame {
 
     /// Connects the backend's folder commands and starts watching the selected folder.
     pub fn set_work(&mut self, work: Work, cx: &mut Context<Self>) {
-        self.code.update(cx, |code, _| code.work = work);
+        self.code.update(cx, |code, _| code.work = work.clone());
+        self.ext_host.update(cx, |host, _| host.set_work(work));
         self.start_watch(cx);
     }
 
@@ -1170,6 +1382,11 @@ impl Frame {
         if docs.is_empty() {
             return;
         }
+        for doc in docs {
+            if let DocKind::ExtView { ext, view, key } = &doc.kind {
+                self.ext_host.update(cx, |host, _| host.close_tab(ext, view, key));
+            }
+        }
         let closed_group_front = group
             .and_then(|id| self.layout()?.front_of(id))
             .is_some_and(|f| matches!(f, Item::Doc(d) if docs.contains(d)));
@@ -1272,7 +1489,8 @@ impl Frame {
 
     /// Shows the view in the side bar, or hides the bar if it shows it already.
     pub fn show_side(&mut self, view: SideView, cx: &mut Context<Self>) {
-        self.set_side((self.side != Some(view)).then_some(view), cx);
+        let next = (self.side.as_ref() != Some(&view)).then_some(view);
+        self.set_side(next, cx);
     }
 
     pub fn reveal_side(&mut self, view: SideView, cx: &mut Context<Self>) {
@@ -1281,12 +1499,13 @@ impl Frame {
 
     /// For the shortcuts: shows the view and gives it the keys, also when it was shown already.
     pub fn go_to_side(&mut self, view: SideView, cx: &mut Context<Self>) {
-        self.reveal_side(view, cx);
+        self.reveal_side(view.clone(), cx);
         cx.emit(FocusSide(view));
     }
 
     pub fn toggle_side(&mut self, cx: &mut Context<Self>) {
-        self.set_side(if self.side.is_some() { None } else { Some(self.last_side) }, cx);
+        let next = if self.side.is_some() { None } else { Some(self.last_side.clone()) };
+        self.set_side(next, cx);
     }
 
     /// Without a folder only the extensions can be shown (and hidden again); otherwise the bar stays as
@@ -1295,7 +1514,9 @@ impl Frame {
         let extensions = Some(SideView::Extensions);
         let possible = self.folder.is_some() || side == extensions || (side.is_none() && self.side == extensions);
         if side != self.side && possible {
-            self.last_side = side.unwrap_or(self.last_side);
+            if let Some(ref view) = side {
+                self.last_side = view.clone();
+            }
             self.side = side;
             self.changed(cx);
         }
@@ -1309,7 +1530,13 @@ impl Frame {
 
     /// Moves a side view icon to another icon's place in the left bar.
     pub fn move_side(&mut self, view: SideView, to: SideView, cx: &mut Context<Self>) {
-        if move_side_order(&mut self.side_order, view, to) {
+        if !self.side_order.contains(&view) {
+            self.side_order.push(view.clone());
+        }
+        if !self.side_order.contains(&to) {
+            self.side_order.push(to.clone());
+        }
+        if move_side_order(&mut self.side_order, &view, &to) {
             self.changed(cx);
         }
     }
@@ -1480,16 +1707,32 @@ impl Frame {
         let state = &self.store.read(cx).state;
         let (tabs, last_shown) = self.tabs.to_save(state);
         let code = self.code.read(cx);
+        let ext_host = self.ext_host.read(cx);
         let mut docs: BTreeMap<String, Vec<String>> = self.pending_docs.clone();
+        let mut ext_tabs: BTreeMap<String, Vec<SavedExtTab>> = self.pending_ext_tabs.clone();
         for folder in &state.workspaces {
-            if self.pending_docs.contains_key(folder) || self.restoring_docs.contains(folder) {
-                continue;
+            if !self.pending_docs.contains_key(folder) && !self.restoring_docs.contains(folder) {
+                let files = code.folder_files(folder);
+                if files.is_empty() {
+                    docs.remove(folder);
+                } else {
+                    docs.insert(folder.clone(), files);
+                }
             }
-            let files = code.folder_files(folder);
-            if files.is_empty() {
-                docs.remove(folder);
-            } else {
-                docs.insert(folder.clone(), files);
+            if !self.pending_ext_tabs.contains_key(folder) {
+                let open_ext: Vec<SavedExtTab> = code
+                    .folder_ext_views(folder)
+                    .into_iter()
+                    .filter_map(|(ext, view, key)| {
+                        let (title, params) = ext_host.tab_saved_meta(&ext, &view, &key)?;
+                        Some(SavedExtTab { ext, view, key, title, params })
+                    })
+                    .collect();
+                if open_ext.is_empty() {
+                    ext_tabs.remove(folder);
+                } else {
+                    ext_tabs.insert(folder.clone(), open_ext);
+                }
             }
         }
         let layouts: BTreeMap<String, Layout> = self
@@ -1503,15 +1746,16 @@ impl Frame {
             tabs,
             last_shown,
             docs,
+            ext_tabs,
             layouts,
             window: self.window,
             panel_open: self.panel_open,
             panel_tab: self.panel_tab,
             panel_height,
-            side: self.side,
-            last_side: self.last_side,
+            side: self.side.clone(),
+            last_side: self.last_side.clone(),
             side_width: Some(self.side_width).filter(|width| *width != SIDE_WIDTH),
-            side_order: self.side_order,
+            side_order: self.side_order.clone(),
             chat_beside: self.default_beside,
             dock_width: None,
         };
@@ -1551,6 +1795,7 @@ impl Frame {
     /// installer replaces it. `shell.json` is written once the future has ended.
     pub fn shutdown(&mut self, cx: &mut Context<Self>) -> impl Future<Output = ()> + use<> {
         self.watch = None;
+        self.ext_host.update(cx, |host, cx| host.stop_all(cx));
         let saved = self.flush(cx);
         let history_saved = self.history.update(cx, |history, cx| history.flush(cx));
         self.store.update(cx, |store, _| store.shutdown());
@@ -1585,21 +1830,21 @@ mod tests {
 
     #[test]
     fn move_side_order_shifts_views_down_and_up_and_ignores_same_target() {
-        let mut order = SideView::ALL;
-        assert!(!move_side_order(&mut order, SideView::Files, SideView::Files));
-        assert_eq!(order, SideView::ALL);
+        let mut order = SideView::ALL.to_vec();
+        assert!(!move_side_order(&mut order, &SideView::Files, &SideView::Files));
+        assert_eq!(order, SideView::ALL.to_vec());
 
-        assert!(move_side_order(&mut order, SideView::Files, SideView::Git));
-        assert_eq!(order, [SideView::Search, SideView::Git, SideView::Files, SideView::History, SideView::Extensions]);
+        assert!(move_side_order(&mut order, &SideView::Files, &SideView::Git));
+        assert_eq!(order, vec![SideView::Search, SideView::Git, SideView::Files, SideView::History, SideView::Extensions]);
 
-        assert!(move_side_order(&mut order, SideView::History, SideView::Search));
-        assert_eq!(order, [SideView::History, SideView::Search, SideView::Git, SideView::Files, SideView::Extensions]);
+        assert!(move_side_order(&mut order, &SideView::History, &SideView::Search));
+        assert_eq!(order, vec![SideView::History, SideView::Search, SideView::Git, SideView::Files, SideView::Extensions]);
 
-        assert!(move_side_order(&mut order, SideView::Git, SideView::Files));
-        assert_eq!(order, [SideView::History, SideView::Search, SideView::Files, SideView::Git, SideView::Extensions]);
+        assert!(move_side_order(&mut order, &SideView::Git, &SideView::Files));
+        assert_eq!(order, vec![SideView::History, SideView::Search, SideView::Files, SideView::Git, SideView::Extensions]);
 
-        assert!(move_side_order(&mut order, SideView::Files, SideView::Search));
-        assert_eq!(order, [SideView::History, SideView::Files, SideView::Search, SideView::Git, SideView::Extensions]);
+        assert!(move_side_order(&mut order, &SideView::Files, &SideView::Search));
+        assert_eq!(order, vec![SideView::History, SideView::Files, SideView::Search, SideView::Git, SideView::Extensions]);
     }
 
     #[gpui::test]

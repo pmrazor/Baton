@@ -3,12 +3,12 @@
 use std::rc::Rc;
 
 use baton_model::Session;
-use gpui::{App, Context, Entity, Window};
+use gpui::{App, Context, Entity, SharedString, Window};
 use serde_json::Value;
 
 use crate::{
     about::REPO_URL,
-    code::{CodeEvent, DocKind},
+    code::CodeEvent,
     code_edit::EditCommand,
     code_lsp::LanguageCommand,
     fuzzy,
@@ -35,7 +35,7 @@ type Run = Rc<dyn Fn(&Entity<Frame>, &mut Window, &mut App)>;
 #[derive(Clone)]
 pub struct Command {
     pub id: String,
-    pub category: &'static str,
+    pub category: SharedString,
     pub title: String,
     /// Further words that find it.
     keywords: String,
@@ -48,11 +48,11 @@ pub struct Command {
 impl Command {
     fn new(
         id: impl Into<String>,
-        category: &'static str,
+        category: impl Into<SharedString>,
         title: impl Into<String>,
         run: impl Fn(&Entity<Frame>, &mut Window, &mut App) + 'static,
     ) -> Self {
-        let (id, title) = (id.into(), title.into());
+        let (id, category, title) = (id.into(), category.into(), title.into());
         Self { id, category, title, keywords: String::new(), shortcut: "", enabled: |_, _| true, run: Rc::new(run) }
     }
 
@@ -106,7 +106,7 @@ fn has_file(frame: &Frame, cx: &App) -> bool {
 }
 
 fn has_doc(frame: &Frame, cx: &App) -> bool {
-    frame.code.read(cx).front().is_some_and(|doc| doc.kind != DocKind::Extension)
+    frame.code.read(cx).front().is_some_and(|doc| !doc.is_virtual())
 }
 
 fn can_run(frame: &Frame, cx: &App) -> bool {
@@ -357,6 +357,22 @@ fn all(frame: &Frame, cx: &App) -> Vec<Command> {
         .words("update version"),
         Command::new("help.github", "도움말", "GitHub 페이지", |_, _, cx| cx.open_url(REPO_URL)).words("github repository help"),
     ]);
+    for entry in frame.ext_host.read(cx).commands() {
+        let ext_id = entry.ext_id.clone();
+        let cmd_id = entry.spec.id.clone();
+        let id = format!("ext:{ext_id}/{cmd_id}");
+        let keywords = format!("{} {} {}", entry.ext_name, ext_id, cmd_id);
+        commands.push(
+            Command::new(id, entry.ext_name, entry.spec.title, move |frame, _, cx| {
+                let host = frame.read(cx).ext_host.clone();
+                let (ext_id, cmd_id) = (ext_id.clone(), cmd_id.clone());
+                host.update(cx, |host, cx| {
+                    host.run_command(&ext_id, &cmd_id, Value::Null, true, cx).detach();
+                });
+            })
+            .words(keywords),
+        );
+    }
     commands
 }
 

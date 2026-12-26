@@ -145,7 +145,7 @@ pub fn quick_open_label() -> &'static str {
     if MAC { "파일과 대화 찾기 (⌘P)" } else { "파일과 대화 찾기 (Ctrl+P)" }
 }
 
-pub fn side_label(view: SideView) -> &'static str {
+pub fn side_label(view: &SideView) -> &'static str {
     match view {
         SideView::Files if MAC => "익스플로러 (⇧⌘E)",
         SideView::Files => "익스플로러 (Ctrl+Shift+E)",
@@ -156,6 +156,7 @@ pub fn side_label(view: SideView) -> &'static str {
         SideView::History => "히스토리",
         SideView::Extensions if MAC => "확장 (⇧⌘X)",
         SideView::Extensions => "확장 (Ctrl+Shift+X)",
+        SideView::Extension(_) => "확장",
     }
 }
 
@@ -279,6 +280,7 @@ pub fn install_with(frame: &Entity<Frame>, in_window_menu_bar: bool, cx: &mut Ap
     }
     crate::terminal_view::bind_keys(cx);
     crate::file_tree::bind_keys(cx);
+    crate::ext_view::bind_keys(cx);
     crate::code_view::bind_keys(cx);
     crate::shell_menus::bind_keys(cx);
     crate::shell_menus::install(frame, in_window_menu_bar, cx);
@@ -524,7 +526,7 @@ pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> A
 }
 
 /// A square button with one icon, like `.icon-btn`.
-pub fn icon_button(id: &'static str, icon: impl Into<Icon>, icon_size: f32, side: f32, cx: &App) -> Trigger {
+pub fn icon_button(id: impl Into<ElementId>, icon: impl Into<Icon>, icon_size: f32, side: f32, cx: &App) -> Trigger {
     let t = tokens(cx);
     let mut button = Trigger::new(id).size(px(side)).rounded(px(8.)).justify_center().text_color(t.muted);
     button.hovered = Some((t.hover.into(), t.text.into()));

@@ -11,6 +11,7 @@ use crate::{
     chat_pane::{ChatPane, OpenDiff},
     code::{Doc, DocKind},
     code_view::DocPane,
+    ext_view::ExtView,
     extension_page::ExtensionPage,
     file_tree::DragEntry,
     panes::{Axis, Divider, GroupId, Item, Kind, Layout, Rect, Sizes, SplitPath, Zone},
@@ -85,6 +86,7 @@ impl Shell {
     ) {
         if doc.kind == DocKind::Extension {
             self.doc_panes.remove(&slot);
+            self.ext_views.remove(&slot);
             match self.extension_pages.get(&slot) {
                 Some(page) => page.update(cx, |page, cx| page.set_id(&doc.path, cx)),
                 None => {
@@ -94,7 +96,21 @@ impl Shell {
             }
             return;
         }
+        if let DocKind::ExtView { ext, view, key } = &doc.kind {
+            self.doc_panes.remove(&slot);
+            self.extension_pages.remove(&slot);
+            match self.ext_views.get(&slot) {
+                Some(pane) => pane.update(cx, |pane, cx| pane.set_target(ext.clone(), view.clone(), key.clone(), cx)),
+                None => {
+                    let frame = self.frame.clone();
+                    let (ext, view, key) = (ext.clone(), view.clone(), key.clone());
+                    self.ext_views.insert(slot, cx.new(|cx| ExtView::new(frame, ext, view, key, true, cx)));
+                }
+            }
+            return;
+        }
         self.extension_pages.remove(&slot);
+        self.ext_views.remove(&slot);
         if let Some(pane) = self.doc_panes.get(&slot) {
             pane.update(cx, |pane, cx| pane.set_doc(folder.to_owned(), doc.clone(), cx));
         } else {
@@ -119,6 +135,7 @@ impl Shell {
         self.strips.retain(|slot, _| slot.is_none() || keep.contains(slot));
         self.doc_panes.retain(|slot, _| visible.contains(slot));
         self.extension_pages.retain(|slot, _| visible.contains(slot));
+        self.ext_views.retain(|slot, _| visible.contains(slot));
         self.group_focus.retain(|slot, _| slot.is_none() || keep.contains(slot));
         for &slot in slots {
             self.strips
@@ -165,6 +182,15 @@ impl Shell {
                     window.defer(cx, move |window, cx| {
                         if !window.has_active_dialog(cx) {
                             page.update(cx, |page, cx| page.focus(window, cx));
+                        }
+                    });
+                }
+            }
+            PaneBody::Doc(doc) if matches!(doc.kind, DocKind::ExtView { .. }) => {
+                if let Some(view) = self.ext_views.get(&slot).cloned() {
+                    window.defer(cx, move |window, cx| {
+                        if !window.has_active_dialog(cx) {
+                            view.update(cx, |view, cx| view.focus(window, cx));
                         }
                     });
                 }
@@ -332,6 +358,10 @@ impl Shell {
             },
             PaneBody::Doc(doc) if doc.kind == DocKind::Extension => match self.extension_pages.get(&slot) {
                 Some(page) => page.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
+                None => div().into_any_element(),
+            },
+            PaneBody::Doc(doc) if matches!(doc.kind, DocKind::ExtView { .. }) => match self.ext_views.get(&slot) {
+                Some(view) => view.clone().cached(StyleRefinement::default().size_full()).into_any_element(),
                 None => div().into_any_element(),
             },
             PaneBody::Doc(_) => match self.doc_panes.get(&slot) {

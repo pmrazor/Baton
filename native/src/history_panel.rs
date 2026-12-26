@@ -8,19 +8,19 @@ use std::{
 use baton_bridge::{EditEntry, EditKind};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    ActiveTheme as _, Icon, Theme, VirtualListScrollHandle,
+    ActiveTheme as _, Theme, VirtualListScrollHandle,
     menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem},
     v_virtual_list,
 };
 
 use crate::{
     code::{Code, Doc, Place},
-    file_icons::{self, FileIcons},
-    file_tree::file_icon,
+    file_icons::FileIcons,
     file_tree_rows::join_native_path,
     git_model::split_path,
     history::{History, LocalDate, day_heading, format_time, local_datetime},
     shell_menu::tip,
+    side_ui::{self, empty_page},
     theme::{MONO_FONT, font_scale, text, tokens},
 };
 
@@ -246,17 +246,7 @@ impl HistoryPanel {
                         .child(div().flex_1().min_w_0().truncate().text_size(text(11.5)).text_color(t.muted).child(dir.to_owned()))
                 };
 
-                let fallback = file_icon(&entry.path);
-                let muted = t.muted;
-                let icon_el = file_icons::element(
-                    &entry.path,
-                    false,
-                    false,
-                    px(14.),
-                    1.0,
-                    move || Icon::new(fallback).flex_none().size(px(14.)).text_color(muted).into_any_element(),
-                    cx,
-                );
+                let icon_el = side_ui::file_icon(&entry.path, t, cx);
                 let top_line = div()
                     .flex()
                     .items_center()
@@ -327,18 +317,7 @@ impl Render for HistoryPanel {
             .bg(t.sidebar)
             .text_color(t.text);
         if self.rows.is_empty() {
-            return root.child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .px(px(16.))
-                    .text_center()
-                    .text_size(text(12.5))
-                    .text_color(t.muted)
-                    .child("아직 수정한 파일이 없어요"),
-            );
+            return root.child(empty_page("아직 수정한 파일이 없어요", t).flex_1().px(px(16.)).text_center());
         }
         let list = v_virtual_list(cx.entity(), "history-rows", self.sizes.clone(), |this, range, _, cx| {
             range.filter_map(|at| this.render_row(at, cx)).collect::<Vec<_>>()

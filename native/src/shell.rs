@@ -3,24 +3,29 @@
 //! [`Frame`] holds what the parts share. The parts are cached views that redraw on their own, so
 //! streamed text only redraws the conversation.
 
-use std::{cell::{Cell, RefCell}, collections::HashMap, process::exit, rc::Rc};
+use std::{cell::{Cell, RefCell}, collections::{HashMap, HashSet}, process::exit, rc::Rc};
 
 use baton_bridge::{Backend, LoginRequest, Updater};
+use baton_ext::page::Tone;
 use baton_model::{AgentInfo, AuthPrompt, DEFAULT_PROFILE, installed_agents};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Root, TitleBar, WindowExt as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonVariant, ButtonVariants as _},
     dialog::DialogId,
+    input::{Input, InputState},
     notification::Notification,
 };
 use gpui_kit_assets::IconName;
+use serde_json::Value;
 
 use crate::{
     chat_pane::ChatPane,
-    code::{Code, CodeEvent, is_within},
+    code::{Code, CodeEvent, DocKind, is_within},
     code_view::{CodeView, DocPane},
     edition,
+    ext_host::{ExtDialogKind, ExtDialogRequest, ExtHostEvent, PageKey},
+    ext_view::{self, ExtView},
     extension_page::ExtensionPage,
     extensions_panel::{self, ExtensionsView},
     file_tree::FileTree,
@@ -35,7 +40,7 @@ use crate::{
     panel_views::{HEAD_HEIGHT, PanelHead, PanelPage},
     search_panel::SearchPanel,
     shell_demo,
-    shell_frame::{DOCK_WINDOW, FocusSide, Frame, PanelTab, Problem, RunAction, SIDE_MAX, SIDE_MIN, SIDE_WIDTH, SideView},
+    shell_frame::{DOCK_WINDOW, ExtViewId, FocusSide, Frame, PanelTab, Problem, RunAction, SIDE_MAX, SIDE_MIN, SIDE_WIDTH, SideView},
     shell_menu::{self, ShellAssets},
     shell_rail::{self, Rail},
     shell_saved::{self, Writer},
@@ -138,6 +143,8 @@ struct Shell {
     doc_panes: HashMap<Option<GroupId>, Entity<DocPane>>,
     /// In the place of a [`DocPane`] where an extension's page is shown.
     extension_pages: HashMap<Option<GroupId>, Entity<ExtensionPage>>,
+    /// In the place of a [`DocPane`] where a code extension's tab view is shown.
+    ext_views: HashMap<Option<GroupId>, Entity<ExtView>>,
     /// Focus handle and `on_focus_in` subscription per group slot.
     group_focus: HashMap<Option<GroupId>, (FocusHandle, Subscription)>,
     /// What each group slot currently shows, to avoid unnecessary shell redraws.
@@ -159,6 +166,8 @@ struct Shell {
     git: Entity<GitPanel>,
     history: Entity<HistoryPanel>,
     extensions: Entity<ExtensionsView>,
+    /// Active extension view in the side bar, created lazily when shown.
+    ext_side: Option<(ExtViewId, Entity<ExtView>)>,
     side: Option<SideView>,
     /// Active splitter drag (panel, side bar, or pane divider).
     resizing: Option<ResizeDrag>,
@@ -176,7 +185,8 @@ struct Shell {
     panes: HashMap<String, Entity<ChatPane>>,
     mode: WindowMode,
     auth: Option<(AuthPrompt, DialogId)>,
-    _subscriptions: [Subscription; 11],
+    ext_dialog: Option<(u64, DialogId)>,
+    _subscriptions: [Subscription; 13],
 }
 
 impl Shell {
@@ -191,6 +201,7 @@ impl Shell {
         let code = frame.read(cx).code.clone();
         let history = frame.read(cx).history.clone();
         let extensions = frame.read(cx).extensions.clone();
+        let ext_host = frame.read(cx).ext_host.clone();
         let updates = frame.read(cx).updates.clone();
         let import_offer = frame.read(cx).import_offer.clone();
         let closing = frame.downgrade();
@@ -199,7 +210,13 @@ impl Shell {
         });
         let subscriptions = [
             cx.subscribe_in(&code, window, Self::on_code),
-            cx.subscribe_in(&frame, window, |this, _, FocusSide(view), window, cx| this.focus_side(*view, window, cx)),
+            cx.subscribe_in(&frame, window, |this, _, FocusSide(view), window, cx| this.focus_side(view, window, cx)),
+            cx.observe(&ext_host, |this, _, cx| {
+                if matches!(this.side, Some(SideView::Extension(_))) {
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&ext_host, window, Self::on_ext_host),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.frame.update(cx, Frame::disk_changed);
@@ -246,6 +263,7 @@ impl Shell {
             strips: HashMap::new(),
             doc_panes: HashMap::new(),
             extension_pages: HashMap::new(),
+            ext_views: HashMap::new(),
             group_focus: HashMap::new(),
             pane_bodies: HashMap::new(),
             collapsed: false,
@@ -263,7 +281,8 @@ impl Shell {
             git: cx.new(|cx| GitPanel::new(code.clone(), window, cx)),
             history: cx.new(|cx| HistoryPanel::new(history, code.clone(), cx)),
             extensions: cx.new(|cx| ExtensionsView::new(extensions, code, window, cx)),
-            side: frame.read(cx).side,
+            ext_side: None,
+            side: frame.read(cx).side.clone(),
             resizing: None,
             column: Rc::default(),
             row: Rc::default(),
@@ -274,6 +293,7 @@ impl Shell {
             panes: HashMap::new(),
             mode: WindowMode::Starting,
             auth: None,
+            ext_dialog: None,
             _subscriptions: subscriptions,
         };
         let estimated = this.estimate_panes_size(window, cx);
@@ -317,6 +337,130 @@ impl Shell {
         }
     }
 
+    fn on_ext_host(
+        &mut self,
+        _host: &Entity<crate::ext_host::ExtHost>,
+        event: &ExtHostEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ExtHostEvent::Toast { text, tone } => {
+                let note = match tone {
+                    Tone::Danger => Notification::error(text.clone()),
+                    Tone::Warn => Notification::warning(text.clone()),
+                    Tone::Ok => Notification::success(text.clone()),
+                    _ => Notification::info(text.clone()),
+                };
+                toast::push(window, note, cx);
+            }
+            ExtHostEvent::ShowDialog(req) => self.open_ext_dialog(req.clone(), window, cx),
+            ExtHostEvent::CloseDialog { request_id } => {
+                if let Some((id, dialog_id)) = self.ext_dialog
+                    && id == *request_id
+                {
+                    self.ext_dialog = None;
+                    window.defer(cx, move |window, cx| window.close_dialog_by_id(dialog_id, cx));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn open_ext_dialog(&mut self, req: ExtDialogRequest, window: &mut Window, cx: &mut Context<Self>) {
+        let request_id = req.request_id;
+        let ext_host = self.frame.read(cx).ext_host.clone();
+        let shell = cx.weak_entity();
+        window.defer(cx, move |window, cx| {
+            let dialog_id = match req.kind {
+                ExtDialogKind::Confirm { title, text, ok, danger } => {
+                    let full_title = format!("{} · {title}", req.ext_name);
+                    let ok_label = ok.unwrap_or_else(|| "확인".into());
+                    let host_ok = ext_host.clone();
+                    let host_close = ext_host.clone();
+                    let shell_close = shell.clone();
+                    window.open_alert_dialog(cx, move |dialog, _, _| {
+                        let (host_ok, host_close, shell_close) = (host_ok.clone(), host_close.clone(), shell_close.clone());
+                        let dialog = dialog
+                            .centered()
+                            .title(full_title.clone())
+                            .confirm()
+                            .ok_text(ok_label.clone())
+                            .cancel_text("취소")
+                            .when(danger, |d| d.ok_variant(ButtonVariant::Danger))
+                            .on_ok(move |_, _, cx| {
+                                host_ok.update(cx, |host, cx| host.answer_dialog(request_id, Ok(Value::Bool(true)), cx));
+                                true
+                            })
+                            .on_close(move |_, _, cx| {
+                                let _ = shell_close.update(cx, |shell, _| {
+                                    if shell.ext_dialog.is_some_and(|(id, _)| id == request_id) {
+                                        shell.ext_dialog = None;
+                                    }
+                                });
+                                host_close.update(cx, |host, cx| host.answer_dialog(request_id, Ok(Value::Bool(false)), cx));
+                            });
+                        match &text {
+                            Some(desc) if !desc.is_empty() => dialog.description(desc.clone()),
+                            _ => dialog,
+                        }
+                    })
+                }
+                ExtDialogKind::Input { title, value, placeholder } => {
+                    let full_title = format!("{} · {title}", req.ext_name);
+                    let input = cx.new(|cx| {
+                        let mut state = InputState::new(window, cx);
+                        if let Some(placeholder) = placeholder {
+                            state = state.placeholder(placeholder);
+                        }
+                        if let Some(value) = value {
+                            state = state.default_value(value);
+                        }
+                        state
+                    });
+                    let focused = input.clone();
+                    window.defer(cx, move |window, cx| {
+                        focused.update(cx, |state, cx| {
+                            state.focus(window, cx);
+                            state.select_all(window, cx);
+                        });
+                    });
+                    let host_ok = ext_host.clone();
+                    let host_close = ext_host.clone();
+                    let shell_close = shell.clone();
+                    let input_ok = input.clone();
+                    window.open_alert_dialog(cx, move |dialog, _, _| {
+                        let (input, input_ok) = (input.clone(), input_ok.clone());
+                        let (host_ok, host_close, shell_close) = (host_ok.clone(), host_close.clone(), shell_close.clone());
+                        dialog
+                            .centered()
+                            .title(full_title.clone())
+                            .description(div().pt(px(4.)).child(Input::new(&input).focus_bordered(false)))
+                            .confirm()
+                            .ok_text("확인")
+                            .cancel_text("취소")
+                            .on_ok(move |_, _, cx| {
+                                let entered = input_ok.read(cx).value().to_string();
+                                host_ok.update(cx, |host, cx| {
+                                    host.answer_dialog(request_id, Ok(Value::String(entered)), cx);
+                                });
+                                true
+                            })
+                            .on_close(move |_, _, cx| {
+                                let _ = shell_close.update(cx, |shell, _| {
+                                    if shell.ext_dialog.is_some_and(|(id, _)| id == request_id) {
+                                        shell.ext_dialog = None;
+                                    }
+                                });
+                                host_close.update(cx, |host, cx| host.answer_dialog(request_id, Ok(Value::Null), cx));
+                            })
+                    })
+                }
+            };
+            let _ = shell.update(cx, |shell, _| shell.ext_dialog = Some((request_id, dialog_id)));
+        });
+    }
+
     pub(super) fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focused_before: Option<(Option<GroupId>, PaneBody)> = self
             .pane_bodies
@@ -356,7 +500,7 @@ impl Shell {
                 frame.store.clone(),
                 frame.panel_open,
                 frame.panel_tab,
-                frame.side,
+                frame.side.clone(),
                 state.workspace.clone(),
                 frame.visible_chats(),
                 frame.visible_docs(),
@@ -388,9 +532,37 @@ impl Shell {
             (false, None, Vec::new(), HashMap::new())
         };
 
-        // Keep Store and CodeView informed about every visible conversation and document.
+        // Keep Store, CodeView, and ExtHost informed about every visible conversation, document, and extension view.
+        let mut visible_ext_pages = HashSet::new();
+        if mode == WindowMode::Panes {
+            if let Some(SideView::Extension(id)) = &side {
+                visible_ext_pages.insert(PageKey::side(&*id.ext, &*id.view));
+            }
+            for (_, doc) in &visible_docs {
+                if let DocKind::ExtView { ext, view, key } = &doc.kind {
+                    visible_ext_pages.insert(PageKey::tab(ext, view, key));
+                }
+            }
+        }
         store.update(cx, |store, cx| store.set_visible(visible_chats, cx));
         self.code.update(cx, |code, cx| code.set_visible(visible_docs, window, cx));
+        let ext_host = self.frame.read(cx).ext_host.clone();
+        ext_host.update(cx, |host, cx| host.set_visible(visible_ext_pages, cx));
+
+        // Keep side extension view entity up to date when an extension side view is shown.
+        if let Some(SideView::Extension(id)) = &side {
+            match &mut self.ext_side {
+                Some((cur, view)) if cur == id => {
+                    view.update(cx, |view, cx| view.set_target(id.ext.to_string(), id.view.to_string(), String::new(), cx));
+                }
+                _ => {
+                    let frame = self.frame.clone();
+                    let (ext, view_id) = (id.ext.to_string(), id.view.to_string());
+                    let view = cx.new(|cx| ExtView::new(frame, ext, view_id, String::new(), false, cx));
+                    self.ext_side = Some((id.clone(), view));
+                }
+            }
+        }
 
         let slots: Vec<Option<GroupId>> = next_bodies.keys().copied().collect();
         self.sync_group_entities(&slots, &next_groups, window, cx);
@@ -435,10 +607,10 @@ impl Shell {
             cx.notify();
         }
         if side != self.side {
-            self.side = side;
+            self.side = side.clone();
             self.resizing = None;
             if !mode_changed && !want_focus {
-                match side {
+                match &side {
                     Some(view) => self.focus_side(view, window, cx),
                     None => self.focus_active_group(window, cx),
                 }
@@ -477,16 +649,23 @@ impl Shell {
         clamp_side(wanted, self.row.get().size.width)
     }
 
-    fn focus_side(&self, view: SideView, window: &mut Window, cx: &mut Context<Self>) {
+    fn focus_side(&self, view: &SideView, window: &mut Window, cx: &mut Context<Self>) {
         let (files, search, git, history) =
             (self.files.clone(), self.search.clone(), self.git.clone(), self.history.clone());
         let extensions = self.extensions.clone();
+        let ext_side = self.ext_side.as_ref().map(|(_, v)| v.clone());
+        let view = view.clone();
         window.defer(cx, move |window, cx| match view {
             SideView::Files => files.update(cx, |files, cx| files.focus(window, cx)),
             SideView::Search => search.update(cx, |search, cx| search.focus(window, cx)),
             SideView::Git => git.update(cx, |git, cx| git.focus(window, cx)),
             SideView::History => history.update(cx, |history, cx| history.focus(window, cx)),
             SideView::Extensions => extensions.update(cx, |extensions, cx| extensions.focus(window, cx)),
+            SideView::Extension(_) => {
+                if let Some(view) = ext_side {
+                    view.update(cx, |view, cx| view.focus(window, cx));
+                }
+            }
         });
     }
 
@@ -649,7 +828,7 @@ impl Shell {
     }
 
     /// The side bar's card with the splitter over the gap right of it.
-    fn side_card(&self, view: SideView, card: Div, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn side_card(&self, view: &SideView, card: Div, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let splitter = div()
             .id("side-splitter")
             .debug_selector(|| "side-splitter".into())
@@ -661,14 +840,39 @@ impl Shell {
             .occlude()
             .cursor_col_resize()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, event, _, cx| this.grab_splitter(Splitter::Side, event, cx)));
-        let shown: AnyView = match view {
-            SideView::Files => self.files.clone().into(),
-            SideView::Search => self.search.clone().into(),
-            SideView::Git => self.git.clone().into(),
-            SideView::History => self.history.clone().into(),
-            SideView::Extensions => self.extensions.clone().into(),
+        let shown: Option<AnyView> = match view {
+            SideView::Files => Some(self.files.clone().into()),
+            SideView::Search => Some(self.search.clone().into()),
+            SideView::Git => Some(self.git.clone().into()),
+            SideView::History => Some(self.history.clone().into()),
+            SideView::Extensions => Some(self.extensions.clone().into()),
+            SideView::Extension(id) => self
+                .ext_side
+                .as_ref()
+                .filter(|(cur, _)| cur == id)
+                .map(|(_, v)| v.clone().into()),
         };
         let t = tokens(cx);
+        let title: SharedString = match view {
+            SideView::Files => "익스플로러".into(),
+            SideView::Search => "찾기".into(),
+            SideView::Git => "깃".into(),
+            SideView::History => "히스토리".into(),
+            SideView::Extensions => "확장".into(),
+            SideView::Extension(id) => self
+                .frame
+                .read(cx)
+                .ext_host
+                .read(cx)
+                .view_spec(&id.ext, &id.view)
+                .map_or_else(|| id.view.to_string(), |s| s.title.clone())
+                .into(),
+        };
+        let head_right = match view {
+            SideView::Extensions => Some(extensions_panel::head_buttons(&self.frame, cx)),
+            SideView::Extension(id) => Some(ext_view::head_buttons(&self.frame, &id.ext, &id.view, cx)),
+            _ => None,
+        };
         // Lines up with the tabs beside it, like `.pro-pane-head`.
         let head = div()
             .flex()
@@ -683,15 +887,12 @@ impl Shell {
             .text_size(text(12.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.text_2)
-            .child(div().flex_1().min_w_0().truncate().child(match view {
-                SideView::Files => "익스플로러",
-                SideView::Search => "찾기",
-                SideView::Git => "깃",
-                SideView::History => "히스토리",
-                SideView::Extensions => "확장",
-            }))
-            .when(view == SideView::Extensions, |head| head.child(extensions_panel::head_buttons(&self.frame, cx)));
-        let view = div().flex_1().min_h_0().child(shown.cached(StyleRefinement::default().size_full()));
+            .child(div().flex_1().min_w_0().truncate().child(title))
+            .children(head_right);
+        let view = div()
+            .flex_1()
+            .min_h_0()
+            .children(shown.map(|shown| shown.cached(StyleRefinement::default().size_full())));
         // Flexbox keeps the wanted width within what the content leaves.
         div()
             .debug_selector(|| "side-bar".into())
@@ -941,7 +1142,7 @@ impl Render for Shell {
         let panel = !blocked && self.panel_open;
         // The extensions need no folder.
         let folderless = self.mode != WindowMode::Starting;
-        let side = self.side.filter(|view| !blocked || (folderless && *view == SideView::Extensions));
+        let side = self.side.clone().filter(|view| !blocked || (folderless && *view == SideView::Extensions));
         let pane_drag_axis = match &self.resizing {
             Some(ResizeDrag::Pane { axis, .. }) => Some(*axis),
             _ => None,
@@ -976,7 +1177,7 @@ impl Render for Shell {
                             .min_w_0()
                             .relative()
                             .gap(GAP)
-                            .children(side.map(|view| self.side_card(view, card(), cx)))
+                            .children(side.as_ref().map(|view| self.side_card(view, card(), cx)))
                             .child(
                                 div()
                                     .debug_selector(|| "content".into())
@@ -1050,6 +1251,7 @@ pub fn run() {
         let work = backend.as_ref().map(|(backend, _)| backend.work()).unwrap_or_default();
         let admin = backend.as_ref().map(|(backend, _)| backend.admin());
         let servers = backend.as_ref().map(|(backend, _)| backend.lsp());
+        let ext = backend.as_ref().map(|(backend, _)| backend.extensions());
         if let Some(path) = prefs {
             Prefs::load(path, cx);
         }
@@ -1064,6 +1266,10 @@ pub fn run() {
         // Before the views are made, which look for it, and before the extensions are read.
         if let Some(servers) = servers {
             crate::lsp::start(servers, work.clone(), &frame, cx);
+        }
+        if let Some((ext_api, ext_rx)) = ext {
+            let ext_host = frame.read(cx).ext_host.clone();
+            ext_host.update(cx, |host, cx| host.connect(Rc::new(ext_api), work.clone(), ext_rx, cx));
         }
         if let Some(admin) = admin.clone() {
             // In the background; until it is done, the colours come from the cache.
@@ -1321,7 +1527,7 @@ mod tests {
         assert_ne!(cx.update(|window, cx| window.focused(cx)), Some(search.clone()));
         cx.simulate_keystrokes(&keys);
         cx.run_until_parked();
-        assert_eq!(app.shell.read_with(cx, |shell, _| shell.side), Some(SideView::Search));
+        assert_eq!(app.shell.read_with(cx, |shell, _| shell.side.clone()), Some(SideView::Search));
         assert_eq!(cx.update(|window, cx| window.focused(cx)), Some(search));
     }
 
@@ -1358,7 +1564,7 @@ mod tests {
         let folder = TempFolder::new("shell-side", &[("a.rs", "")]);
         let (app, cx) = open(sample_in(&folder), cx);
         cx.simulate_resize(size(px(1000.), px(700.)));
-        let side = |cx: &mut VisualTestContext| app.frame.read_with(cx, |frame, _| frame.side);
+        let side = |cx: &mut VisualTestContext| app.frame.read_with(cx, |frame, _| frame.side.clone());
         assert!(cx.debug_bounds("side-bar").is_none());
         app.click("side-search", MouseButton::Left, cx);
         assert_eq!(side(cx), Some(SideView::Search));
@@ -2474,8 +2680,8 @@ mod tests {
     #[gpui::test]
     fn dragging_side_views_reorders_and_keeps_clicks_working(cx: &mut TestAppContext) {
         let (app, cx) = open(sample(), cx);
-        let order = |cx: &mut VisualTestContext| app.frame.read_with(cx, |frame, _| frame.side_order);
-        let side = |cx: &mut VisualTestContext| app.frame.read_with(cx, |frame, _| frame.side);
+        let order = |cx: &mut VisualTestContext| app.frame.read_with(cx, |frame, _| frame.side_order.clone());
+        let side = |cx: &mut VisualTestContext| app.frame.read_with(cx, |frame, _| frame.side.clone());
         let drawn_order = |cx: &mut VisualTestContext| {
             let mut pairs: Vec<_> = [
                 (SideView::Files, "side-files"),
@@ -2488,7 +2694,7 @@ mod tests {
             .map(|(view, sel)| (cx.debug_bounds(sel).unwrap_or_else(|| panic!("{sel} is not drawn")).origin.y, view))
             .collect();
             pairs.sort_by(|a, b| f32::from(a.0).total_cmp(&f32::from(b.0)));
-            [pairs[0].1, pairs[1].1, pairs[2].1, pairs[3].1, pairs[4].1]
+            pairs.into_iter().map(|(_, view)| view).collect::<Vec<_>>()
         };
         let drag = |from_sel: &'static str, to_sel: &'static str, cx: &mut VisualTestContext| {
             let from = cx.debug_bounds(from_sel).unwrap_or_else(|| panic!("{from_sel} is not drawn")).center();
@@ -2499,13 +2705,13 @@ mod tests {
             cx.run_until_parked();
         };
 
-        assert_eq!(order(cx), SideView::ALL);
-        assert_eq!(drawn_order(cx), SideView::ALL);
+        assert_eq!(order(cx), SideView::ALL.to_vec());
+        assert_eq!(drawn_order(cx), SideView::ALL.to_vec());
         assert_eq!(side(cx), None);
 
         // Dragging down moves the icon to the target's place and does not open the view.
         drag("side-files", "side-git", cx);
-        let after_down = [SideView::Search, SideView::Git, SideView::Files, SideView::History, SideView::Extensions];
+        let after_down = vec![SideView::Search, SideView::Git, SideView::Files, SideView::History, SideView::Extensions];
         assert_eq!(order(cx), after_down);
         assert_eq!(drawn_order(cx), after_down);
         assert_eq!(side(cx), None);
@@ -2516,7 +2722,7 @@ mod tests {
 
         // Dragging up moves the icon above the target and does not open the view.
         drag("side-history", "side-search", cx);
-        let after_up = [SideView::History, SideView::Search, SideView::Git, SideView::Files, SideView::Extensions];
+        let after_up = vec![SideView::History, SideView::Search, SideView::Git, SideView::Files, SideView::Extensions];
         assert_eq!(order(cx), after_up);
         assert_eq!(drawn_order(cx), after_up);
         assert_eq!(side(cx), None);

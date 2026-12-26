@@ -22,6 +22,8 @@ use serde_json::Value;
 use tokio::sync::RwLock;
 
 pub mod admin;
+mod ext;
+mod ext_storage;
 pub mod lsp;
 mod team;
 mod terminals;
@@ -31,6 +33,7 @@ mod work;
 
 pub use admin::Admin;
 pub use admin::agents::{AdapterCheck, AgentCliInfo, MigrateCandidate, MigrateOrphan, MigrateScan, MigrateSummary};
+pub use ext::{ExtBackend, ExtEvent, ExtReceiver};
 pub use lsp::{LspBackend, LspEvent, LspReceiver};
 pub use terminals::{LoginRequest, RunRequest, TermEvent, TermKind, TerminalBackend};
 pub use updater::{Channel, Download, Downloading, InstallKind, Release, Updater};
@@ -136,6 +139,8 @@ pub struct Backend {
     terminal_events: async_channel::Receiver<TermEvent>,
     lsp: LspBackend,
     lsp_events: LspReceiver,
+    ext: ExtBackend,
+    ext_events: ExtReceiver,
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     /// Read-held by every transcript save and deletion, so `flush_sessions` can wait for them.
     disk: Arc<RwLock<()>>,
@@ -184,6 +189,7 @@ impl Backend {
             }
         };
         let (lsp, lsp_events) = LspBackend::start(core.clone(), &handle);
+        let (ext, ext_events) = ExtBackend::start_manager(core.clone(), &handle);
         Ok((
             Backend {
                 core,
@@ -192,6 +198,8 @@ impl Backend {
                 terminal_events,
                 lsp,
                 lsp_events,
+                ext,
+                ext_events,
                 runtime: Mutex::new(Some(runtime)),
                 disk: Arc::default(),
             },
@@ -218,6 +226,11 @@ impl Backend {
     /// Language Server Protocol client and its separate event stream.
     pub fn lsp(&self) -> (LspBackend, LspReceiver) {
         (self.lsp.clone(), self.lsp_events.clone())
+    }
+
+    /// Extensions with code and what they ask for.
+    pub fn extensions(&self) -> (ExtBackend, ExtReceiver) {
+        (self.ext.clone(), self.ext_events.clone())
     }
 
     /// Files, search and Git.
@@ -515,12 +528,14 @@ impl Backend {
         let event_tx = self.event_tx.clone();
         let terminal_events = self.terminal_events.clone();
         let lsp = self.lsp.clone();
+        let ext = self.ext.clone();
         let finish = move || {
             rt.block_on(async {
                 let hub = core.state::<Hub>();
                 let _ = tokio::join!(
                     tokio::time::timeout(STOP_AGENTS_TIMEOUT, hub.stop_all()),
                     lsp.shutdown(),
+                    ext.shutdown(),
                 );
             });
             rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);

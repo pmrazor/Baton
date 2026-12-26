@@ -2,14 +2,20 @@
 //! does the same as the extensions view, through [`ExtensionsStore`].
 
 use baton_core::lang_servers::{ServerSource, ServerStatus};
+use baton_ext::{
+    manifest::{Contributions, Place},
+    protocol::Level,
+};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Disableable as _, Sizable as _,
+    Disableable as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
 };
 use serde_json::Value;
 
 use crate::{
+    ext_host::ExtState,
+    ext_view::icon_by_name,
     extensions_panel::{install_button, problem, progress, tile},
     extensions_store::{Extension, ExtensionsStore, FILE_ICONS, THEMES, server_specs, size_text, source_text},
     file_icons::{self, FileIconManifest, FileIcons},
@@ -56,14 +62,16 @@ pub struct ExtensionPage {
     focus: FocusHandle,
     scroll: ScrollHandle,
     asked: bool,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 impl ExtensionPage {
     pub fn new(frame: Entity<Frame>, id: String, cx: &mut Context<Self>) -> Self {
         let store = frame.read(cx).extensions.clone();
+        let ext_host = frame.read(cx).ext_host.clone();
         let subscriptions = [
             cx.observe(&store, |_, _, cx| cx.notify()),
+            cx.observe(&ext_host, |_, _, cx| cx.notify()),
             cx.observe_global::<FileIcons>(|_, cx| cx.notify()),
         ];
         Self { frame, store, id, focus: cx.focus_handle(), scroll: ScrollHandle::new(), asked: false, _subscriptions: subscriptions }
@@ -262,6 +270,180 @@ impl ExtensionPage {
         Some(section("파일 아이콘", cx).children(rows))
     }
 
+    /// Code extension status, contributed views/commands, and manifest errors.
+    fn code_section(&self, one: &Extension, cx: &App) -> Option<Div> {
+        let ext_host = self.frame.read(cx).ext_host.clone();
+        let host = ext_host.read(cx);
+        let manifest_error = host.manifest_error(&one.id).map(str::to_owned);
+        if !one.code && manifest_error.is_none() {
+            return None;
+        }
+        let t = tokens(cx);
+        let mut out = section("확장 기능", cx);
+
+        if let Some(err) = manifest_error {
+            return Some(
+                out.child(
+                    div()
+                        .debug_selector(|| "page-manifest-error".into())
+                        .text_size(text(12.5))
+                        .text_color(t.danger)
+                        .child(err),
+                ),
+            );
+        }
+
+        if !one.installed() {
+            return Some(out.child(note("설치하면 이 확장이 추가하는 화면과 명령을 볼 수 있어요.", cx)));
+        }
+
+        let enabled = one.enabled == Some(true);
+        let state = host.state(&one.id);
+        let blocked = host.auto_start_blocked(&one.id);
+        let (state_label, state_color, state_error) = if !enabled {
+            ("사용 안 함", t.muted, None)
+        } else {
+            match &state {
+                ExtState::Running => ("실행 중", t.ok, None),
+                ExtState::Starting => ("시작 중…", t.muted, None),
+                ExtState::Idle => ("멈춤", t.muted, None),
+                ExtState::Failed(err) => ("멈춤", t.danger, Some(err.clone())),
+            }
+        };
+        let restart_btn = enabled.then(|| {
+            let ext_host = ext_host.clone();
+            let id = one.id.clone();
+            Button::new("page-ext-restart")
+                .debug_selector(|| "page-ext-restart".into())
+                .xsmall()
+                .label("다시 시작")
+                .on_click(move |_, _, cx| ext_host.update(cx, |host, cx| host.restart(&id, cx)))
+        });
+        let status_card = div()
+            .debug_selector(|| "page-ext-state".into())
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .p(px(10.))
+            .border_1()
+            .border_color(t.border)
+            .rounded(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(div().text_size(text(12.5)).font_weight(FontWeight::MEDIUM).text_color(state_color).child(state_label))
+                    .children(restart_btn),
+            )
+            .children(state_error.map(|err| div().text_size(text(12.)).text_color(t.danger).child(err)))
+            .when(blocked, |card| {
+                card.child(div().text_size(text(11.5)).text_color(t.muted).child("반복해서 중지되어 자동 시작을 멈췄어요."))
+            });
+        out = out.child(status_card);
+
+        let contrib = host.contributions(&one.id).cloned().or_else(|| {
+            let installed = themes::installed(cx).iter().find(|item| item.manifest.id == one.id)?;
+            Contributions::read(&installed.manifest.contributes).ok().flatten()
+        });
+        if let Some(contrib) = contrib {
+            if !contrib.views.is_empty() {
+                let rows = contrib.views.iter().map(|view| {
+                    let place = match view.place {
+                        Place::Side => "사이드바",
+                        Place::Tab => "탭",
+                    };
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .py(px(3.))
+                        .text_size(text(12.5))
+                        .child(Icon::new(icon_by_name(view.icon.as_deref())).size(px(14.)).text_color(t.muted))
+                        .child(div().flex_1().min_w_0().truncate().child(view.title.clone()))
+                        .child(div().flex_none().text_size(text(11.5)).text_color(t.muted).child(place))
+                });
+                out = out.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(div().text_size(text(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text_2).child("화면"))
+                        .children(rows),
+                );
+            }
+            if !contrib.commands.is_empty() {
+                let rows = contrib.commands.iter().map(|cmd| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .py(px(3.))
+                        .text_size(text(12.5))
+                        .child(div().min_w_0().truncate().child(cmd.title.clone()))
+                        .child(div().flex_none().font_family(MONO_FONT).text_size(text(11.5)).text_color(t.muted).child(cmd.id.clone()))
+                });
+                out = out.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(div().text_size(text(12.)).font_weight(FontWeight::MEDIUM).text_color(t.text_2).child("명령"))
+                        .children(rows),
+                );
+            }
+        }
+        Some(out)
+    }
+
+    /// Recent logs emitted by a code extension (last 200 entries).
+    fn logs_section(&self, one: &Extension, cx: &App) -> Option<Div> {
+        let logs = self.frame.read(cx).ext_host.read(cx).logs(&one.id);
+        if logs.is_empty() && !(one.code && one.installed()) {
+            return None;
+        }
+        let t = tokens(cx);
+        let content: AnyElement = if logs.is_empty() {
+            note("아직 기록이 없어요.", cx).into_any_element()
+        } else {
+            let lines = logs.into_iter().map(|entry| {
+                let (tag, color) = match entry.level {
+                    Level::Info => ("INFO", t.text_2),
+                    Level::Warn => ("WARN", t.warn),
+                    Level::Error => ("ERR ", t.danger),
+                };
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(8.))
+                    .text_color(color)
+                    .child(div().flex_none().child(tag))
+                    .child(div().flex_1().min_w_0().child(entry.text))
+            });
+            div()
+                .id("page-ext-logs")
+                .debug_selector(|| "page-ext-logs".into())
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .max_h(px(240.))
+                .overflow_y_scroll()
+                .p(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(t.border)
+                .bg(t.code_bg)
+                .font_family(MONO_FONT)
+                .text_size(text(11.5))
+                .line_height(text(16.))
+                .children(lines)
+                .into_any_element()
+        };
+        Some(section("기록", cx).child(content))
+    }
+
     fn details(&self, one: &Extension, cx: &App) -> Div {
         let t = tokens(cx);
         let row = |name: &'static str, value: AnyElement| {
@@ -381,6 +563,7 @@ impl Render for ExtensionPage {
                     .child(self.actions(&one, cx)),
             );
         let selector = format!("page-{}", one.id);
+        let version_notice = (!one.installed() || one.update.is_some()).then(|| one.baton_notice()).flatten();
         let body = div()
             .debug_selector(move || selector.clone())
             .flex()
@@ -390,11 +573,20 @@ impl Render for ExtensionPage {
             .max_w(px(760.))
             .p(px(20.))
             .child(head)
+            .children(version_notice.map(|notice| {
+                div()
+                    .debug_selector(|| "page-version-notice".into())
+                    .text_size(text(12.5))
+                    .text_color(t.warn)
+                    .child(notice)
+            }))
             .children(problem(&self.store, "page-", &one.id, cx))
             .children(one.description.clone().map(|words| div().text_size(text(13.5)).child(words)))
+            .children(self.code_section(&one, cx))
             .children(self.themes(&one, cx))
             .children(self.file_icons(&one, cx))
             .children(self.servers(&one, cx))
+            .children(self.logs_section(&one, cx))
             .child(self.details(&one, cx));
         page.child(body)
     }

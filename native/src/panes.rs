@@ -12,7 +12,7 @@ use std::{
 
 use serde_json::{Map, Value, json};
 
-use crate::code::{Doc, is_within};
+use crate::code::{Doc, DocKind, is_within};
 
 const DEFAULT_CHAT_SHARE: f32 = 0.4;
 const MIN_SHARE: f32 = 0.01;
@@ -79,6 +79,9 @@ impl Item {
         match self {
             Self::Chat(key) if !key.is_empty() => Some(json!({ "chat": key })),
             Self::Doc(doc) if doc.is_file() && !doc.path.is_empty() => Some(json!({ "file": doc.path })),
+            Self::Doc(Doc { kind: DocKind::ExtView { ext, view, key }, .. }) => {
+                Some(json!({ "extView": { "ext": ext, "view": view, "key": key } }))
+            }
             _ => None,
         }
     }
@@ -90,6 +93,14 @@ impl Item {
         }
         if let Some(path) = obj.get("file").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             return Some(Self::Doc(Doc::file(path)));
+        }
+        if let Some(ext_view) = obj.get("extView").and_then(Value::as_object) {
+            let ext = ext_view.get("ext").and_then(Value::as_str)?;
+            let view = ext_view.get("view").and_then(Value::as_str)?;
+            let key = ext_view.get("key").and_then(Value::as_str).unwrap_or("");
+            if crate::ext_host::valid_ext_id(ext) && crate::ext_host::valid_view_id(view) && !key.contains('\0') {
+                return Some(Self::Doc(Doc::ext_view(ext, view, key)));
+            }
         }
         None
     }

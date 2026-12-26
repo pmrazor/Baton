@@ -551,7 +551,7 @@ fn the_settings_tab_keeps_the_address_and_leads_to_the_view(cx: &mut TestAppCont
     assert!(app.shown("load-error"));
     app.click("extensions-open");
     assert!(!app.dialog());
-    assert_eq!(app.frame.read_with(app.cx, |frame, _| frame.side), Some(SideView::Extensions));
+    assert_eq!(app.frame.read_with(app.cx, |frame, _| frame.side.clone()), Some(SideView::Extensions));
     assert!(app.shown("installed-theme-nord"));
 }
 

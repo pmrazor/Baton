@@ -1,9 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   keywordsFor,
+  kindsFor,
+  validateCodeSpec,
+  validateCommands,
   validateFileIconsData,
   validateFileIconSvg,
   validateLanguageServer,
+  validateViews,
 } from "./build-extension-index.mjs";
 
 const GOOD_HASH = "a".repeat(64);
@@ -286,5 +290,57 @@ describe("build-extension-index fileIcons", () => {
   it("adds icons and 아이콘 keywords for fileIcons", () => {
     const kw = keywordsFor(undefined, undefined, undefined, [{ id: "material", name: "Material Icons", path: "icons.json" }]);
     expect(kw).toEqual(["icons", "아이콘", "material", "Material Icons"]);
+  });
+});
+
+describe("build-extension-index code extensions", () => {
+  it("accepts valid code, views, and commands and lists their kinds", () => {
+    expect(() => validateCodeSpec("todo-ext", { api: 1, main: "dist/main.js" })).not.toThrow();
+    expect(() =>
+      validateViews("todo-ext", [
+        { id: "todos", title: "TODO", icon: "list-checks" },
+        { id: "detail.1", title: "상세", place: "tab" },
+      ]),
+    ).not.toThrow();
+    expect(() =>
+      validateCommands("todo-ext", [
+        { id: "todos.refresh", title: "새로고침" },
+        { id: "todos_clear", title: "비우기" },
+      ]),
+    ).not.toThrow();
+
+    expect(
+      kindsFor({
+        code: { api: 1, main: "main.js" },
+        views: [{ id: "todos", title: "TODO" }],
+        commands: [{ id: "todos.refresh", title: "새로고침" }],
+      }),
+    ).toEqual(["code", "commands", "views"]);
+    expect(kindsFor({ code: { api: 1, main: "main.js" }, views: [] })).toEqual(["code"]);
+  });
+
+  it("rejects unsupported api, bad main paths, invalid or duplicate ids, bad places, and excess counts", () => {
+    for (const bad of [{ api: 0, main: "main.js" }, { api: 2, main: "main.js" }, { api: 1, main: "../escape.js" }, { api: 1, main: "/abs.js" }, { api: 1 }]) {
+      expect(() => validateCodeSpec("todo-ext", bad)).toThrow();
+    }
+    for (const badId of ["", "a/b", "한글", "a b", "a".repeat(65)]) {
+      expect(() => validateViews("todo-ext", [{ id: badId, title: "x" }])).toThrow();
+      expect(() => validateCommands("todo-ext", [{ id: badId, title: "x" }])).toThrow();
+    }
+    expect(() => validateViews("todo-ext", [{ id: "a", title: "1" }, { id: "a", title: "2" }])).toThrow();
+    expect(() => validateCommands("todo-ext", [{ id: "a", title: "1" }, { id: "a", title: "2" }])).toThrow();
+    expect(() => validateViews("todo-ext", [{ id: "a", title: "1", place: "panel" }])).toThrow();
+    expect(() =>
+      validateViews(
+        "todo-ext",
+        Array.from({ length: 17 }, (_, i) => ({ id: `v${i}`, title: `V${i}` })),
+      ),
+    ).toThrow();
+    expect(() =>
+      validateCommands(
+        "todo-ext",
+        Array.from({ length: 101 }, (_, i) => ({ id: `c${i}`, title: `C${i}` })),
+      ),
+    ).toThrow();
   });
 });

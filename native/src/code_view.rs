@@ -716,7 +716,7 @@ impl CodeView {
                 } else if stale {
                     self.buffers[at].blame = None;
                 }
-            } else if !doc.is_file() && doc.kind != DocKind::Extension {
+            } else if !doc.is_file() && !doc.is_virtual() {
                 let at = self.diff_at(&folder, &doc).unwrap_or_else(|| {
                     self.diffs.push(DiffTab { folder, doc, body: DiffBody::Loading, stale: true, task: Task::ready(()) });
                     self.diffs.len() - 1
@@ -2018,7 +2018,7 @@ impl CodeView {
     ) -> Div {
         let (dir, name) = doc.path.rsplit_once('/').map_or(("", &*doc.path), |(dir, name)| (dir, name));
         let note = match &doc.kind {
-            DocKind::File | DocKind::Extension => None,
+            DocKind::File | DocKind::Extension | DocKind::ExtView { .. } => None,
             DocKind::Diff { staged: true } => Some("스테이지한 변경".to_owned()),
             DocKind::Diff { staged: false } => Some("변경".to_owned()),
             DocKind::Commit { hash, .. } => Some(hash.chars().take(7).collect()),

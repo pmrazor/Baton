@@ -13,10 +13,9 @@ use crate::{
     file_icons::{self, FileIcons},
     fuzzy,
     lsp::{Lsp, LspUpdate, counts, severity},
+    side_ui::{ROW_HEIGHT, empty_page},
     theme::{Tokens, text, tokens},
 };
-
-const ROW_HEIGHT: Pixels = px(24.);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Row {
@@ -182,7 +181,6 @@ impl Render for ProblemsView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.refresh(cx);
         let t = tokens(cx);
-        let page = div().size_full().text_size(text(12.5)).text_color(t.text);
         if self.rows.is_empty() {
             let has_servers = Lsp::global(cx).is_some_and(|lsp| lsp.read(cx).has_servers());
             let note = if has_servers {
@@ -190,15 +188,9 @@ impl Render for ProblemsView {
             } else {
                 "언어 서버가 없어요. 확장 탭에서 설치하면 여기에서 문제를 볼 수 있어요."
             };
-            return page
-                .debug_selector(|| "no-problems".into())
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(24.))
-                .text_color(t.muted)
-                .child(note);
+            return empty_page(note, t).size_full().p(px(24.)).debug_selector(|| "no-problems".into());
         }
+        let page = div().size_full().text_size(text(12.5)).text_color(t.text);
         let list = uniform_list(
             "problems",
             self.rows.len(),

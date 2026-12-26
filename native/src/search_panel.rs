@@ -26,10 +26,10 @@ use crate::{
     code::{Code, CodeEvent, Doc, Place},
     code_diff::line_counts,
     composer::attach_to_chat,
-    file_icons::{self, FileIcons},
-    file_tree::{file_icon, menu_item},
+    file_icons::FileIcons,
     file_tree_rows::join_native_path,
-    shell_menu::{Trigger, tip},
+    shell_menu::Trigger,
+    side_ui::{self, ROW_HEIGHT, SUB_ROW_HEIGHT, chevron_slot, file_label, menu_item, note, row_actions, row_button},
     theme::{Tokens, text, tokens},
     toast,
 };
@@ -37,8 +37,8 @@ use crate::{
 const DEBOUNCE: Duration = Duration::from_millis(300);
 /// Typing searches by itself once the query is this long (in UTF-16 units, as in `searchHelpers.ts`).
 const AUTO_SEARCH_MIN_CHARS: usize = 2;
-const FILE_ROW: Pixels = px(24.);
-const LINE_ROW: Pixels = px(22.);
+const FILE_ROW: Pixels = ROW_HEIGHT;
+const LINE_ROW: Pixels = SUB_ROW_HEIGHT;
 /// A first match further into the line than this has the head of the line cut off.
 const HEAD_LIMIT: usize = 24;
 const HEAD_KEPT: usize = 12;
@@ -1133,6 +1133,7 @@ impl SearchPanel {
                         enabled,
                         t,
                     )
+                    .when(!enabled, |b| b.opacity(0.45))
                     .when(enabled, |b| {
                         b.on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -1140,6 +1141,7 @@ impl SearchPanel {
                         }))
                     });
                     row_actions(format!("search-file-actions-{at}"), hover_group, 5., vec![btn.into_any_element()])
+                        .into_any_element()
                 });
                 let row = file_row(base, &t, &file.path, count, data.collapsed.contains(&file.path), action, cx);
                 let (path, folder, code) = (file.path.clone(), self.folder.clone()?, self.code.clone());
@@ -1182,6 +1184,7 @@ impl SearchPanel {
                         enabled,
                         t,
                     )
+                    .when(!enabled, |b| b.opacity(0.45))
                     .when(enabled, |b| {
                         b.on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -1189,6 +1192,7 @@ impl SearchPanel {
                         }))
                     });
                     row_actions(format!("search-line-actions-{at}"), hover_group, 5., vec![btn.into_any_element()])
+                        .into_any_element()
                 });
                 base.h(LINE_ROW)
                     .pl(px(40.))
@@ -1198,44 +1202,6 @@ impl SearchPanel {
             }
         })
     }
-}
-
-fn row_button(id: impl Into<ElementId>, icon: IconName, label: &'static str, enabled: bool, t: Tokens) -> Stateful<Div> {
-    let id = id.into();
-    let selector = id.to_string();
-    div()
-        .id(id)
-        .debug_selector(move || selector.clone())
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(20.))
-        .rounded(px(4.))
-        .text_color(t.muted)
-        .aria_label(label)
-        .tooltip(tip(label))
-        .map(|d| if enabled { d.cursor_pointer().hover(move |s| s.bg(t.hover).text_color(t.text)) } else { d.opacity(0.45) })
-        // The row below must not take the click, also when the button is disabled.
-        .on_click(|_, _, cx| cx.stop_propagation())
-        .child(Icon::new(icon).size(px(13.)))
-}
-
-/// The hover action slot of a row, taking room only under the pointer.
-fn row_actions(id: String, group: SharedString, gap: f32, buttons: Vec<AnyElement>) -> AnyElement {
-    let count = buttons.len() as f32;
-    div()
-        .id(SharedString::from(id))
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(1.))
-        .w_0()
-        .ml(px(-gap))
-        .overflow_hidden()
-        .group_hover(group, move |s| s.w(px(count * 20. + (count - 1.))).ml_0())
-        .children(buttons)
-        .into_any_element()
 }
 
 /// `.search-input-wrap` and `.search-input.boxed`: a bordered box with no focus highlight or ring.
@@ -1264,26 +1230,11 @@ fn file_row(
     action: Option<AnyElement>,
     cx: &App,
 ) -> Stateful<Div> {
-    let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
-    let chevron = if collapsed { IconName::ChevronRight } else { IconName::ChevronDown };
-    let chevron = Icon::new(chevron).size(px(13.)).text_color(t.muted);
-    let fallback = file_icon(path);
-    let muted = t.muted;
-    let icon_el = file_icons::element(
-        path,
-        false,
-        false,
-        px(14.),
-        1.0,
-        move || Icon::new(fallback).flex_none().size(px(14.)).text_color(muted).into_any_element(),
-        cx,
-    );
     base.h(FILE_ROW)
         .pl(px(6.))
-        .child(div().flex().flex_none().justify_center().w(px(14.)).child(chevron))
-        .child(icon_el)
-        .child(div().flex_none().max_w(relative(0.7)).truncate().child(name.to_owned()))
-        .child(div().flex_1().min_w_0().truncate().text_size(text(11.5)).text_color(t.muted).child(dir.to_owned()))
+        .child(chevron_slot(Some(!collapsed), *t))
+        .child(side_ui::file_icon(path, *t, cx))
+        .children(file_label(path, *t))
         .children(action)
         .child(
             div()
@@ -1679,8 +1630,7 @@ impl Render for SearchPanel {
             .text_color(t.text)
             .text_size(text(12.5));
         let Some(data) = self.current() else {
-            let none = div().px(px(12.)).py(px(8.)).text_size(text(12.)).text_color(t.muted);
-            return panel.child(none.child("열린 폴더가 없어요."));
+            return panel.child(note("열린 폴더가 없어요.", t.muted));
         };
         let form = self.form(data, cx);
         let summary = self.summary_line(data, cx);

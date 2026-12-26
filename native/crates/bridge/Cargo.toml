@@ -8,12 +8,14 @@ description = "Bridge between baton-core and the native front end (tokio runtime
 [dependencies]
 cargo-packager-updater = "=0.2.3"
 baton-core = { path = "../../../src-tauri/crates/core" }
+baton-ext = { path = "../ext" }
 async-channel = "=2.5.0"
 dirs = "=6.0.0"
 ignore = "=0.4.34"
 lsp-types = "=0.97.0"
 notify = "=9.0.0"
 serde_json = "=1.0.157"
+sha2 = "=0.10.9"
 tokio = { version = "=1.54.1", features = ["rt-multi-thread", "time", "sync", "io-util", "process", "macros"] }
 
 [dev-dependencies]
@@ -22,3 +24,7 @@ tokio = { version = "=1.54.1", features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.191"
+
+[[test]]
+name = "ext_bridge"
+harness = false

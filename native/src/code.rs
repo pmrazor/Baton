@@ -27,6 +27,8 @@ pub enum DocKind {
     Commit { hash: String, orig_path: Option<String> },
     /// The page of an extension; `path` is its id, not a file.
     Extension,
+    /// A tab view provided by a code extension; `path` is `<ext>/<view>/<key>`, not a file.
+    ExtView { ext: String, view: String, key: String },
 }
 
 impl Doc {
@@ -46,8 +48,19 @@ impl Doc {
         Self { path: id.into(), kind: DocKind::Extension }
     }
 
+    pub fn ext_view(ext: impl Into<String>, view: impl Into<String>, key: impl Into<String>) -> Self {
+        let (ext, view, key) = (ext.into(), view.into(), key.into());
+        let path = format!("{ext}/{view}/{key}");
+        Self { path, kind: DocKind::ExtView { ext, view, key } }
+    }
+
     pub fn is_file(&self) -> bool {
         self.kind == DocKind::File
+    }
+
+    /// Tabs that are not backed by a file or Git diff (extension pages and extension views).
+    pub fn is_virtual(&self) -> bool {
+        matches!(self.kind, DocKind::Extension | DocKind::ExtView { .. })
     }
 }
 
@@ -204,6 +217,72 @@ impl Code {
         if added {
             cx.notify();
         }
+    }
+
+    /// Restores saved extension view tabs into `folder` without stealing focus or overwriting `front`.
+    pub fn restore_docs(&mut self, folder: &str, docs: Vec<Doc>, cx: &mut Context<Self>) {
+        if docs.is_empty() {
+            return;
+        }
+        let entry = self.folders.entry(folder.to_owned()).or_default();
+        let mut added = false;
+        for doc in docs {
+            if !entry.open.iter().any(|open| open.doc == doc) {
+                entry.open.push(OpenDoc { doc, dirty: false });
+                added = true;
+            }
+        }
+        if added {
+            cx.notify();
+        }
+    }
+
+    /// Open extension view tabs for `folder`, in tab order.
+    pub fn folder_ext_views(&self, folder: &str) -> Vec<(String, String, String)> {
+        self.folders
+            .get(folder)
+            .map(|f| {
+                f.open
+                    .iter()
+                    .filter_map(|o| match &o.doc.kind {
+                        DocKind::ExtView { ext, view, key } => Some((ext.clone(), view.clone(), key.clone())),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Closes every open `DocKind::ExtView` tab matching `predicate` across all folders.
+    pub fn close_ext_views_where(&mut self, mut predicate: impl FnMut(&str, &str) -> bool, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        for folder in self.folders.values_mut() {
+            let doomed: Vec<Doc> = folder
+                .open
+                .iter()
+                .filter(|open| matches!(&open.doc.kind, DocKind::ExtView { ext, view, .. } if predicate(ext, view)))
+                .map(|open| open.doc.clone())
+                .collect();
+            if doomed.is_empty() {
+                continue;
+            }
+            let closed_front = folder.front.as_ref().is_some_and(|front| doomed.contains(front));
+            let front_at = folder.front.as_ref().and_then(|front| folder.open.iter().position(|open| open.doc == *front));
+            let removed_before = front_at.map_or(0, |at| folder.open[..at].iter().filter(|open| doomed.contains(&open.doc)).count());
+            folder.open.retain(|open| !doomed.contains(&open.doc));
+            if closed_front {
+                let next_at = front_at.unwrap_or(0) - removed_before;
+                folder.front = folder.open.get(next_at).or(folder.open.last()).map(|open| open.doc.clone());
+            }
+            if folder.behind.as_ref().is_some_and(|doc| doomed.contains(doc)) {
+                folder.behind = None;
+            }
+            changed = true;
+        }
+        if changed {
+            cx.notify();
+        }
+        changed
     }
 
     /// Updates `front` for the selected folder from the pane layout, without requesting focus.

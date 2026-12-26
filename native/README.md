@@ -2,7 +2,7 @@
 
 Baton 화면을 GPUI로 옮기는 앱이에요. 백엔드는 Tauri 앱과 같은 `baton-core`를 써요. 지금은 **Baton Preview**라는 별도의 미리 보기 앱으로 배포하고, 0.3.0부터 기존 앱을 대신하는 **Baton**으로도 내보내요([배포](#배포)). 지금은 5단계(설치 파일·자동 업데이트)까지 준비됐어요.
 
-Tauri 앱의 데이터는 건드리지 않아요. 설정은 `app.baton.native` 폴더에, 대화는 `<작업 폴더>/.baton/native-sessions/`에 따로 저장해요.
+Tauri 앱의 데이터는 건드리지 않아요. 설정은 `app.baton.native` 폴더에, 대화는 `<작업 폴더>/.baton/native-sessions/`에 따로 저장해요. 사이드 뷰 공통 부품과 UI 기준은 [`UI.md`](UI.md)에 정리해 두었어요.
 
 ## 실행
 

@@ -15,12 +15,13 @@ use gpui_component::{
 use gpui_kit_assets::IconName;
 
 use crate::{
-    code::{Code, Doc, DocKind},
+    code::{Code, Doc},
     extensions_store::{Busy, Extension, ExtensionsStore},
     settings::{self, SettingsTab},
     shell_frame::Frame,
     shell_menu::{Trigger, icon_button},
     shell_tabs::base_name,
+    side_ui,
     theme::{text, tokens},
 };
 
@@ -73,6 +74,8 @@ pub fn tile(one: &Extension, side: f32, cx: &App) -> Div {
     let t = tokens(cx);
     let (icon, color) = if one.servers {
         (IconName::Braces, t.accent)
+    } else if one.code {
+        (IconName::Plug, t.accent)
     } else if one.themes {
         (IconName::Palette, t.brand)
     } else if one.file_icons {
@@ -114,12 +117,13 @@ pub fn install_button(store: &Entity<ExtensionsStore>, prefix: &str, one: &Exten
     };
     let name = format!("{prefix}{action}-{}", one.id);
     let (selector, store, id) = (name.clone(), store.clone(), one.id.clone());
+    let blocked_version = one.baton_notice().is_some();
     Button::new(SharedString::from(name))
         .debug_selector(move || selector.clone())
         .xsmall()
         .primary()
         .label(label)
-        .disabled(store.read(cx).busy(&one.id).is_some())
+        .disabled(store.read(cx).busy(&one.id).is_some() || blocked_version)
         .on_click(move |_, window, cx| store.update(cx, |store, cx| store.install(&id, window, cx)))
 }
 
@@ -200,7 +204,7 @@ fn manage_menu(menu: PopupMenu, store: &Entity<ExtensionsStore>, id: &str, enabl
 
 /// The names of the files that are open in the selected folder, in their order.
 fn open_files(code: &Code) -> Vec<String> {
-    let docs = code.docs().iter().filter(|open| open.doc.kind != DocKind::Extension);
+    let docs = code.docs().iter().filter(|open| !open.doc.is_virtual());
     docs.map(|open| base_name(&open.doc.path).to_owned()).collect()
 }
 
@@ -290,6 +294,7 @@ impl ExtensionsView {
             }
         };
         let line = |words: String| div().w_full().truncate().child(words);
+        let version_notice = (!one.installed() || one.update.is_some()).then(|| one.baton_notice()).flatten();
         let words = div()
             .flex()
             .flex_col()
@@ -313,6 +318,14 @@ impl ExtensionsView {
                     // Keeps a click on a button from opening the row.
                     .child(div().flex_none().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(actions)),
             )
+            .children(version_notice.map(|notice| {
+                let notice_sel = format!("version-notice-{}", one.id);
+                div()
+                    .debug_selector(move || notice_sel.clone())
+                    .text_size(text(11.5))
+                    .text_color(t.warn)
+                    .child(notice)
+            }))
             .children(problem(&self.store, "", &one.id, cx));
         div()
             .id(SharedString::from(selector.clone()))
@@ -387,8 +400,7 @@ impl ExtensionsView {
         let installed_error = state.installed_error().map(str::to_owned);
         let t = tokens(cx);
         let note = |name: &'static str, words: String| {
-            let note = div().px(px(12.)).py(px(8.)).text_size(text(12.)).text_color(t.muted).child(words);
-            note.debug_selector(move || name.into()).into_any_element()
+            side_ui::note(words, t.muted).debug_selector(move || name.into()).into_any_element()
         };
         let mut children = Vec::new();
         if let Some(error) = installed_error {
@@ -467,8 +479,7 @@ impl Render for ExtensionsView {
         }
         let root = div().flex().flex_col().size_full().bg(t.sidebar).text_color(t.text);
         if !self.store.read(cx).connected() {
-            let words = div().px(px(12.)).py(px(8.)).text_size(text(12.)).text_color(t.muted);
-            return root.child(words.child("데모에서는 확장을 설치할 수 없어요."));
+            return root.child(side_ui::note("데모에서는 확장을 설치할 수 없어요.", t.muted));
         }
         let search = Input::new(&self.search)
             .small()
